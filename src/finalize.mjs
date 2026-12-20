@@ -1,18 +1,6 @@
-import { readFile } from "node:fs/promises";
-import path from "node:path";
-import { validateFactoryConfig } from "./config.mjs";
 import { createGitHubClient } from "./github.mjs";
 import { createJiraClient } from "./jira.mjs";
-
-async function loadConfig(cwd) {
-  const raw = JSON.parse(await readFile(path.join(cwd, ".claude", "factory.json"), "utf8"));
-  const validation = validateFactoryConfig(raw);
-  if (!validation.valid) {
-    const msg = validation.errors.map((e) => `${e.field}: ${e.message}`).join("; ");
-    throw new Error(`Invalid .claude/factory.json: ${msg}`);
-  }
-  return validation.config;
-}
+import { defaultExec, loadConfig } from "./shared.mjs";
 
 function extractFixReports(comments) {
   return (comments || [])
@@ -26,7 +14,6 @@ export function buildPrBody({
   targetBranch,
   closedTickets = [],
   fixReports = [],
-  summaryText,
   beforeEvidence = "Prior to change: spec requirements unimplemented / failing checks.",
   afterEvidence = "All configured verification checks passing.",
   mergeDanger = {},
@@ -40,15 +27,13 @@ export function buildPrBody({
       ? closedTickets.map((t) => `- #${t.number} — ${t.title}`).join("\n")
       : "- (none)";
 
-  const summaryVisual = summaryText
-    ? summaryText
-    : [
-        "```text",
-        `Spec #${spec.number}: ${spec.title}`,
-        `Branch: ${targetBranch}`,
-        `Tickets closed: ${closedTickets.map((t) => `#${t.number}`).join(", ") || "none"}`,
-        "```",
-      ].join("\n");
+  const summaryVisual = [
+    "```text",
+    `Spec #${spec.number}: ${spec.title}`,
+    `Branch: ${targetBranch}`,
+    `Tickets closed: ${closedTickets.map((t) => `#${t.number}`).join(", ") || "none"}`,
+    "```",
+  ].join("\n");
 
   const reportBlock =
     fixReports.length > 0
@@ -124,6 +109,18 @@ export function buildFixSummary({
     .join("\n");
 }
 
+async function pushTargetBranchIfOriginExists({ cwd, branch, gitExec, env }) {
+  const remoteRes = await gitExec("git", ["remote", "get-url", "origin"], { cwd, env });
+  if (remoteRes.exitCode !== 0 || !remoteRes.stdout.trim()) {
+    return false;
+  }
+  const pushRes = await gitExec("git", ["push", "-u", "origin", branch], { cwd, env });
+  if (pushRes.exitCode !== 0) {
+    throw new Error((pushRes.stderr || pushRes.stdout || `git push origin ${branch} failed`).trim());
+  }
+  return true;
+}
+
 export async function runFinalize({
   cwd = process.cwd(),
   mode,
@@ -133,13 +130,13 @@ export async function runFinalize({
   targetBranch,
   baseBranch,
   prTitle,
-  summaryText,
   beforeEvidence,
   afterEvidence,
   mergeDanger,
   env = process.env,
   fetch: fetchFn = globalThis.fetch,
   exec,
+  gitExec = defaultExec,
 } = {}) {
   if (mode !== "feat" && mode !== "fix") {
     throw new Error(`Invalid mode "${mode}". Expected "feat" or "fix".`);
@@ -169,6 +166,7 @@ export async function runFinalize({
   const branch = targetBranch || config.git.defaultBranch;
 
   if (mode === "feat") {
+    const pushed = await pushTargetBranchIfOriginExists({ cwd, branch, gitExec, env });
     const base = baseBranch || config.git.defaultBranch;
     const title = prTitle || spec.title.replace(/^Spec:\s*/i, "");
     const body = buildPrBody({
@@ -177,7 +175,6 @@ export async function runFinalize({
       targetBranch: branch,
       closedTickets,
       fixReports,
-      summaryText,
       beforeEvidence,
       afterEvidence,
       mergeDanger,
@@ -199,6 +196,7 @@ export async function runFinalize({
     return {
       ok: true,
       mode: "feat",
+      pushed,
       parentIssueNumber: Number(parentIssueNumber),
       jiraParentKey: jiraParentKey || null,
       jiraStatus,

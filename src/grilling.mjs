@@ -1,17 +1,9 @@
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { createHerdrCoordinator } from "./herdr.mjs";
+import { readOptionalText } from "./shared.mjs";
 
 const USER_ACTION_MARKER = "[USER ACTION NEEDED]";
 const FRONTIER_EMPTY_MARKER = "FRONTIER_EMPTY";
-
-async function readOptionalDoc(filePath) {
-  try {
-    return await readFile(filePath, "utf8");
-  } catch {
-    return "";
-  }
-}
 
 export function extractUserActionItems(text) {
   const lines = String(text ?? "").split(/\r?\n/);
@@ -86,6 +78,7 @@ export async function runGrillingLoop({
   timeoutMs = 120_000,
   workspaceId,
   reuseIdle = false,
+  initialAnswers,
   onUserActionNeeded,
   exec,
   env,
@@ -96,8 +89,8 @@ export async function runGrillingLoop({
     return { ok: false, error: "prompt must be a non-empty string." };
   }
 
-  const contributionDoc = await readOptionalDoc(path.join(cwd, "docs", "contribution.md"));
-  const claudeDoc = await readOptionalDoc(path.join(cwd, "CLAUDE.md"));
+  const contributionDoc = await readOptionalText(path.join(cwd, "docs", "contribution.md"));
+  const claudeDoc = await readOptionalText(path.join(cwd, "CLAUDE.md"));
   const constitution = buildConstitutionContext(contributionDoc, claudeDoc);
 
   const coordinator = createHerdrCoordinator({ exec, env, tempDir, pollIntervalMs });
@@ -125,6 +118,7 @@ export async function runGrillingLoop({
     let grillerPrompt = buildGrillerInitPrompt(prompt.trim(), constitution);
     let expertInitialized = false;
     let rounds = 0;
+    let pendingAnswers = initialAnswers ? String(initialAnswers).trim() : "";
 
     for (let round = 1; round <= maxRounds; round += 1) {
       await coordinator.sendPrompt(griller.paneId, grillerPrompt, { wait: true, timeoutMs });
@@ -181,7 +175,12 @@ export async function runGrillingLoop({
 
       let humanReply = "";
       if (userActionNeeded.length > 0) {
-        if (typeof onUserActionNeeded !== "function") {
+        if (pendingAnswers) {
+          humanReply = pendingAnswers;
+          pendingAnswers = "";
+        } else if (typeof onUserActionNeeded === "function") {
+          humanReply = await onUserActionNeeded(userActionNeeded, { round, expertText });
+        } else {
           return {
             ok: true,
             status: "needs_user_input",
@@ -190,7 +189,6 @@ export async function runGrillingLoop({
             expertResponse: expertText,
           };
         }
-        humanReply = await onUserActionNeeded(userActionNeeded, { round, expertText });
       }
 
       grillerPrompt = [

@@ -1,11 +1,15 @@
-import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { validateFactoryConfig } from "./config.mjs";
 import { createGitHubClient } from "./github.mjs";
 import { createHerdrCoordinator } from "./herdr.mjs";
 import { runFindingsEngine } from "./findings.mjs";
+import {
+  defaultExec,
+  extractJsonObject,
+  loadConfig,
+  QUALITY_STAGE_ORDER,
+  readOptionalText,
+} from "./shared.mjs";
 
 const FOWLER_SMELL_BASELINE = [
   "- **Mysterious Name**: a function, variable, or type whose name doesn't reveal what it does or holds. -> rename it.",
@@ -22,53 +26,72 @@ const FOWLER_SMELL_BASELINE = [
   "- **Refused Bequest**: a subclass or implementer that ignores most of what it inherits. -> use composition.",
 ].join("\n");
 
-const STAGE_ORDER = ["review", "architecture", "security"];
+const MAX_DIFF_CHARS = 64_000;
 
-function defaultGitExec(cmd, args, options = {}) {
-  return new Promise((resolve) => {
-    execFile(
-      cmd,
-      args,
-      { cwd: options.cwd, env: options.env, windowsHide: true, maxBuffer: 10 * 1024 * 1024 },
-      (error, stdout, stderr) => {
-        if (error) {
-          const exitCode = typeof error.code === "number" ? error.code : 1;
-          resolve({ exitCode, stdout: stdout ?? "", stderr: stderr || error.message });
-          return;
-        }
-        resolve({ exitCode: 0, stdout: stdout ?? "", stderr: stderr ?? "" });
-      }
+async function resolveFixModeRange({ cwd, baseBranch, targetBranch, ticketNumbers = [], gitExec, env }) {
+  if (ticketNumbers.length > 0) {
+    const logRes = await gitExec(
+      "git",
+      ["log", "--format=%H %s", "-n", "50", targetBranch],
+      { cwd, env }
     );
-  });
-}
-
-async function readOptionalText(filePath) {
-  try {
-    return await readFile(filePath, "utf8");
-  } catch {
-    return "";
+    if (logRes.exitCode === 0 && logRes.stdout.trim()) {
+      const ticketPattern = new RegExp(`#(?:${ticketNumbers.map((n) => Number(n)).join("|")})\\b`);
+      const matchedCommits = logRes.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => ticketPattern.test(line))
+        .map((line) => line.split(/\s+/)[0]);
+      if (matchedCommits.length > 0) {
+        const oldestCommit = matchedCommits[matchedCommits.length - 1];
+        const parentRes = await gitExec("git", ["rev-parse", "--verify", `${oldestCommit}^`], { cwd, env });
+        if (parentRes.exitCode === 0 && parentRes.stdout.trim()) {
+          return `${parentRes.stdout.trim()}..${targetBranch}`;
+        }
+      }
+    }
   }
-}
 
-async function loadConfig(cwd) {
-  const raw = JSON.parse(await readFile(path.join(cwd, ".claude", "factory.json"), "utf8"));
-  const validation = validateFactoryConfig(raw);
-  if (!validation.valid) {
-    const msg = validation.errors.map((e) => `${e.field}: ${e.message}`).join("; ");
-    throw new Error(`Invalid .claude/factory.json: ${msg}`);
+  const reflogRes = await gitExec("git", ["rev-parse", "--verify", `${baseBranch}@{1}`], { cwd, env });
+  if (reflogRes.exitCode === 0 && reflogRes.stdout.trim()) {
+    const tipRes = await gitExec("git", ["rev-parse", targetBranch], { cwd, env });
+    if (tipRes.exitCode === 0 && reflogRes.stdout.trim() !== tipRes.stdout.trim()) {
+      return `${reflogRes.stdout.trim()}..${targetBranch}`;
+    }
   }
-  return validation.config;
+
+  const parentCheck = await gitExec("git", ["rev-parse", "--verify", `${targetBranch}~1`], { cwd, env });
+  if (parentCheck.exitCode === 0) {
+    return `${targetBranch}~1..${targetBranch}`;
+  }
+  return targetBranch;
 }
 
-async function collectChangeScope({ cwd, baseBranch, targetBranch, gitExec, env }) {
+function formatDiffText(rawDiff, touchedFiles) {
+  if (rawDiff.length <= MAX_DIFF_CHARS) {
+    return { diffText: rawDiff, truncated: false };
+  }
+  const notice = `\n\n[DIFF TRUNCATED at ${MAX_DIFF_CHARS} of ${rawDiff.length} chars; inspect full touched files in repo: ${touchedFiles.join(", ")}]`;
+  return {
+    diffText: rawDiff.slice(0, MAX_DIFF_CHARS) + notice,
+    truncated: true,
+  };
+}
+
+async function collectChangeScope({ cwd, baseBranch, targetBranch, ticketNumbers = [], gitExec, env }) {
   const mergeBaseRes = await gitExec("git", ["merge-base", baseBranch, targetBranch], { cwd, env });
   const baseRef = mergeBaseRes.exitCode === 0 && mergeBaseRes.stdout.trim()
     ? mergeBaseRes.stdout.trim()
     : null;
 
-  let diffRange = baseRef ? `${baseRef}..${targetBranch}` : `${targetBranch}~1..${targetBranch}`;
-  if (baseRef && baseRef === (await gitExec("git", ["rev-parse", targetBranch], { cwd, env })).stdout.trim()) {
-    diffRange = `${targetBranch}~1..${targetBranch}`;
+  const targetTipRes = await gitExec("git", ["rev-parse", targetBranch], { cwd, env });
+  const targetTip = targetTipRes.exitCode === 0 ? targetTipRes.stdout.trim() : "";
+
+  let diffRange;
+  if (baseRef && targetTip && baseRef !== targetTip) {
+    diffRange = `${baseRef}..${targetBranch}`;
+  } else {
+    diffRange = await resolveFixModeRange({ cwd, baseBranch, targetBranch, ticketNumbers, gitExec, env });
   }
 
   const filesRes = await gitExec("git", ["diff", "--name-only", diffRange], { cwd, env });
@@ -84,25 +107,15 @@ async function collectChangeScope({ cwd, baseBranch, targetBranch, gitExec, env 
   }
 
   const diffRes = await gitExec("git", ["diff", diffRange], { cwd, env });
-  const diffText = diffRes.exitCode === 0 ? diffRes.stdout : "";
+  const rawDiff = diffRes.exitCode === 0 ? diffRes.stdout : "";
+  const { diffText, truncated } = formatDiffText(rawDiff, touchedFiles);
 
   return {
     diffRange,
     touchedFiles,
-    diffText: diffText.slice(0, 24_000),
+    diffText,
+    diffTruncated: truncated,
   };
-}
-
-function extractJsonObject(text) {
-  const raw = String(text ?? "").trim();
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1].trim() : raw;
-  const start = candidate.indexOf("{");
-  const end = candidate.lastIndexOf("}");
-  if (start === -1 || end === -1 || end <= start) {
-    throw new Error("Quality stage pane did not return valid JSON.");
-  }
-  return JSON.parse(candidate.slice(start, end + 1));
 }
 
 function normalizeFinding(item, defaultAxis) {
@@ -130,7 +143,9 @@ function normalizeFinding(item, defaultAxis) {
 }
 
 export function parseQualityFindings(stage, rawText) {
-  const parsed = typeof rawText === "string" ? extractJsonObject(rawText) : rawText;
+  const parsed = typeof rawText === "string"
+    ? extractJsonObject(rawText, "Quality stage pane did not return valid JSON.")
+    : rawText;
   if (stage === "review") {
     const standards = Array.isArray(parsed?.standards)
       ? parsed.standards.map((f) => normalizeFinding(f, "standards")).filter(Boolean)
@@ -218,6 +233,12 @@ function buildStagePrompt(stage, { spec, contributionDoc, claudeDoc, scope }) {
     .join("\n\n");
 }
 
+const STAGE_JSON_MARKER = {
+  review: /"(?:standards|spec|findings)"\s*:/,
+  architecture: /"findings"\s*:/,
+  security: /"findings"\s*:/,
+};
+
 async function runAuditStageInPane({
   stage,
   spec,
@@ -247,7 +268,7 @@ async function runAuditStageInPane({
     }
     const readRes = await coordinator.readOutput(pane.paneId, {
       lines: 200,
-      fallbackIfMissing: /\{/,
+      fallbackIfMissing: STAGE_JSON_MARKER[stage] || /"findings"\s*:/,
     });
     return {
       paneId: pane.paneId,
@@ -268,7 +289,9 @@ export async function runQualityLoop({
   targetBranch,
   baseBranch,
   startStage = "review",
+  initialTotalPasses = 0,
   maxTotalPasses = 3,
+  ticketNumbers = [],
   workspaceId,
   reuseIdle = false,
   timeoutMs = 120_000,
@@ -277,13 +300,13 @@ export async function runQualityLoop({
   env = process.env,
   fetch: fetchFn = globalThis.fetch,
   exec,
-  gitExec = defaultGitExec,
+  gitExec = defaultExec,
   findingsRunner = runFindingsEngine,
 } = {}) {
   if (!parentIssueNumber) throw new Error("parentIssueNumber is required.");
   if (!targetBranch) throw new Error("targetBranch is required.");
 
-  const startIdx = STAGE_ORDER.indexOf(startStage);
+  const startIdx = QUALITY_STAGE_ORDER.indexOf(startStage);
   if (startIdx === -1) {
     throw new Error(`Invalid startStage "${startStage}". Expected review | architecture | security.`);
   }
@@ -305,11 +328,11 @@ export async function runQualityLoop({
   });
 
   const stageResults = [];
-  let totalPasses = 0;
+  let totalPasses = initialTotalPasses;
 
   try {
-    for (let i = startIdx; i < STAGE_ORDER.length; i += 1) {
-      const stage = STAGE_ORDER[i];
+    for (let i = startIdx; i < QUALITY_STAGE_ORDER.length; i += 1) {
+      const stage = QUALITY_STAGE_ORDER[i];
       let stagePass = 0;
       const stageFindingsResolved = [];
 
@@ -318,6 +341,7 @@ export async function runQualityLoop({
           cwd,
           baseBranch: resolvedBase,
           targetBranch,
+          ticketNumbers,
           gitExec,
           env,
         });

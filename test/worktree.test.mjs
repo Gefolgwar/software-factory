@@ -210,4 +210,45 @@ describe("worktree & git branch manager", () => {
       rmSync(tempBase, { recursive: true, force: true });
     }
   });
+
+  it("recreates a stale ticket/<n> branch from targetBranch in createTicketWorktree", async () => {
+    const repoDir = createTempRepo("main");
+    const tempBase = mkdtempSync(path.join(tmpdir(), "sf-wt-stale-"));
+    try {
+      const target = await resolveTargetBranch({
+        cwd: repoDir,
+        mode: "feat",
+        slug: "fresh-tip",
+        defaultBranch: "main",
+      });
+
+      // Create stale ticket/77 at old commit
+      git(repoDir, ["branch", "ticket/77", target.branch]);
+
+      // Advance targetBranch to a newer commit
+      writeFileSync(path.join(repoDir, "latest.txt"), "latest tip\n", "utf8");
+      git(repoDir, ["add", "latest.txt"]);
+      git(repoDir, ["commit", "-m", "feat: advance target"]);
+      const expectedTip = git(repoDir, ["rev-parse", target.branch]);
+
+      const wt = await createTicketWorktree({
+        cwd: repoDir,
+        targetBranch: target.branch,
+        issueNumber: 77,
+        tempBase,
+      });
+
+      assert.equal(git(wt.worktreePath, ["rev-parse", "HEAD"]), expectedTip);
+      assert.equal(existsSync(path.join(wt.worktreePath, "latest.txt")), true);
+
+      await cleanupTicketWorktree({
+        cwd: repoDir,
+        worktreePath: wt.worktreePath,
+        worktreeBranch: wt.branch,
+      });
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+      rmSync(tempBase, { recursive: true, force: true });
+    }
+  });
 });

@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readdirSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, readdirSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -576,7 +576,7 @@ describe("factory-cli entrypoint", () => {
         if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/300/sub_issues?per_page=100") {
           return { exitCode: 0, stdout: JSON.stringify([ghStore.get(301)]), stderr: "" };
         }
-        if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/301/dependencies/blocked_by") {
+        if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/301/dependencies/blocked_by?per_page=100") {
           return { exitCode: 0, stdout: JSON.stringify([]), stderr: "" };
         }
         const getMatch = endpoint.match(/issues\/(\d+)$/);
@@ -677,6 +677,120 @@ describe("factory-cli entrypoint", () => {
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
       rmSync(planFile, { force: true });
+    }
+  });
+
+  it("forwards deps into jira and github subcommands and supports --answers / --answers-file in grill and run", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-cli-deps-"));
+    mkdirSync(path.join(dir, ".claude"), { recursive: true });
+    mkdirSync(path.join(dir, "docs"), { recursive: true });
+    writeFileSync(
+      path.join(dir, ".claude", "factory.json"),
+      JSON.stringify({
+        jira: {
+          projectKey: "SF",
+          issueTypes: { parent: "Story", subTask: "Sub-task" },
+          statuses: { todo: "To Do", inProgress: "In Progress", inReview: "In Review", done: "Done", blocked: "Blocked" },
+        },
+        git: { defaultBranch: "main" },
+        checks: { test: "npm test", lint: "npm run lint" },
+      }),
+      "utf8"
+    );
+    writeFileSync(path.join(dir, "docs", "contribution.md"), "# Guide\n", "utf8");
+    const answersFile = path.join(dir, "..", `sf-answers-${Date.now()}.txt`);
+    writeFileSync(answersFile, "Q1: Use Postgres.", "utf8");
+
+    const env = {
+      JIRA_BASE_URL: "https://jira.example.com",
+      JIRA_EMAIL: "bot@example.com",
+      JIRA_API_TOKEN: "secret",
+    };
+
+    const mockFetch = async (url) => {
+      if (url.includes("/rest/api/3/issue/SF-42")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ id: "42", key: "SF-42", fields: { summary: "Demo", status: { name: "To Do" }, issuetype: { name: "Story" }, subtasks: [] } }),
+        };
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    let grillerTurn = 0;
+    let capturedSecondPrompt = "";
+    const paneRole = new Map();
+    const mockExec = async (cmd, args) => {
+      if (cmd === "gh" && args[1] === "repos/Gefolgwar/software-factory/issues/5/comments") {
+        return { exitCode: 0, stdout: JSON.stringify({ id: 99, html_url: "https://example.com/c/99" }), stderr: "" };
+      }
+      if (cmd === "herdr") {
+        if (args[0] === "pane" && args[1] === "split") {
+          return { exitCode: 0, stdout: JSON.stringify({ result: { pane: { pane_id: `w1:g${paneRole.size + 1}` } } }), stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "start") {
+          const paneId = args[args.indexOf("--pane") + 1];
+          paneRole.set(paneId, args[2]);
+          return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: paneId } } }), stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "prompt") {
+          const match = (args[3] || "").match(/at ([^\s"]+)/);
+          if (match && paneRole.get(args[2])?.includes("griller")) {
+            const text = readFileSync(match[1], "utf8");
+            if (text.includes("Human Decisions")) capturedSecondPrompt = text;
+          }
+          return { exitCode: 0, stdout: JSON.stringify({ result: { status: "idle" } }), stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "list") {
+          const agents = [...paneRole.keys()].map((id) => ({ pane_id: id, agent: "claude", agent_status: "idle" }));
+          return { exitCode: 0, stdout: JSON.stringify({ result: { agents } }), stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "get") {
+          return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: args[2], agent: "claude", agent_status: "idle" } } }), stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "read") {
+          grillerTurn += 1;
+          if (grillerTurn === 1) {
+            return { exitCode: 0, stdout: "Q1: Which database?", stderr: "" };
+          }
+          if (grillerTurn === 2) {
+            return { exitCode: 0, stdout: "[USER ACTION NEEDED] Q1 - Database?\nRecommendation: SQLite.", stderr: "" };
+          }
+          return { exitCode: 0, stdout: "FRONTIER_EMPTY\nSummary: Postgres selected.", stderr: "" };
+        }
+        if (args[0] === "pane" && args[1] === "close") {
+          return { exitCode: 0, stdout: JSON.stringify({ result: { closed: true } }), stderr: "" };
+        }
+      }
+      throw new Error(`Unexpected exec: ${cmd} ${args.join(" ")}`);
+    };
+
+    try {
+      const jiraRes = await runCliCommand(["jira", "get", "--cwd", dir, "--key", "SF-42"], {
+        env,
+        fetch: mockFetch,
+      });
+      assert.equal(jiraRes.exitCode, 0);
+      assert.equal(jiraRes.payload.data.key, "SF-42");
+
+      const ghRes = await runCliCommand(
+        ["github", "comment", "--cwd", dir, "--repo", "Gefolgwar/software-factory", "--issue", "5", "--body", "hi"],
+        { env, exec: mockExec }
+      );
+      assert.equal(ghRes.exitCode, 0);
+      assert.equal(ghRes.payload.data.id, 99);
+
+      const grillRes = await runCliCommand(
+        ["grill", "--cwd", dir, "--prompt", "Add storage", "--answers-file", answersFile],
+        { exec: mockExec, tempDir: dir, pollIntervalMs: 1 }
+      );
+      assert.equal(grillRes.exitCode, 0);
+      assert.equal(grillRes.payload.status, "completed");
+      assert.match(capturedSecondPrompt, /Q1: Use Postgres\./);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(answersFile, { force: true });
     }
   });
 });

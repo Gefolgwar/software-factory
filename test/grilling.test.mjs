@@ -156,4 +156,38 @@ describe("grilling loop", () => {
       rmSync(mock.tempBase, { recursive: true, force: true });
     }
   });
+
+  it("continues multi-round grilling via initialAnswers when resuming after needs_user_input", async () => {
+    const repoDir = createProjectFixture();
+    const mock = createMockHerdrEnv({
+      grillerTurns: [
+        "Q1: Default pricing tier?",
+        "FRONTIER_EMPTY\nSummary: Pro tier confirmed.",
+      ],
+      expertTurns: [
+        "[USER ACTION NEEDED] Q1 - Default pricing tier?\nRecommendation: Free tier.",
+      ],
+    });
+
+    try {
+      const result = await runGrillingLoop({
+        prompt: "Add billing settings",
+        cwd: repoDir,
+        initialAnswers: "Q1: Use Pro tier.",
+        exec: mock.exec,
+        tempDir: mock.tempBase,
+        pollIntervalMs: 1,
+      });
+
+      assert.equal(result.ok, true);
+      assert.equal(result.status, "completed");
+      assert.match(result.summary, /Pro tier confirmed/);
+      const grillerPrompts = mock.promptsDelivered.filter((p) => p.role.includes("griller"));
+      assert.equal(grillerPrompts.length, 2);
+      assert.match(grillerPrompts[1].body, /Q1: Use Pro tier\./);
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+      rmSync(mock.tempBase, { recursive: true, force: true });
+    }
+  });
 });

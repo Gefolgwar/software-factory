@@ -1,22 +1,21 @@
-import { exec as shellExec } from "node:child_process";
-import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { validateFactoryConfig } from "./config.mjs";
 import { createGitHubClient } from "./github.mjs";
 import { createJiraClient } from "./jira.mjs";
 import { createHerdrCoordinator } from "./herdr.mjs";
+import {
+  defaultExec,
+  loadConfig,
+  runConfiguredChecks,
+  STAGE_LABELS,
+} from "./shared.mjs";
 import {
   cleanupTicketWorktree,
   createTicketWorktree,
   mergeTicketWorktree,
 } from "./worktree.mjs";
 
-export const STAGE_LABELS = {
-  review: "factory:review",
-  architecture: "factory:architecture",
-  security: "factory:security",
-};
+export { STAGE_LABELS };
 
 export function mapStageToLabel(stage) {
   const key = String(stage ?? "").trim().toLowerCase();
@@ -28,61 +27,21 @@ export function mapStageToLabel(stage) {
 }
 
 export function formatFixReport({ rootCause, changesMade, commitSha, verificationOutput } = {}) {
-  const rc = String(rootCause ?? "").trim();
-  const cm = String(changesMade ?? "").trim();
+  const normalizedRootCause = String(rootCause ?? "").trim();
+  const normalizedChanges = String(changesMade ?? "").trim();
   const sha = String(commitSha ?? "").trim();
-  const vo = String(verificationOutput ?? "").trim();
-  if (!rc || !cm || !sha || !vo) {
+  const normalizedVerification = String(verificationOutput ?? "").trim();
+  if (!normalizedRootCause || !normalizedChanges || !sha || !normalizedVerification) {
     throw new Error("Fix Report requires rootCause, changesMade, commitSha, and verificationOutput.");
   }
   return [
     "## Fix Report",
     "",
-    `- **Root Cause:** ${rc}`,
-    `- **Changes Made:** ${cm}`,
+    `- **Root Cause:** ${normalizedRootCause}`,
+    `- **Changes Made:** ${normalizedChanges}`,
     `- **Commit SHA:** ${sha}`,
-    `- **Verification Output:** ${vo}`,
+    `- **Verification Output:** ${normalizedVerification}`,
   ].join("\n");
-}
-
-function runShellCheck(command, cwd, env) {
-  return new Promise((resolve) => {
-    shellExec(command, { cwd, env, windowsHide: true, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) {
-        resolve({
-          ok: false,
-          command,
-          exitCode: typeof err.code === "number" ? err.code : 1,
-          output: (stderr || stdout || err.message).trim(),
-        });
-        return;
-      }
-      resolve({ ok: true, command, exitCode: 0, output: (stdout || "").trim() });
-    });
-  });
-}
-
-async function runConfiguredChecks(checks, cwd, env) {
-  const commands = [checks.test, checks.lint, checks.typecheck].filter(Boolean);
-  const results = [];
-  for (const command of commands) {
-    const res = await runShellCheck(command, cwd, env);
-    results.push(res);
-    if (!res.ok) {
-      return { ok: false, results };
-    }
-  }
-  return { ok: true, results };
-}
-
-async function loadConfig(cwd) {
-  const raw = JSON.parse(await readFile(path.join(cwd, ".claude", "factory.json"), "utf8"));
-  const validation = validateFactoryConfig(raw);
-  if (!validation.valid) {
-    const msg = validation.errors.map((e) => `${e.field}: ${e.message}`).join("; ");
-    throw new Error(`Invalid .claude/factory.json: ${msg}`);
-  }
-  return validation.config;
 }
 
 function parseFixerOutput(text, fallbackTitle) {
@@ -95,13 +54,14 @@ function parseFixerOutput(text, fallbackTitle) {
   };
 }
 
-function buildFixerPrompt(finding, issueNumber, stageLabel, targetBranch, checks) {
+function buildFixerPrompt(finding, issueNumber, stageLabel, targetBranch, worktreePath, checks) {
   return [
     `Fix Finding #${issueNumber} [${stageLabel}]: ${finding.title}`,
     "",
     "Instructions:",
     "- Follow /tdd and docs/contribution.md. Work only inside this isolated worktree.",
-    `- Target branch is \`${targetBranch}\`.`,
+    `- Worktree Path: \`${worktreePath}\`.`,
+    `- Target branch is \`${targetBranch}\`. Merge the latest \`${targetBranch}\` tip (\`git merge ${targetBranch}\`) before running final checks.`,
     "- Do NOT write factory Markdown, HTML reports, or scan directories inside the repo.",
     `- Ensure checks pass: test (\`${checks.test}\`), lint (\`${checks.lint}\`).`,
     "- Output lines starting with `ROOT_CAUSE:` and `CHANGES_MADE:` before finishing.",
@@ -154,6 +114,7 @@ export async function runFindingsEngine({
   const stageLabel = mapStageToLabel(stage);
   const config = await loadConfig(cwd);
   const maxStagePasses = config.maxReworkPasses ?? 2;
+  const resolvedGitExec = gitExec || defaultExec;
 
   const gh = createGitHubClient({ repo, cwd, env, ...(exec ? { exec } : {}) });
   const jira = jiraParentKey ? createJiraClient({ env, config, fetch: fetchFn }) : null;
@@ -173,6 +134,7 @@ export async function runFindingsEngine({
     let issueNumber = finding.issueNumber;
     let issueUrl = finding.issueUrl || null;
     let jiraKey = finding.jiraKey || null;
+    let createdNewIssue = false;
 
     if (!issueNumber) {
       const created = await gh.createSubIssue({
@@ -183,6 +145,7 @@ export async function runFindingsEngine({
       });
       issueNumber = created.number;
       issueUrl = created.url;
+      createdNewIssue = true;
     }
 
     if (jira && !jiraKey) {
@@ -195,6 +158,13 @@ export async function runFindingsEngine({
       jiraKey = subTask.key;
       if (issueUrl) {
         await jira.linkGitHubUrl(jiraKey, { url: issueUrl, title: `GH #${issueNumber}: ${title}` }).catch(() => {});
+      }
+      if (createdNewIssue) {
+        await gh.updateIssue(issueNumber, {
+          body: buildFindingIssueBody(finding, stageLabel, jiraKey),
+        }).catch(() => {});
+      } else {
+        await gh.addComment(issueNumber, `Jira: ${jiraKey}`).catch(() => {});
       }
     }
 
@@ -255,7 +225,7 @@ export async function runFindingsEngine({
           reuseIdle,
         });
 
-        const prompt = buildFixerPrompt(rec.finding, rec.issueNumber, stageLabel, targetBranch, config.checks);
+        const prompt = buildFixerPrompt(rec.finding, rec.issueNumber, stageLabel, targetBranch, wt.worktreePath, config.checks);
         await coordinator.sendPrompt(pane.paneId, prompt, { wait: true, timeoutMs });
         const waitRes = await coordinator.waitForCompletion(pane.paneId, { timeoutMs });
         if (!waitRes.ok) {
@@ -270,6 +240,9 @@ export async function runFindingsEngine({
           const failedCheck = checkRes.results.find((r) => !r.ok);
           throw new Error(`Verification failed (${failedCheck.command}): ${failedCheck.output}`);
         }
+
+        const preMergeRes = await resolvedGitExec("git", ["rev-parse", targetBranch], { cwd, env });
+        const preMergeSha = preMergeRes.exitCode === 0 ? preMergeRes.stdout.trim() : null;
 
         const merged = await mergeTicketWorktree({
           cwd,
@@ -290,7 +263,16 @@ export async function runFindingsEngine({
           );
         }
 
-        const verificationOutput = checkRes.results.map((r) => `\`${r.command}\` (exit 0)`).join(", ");
+        const postMergeChecks = await runConfiguredChecks(config.checks, cwd, env);
+        if (!postMergeChecks.ok) {
+          if (preMergeSha) {
+            await resolvedGitExec("git", ["reset", "--hard", preMergeSha], { cwd, env });
+          }
+          const failedCheck = postMergeChecks.results.find((r) => !r.ok);
+          throw new Error(`Post-merge verification failed (${failedCheck.command}): ${failedCheck.output}`);
+        }
+
+        const verificationOutput = postMergeChecks.results.map((r) => `\`${r.command}\` (exit 0)`).join(", ");
         const fixReportBody = formatFixReport({
           rootCause: parsedReport.rootCause,
           changesMade: parsedReport.changesMade,
@@ -298,6 +280,7 @@ export async function runFindingsEngine({
           verificationOutput,
         });
 
+        await gh.removeLabel(rec.issueNumber, "in-progress").catch(() => {});
         await gh.addComment(rec.issueNumber, fixReportBody);
         await gh.closeIssue(rec.issueNumber);
 
@@ -318,6 +301,7 @@ export async function runFindingsEngine({
           fixReport: fixReportBody,
         });
       } catch (err) {
+        await gh.removeLabel(rec.issueNumber, "in-progress").catch(() => {});
         await gh.addLabels(rec.issueNumber, ["ready-for-human"]).catch(() => {});
         await gh.addComment(rec.issueNumber, `Escalated to \`ready-for-human\`: ${err.message}`).catch(() => {});
         if (jira && rec.jiraKey) {

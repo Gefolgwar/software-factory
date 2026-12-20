@@ -83,7 +83,7 @@ describe("feat/fix finalization", () => {
           stderr: "",
         };
       }
-      if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/3/comments") {
+      if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/3/comments?per_page=100") {
         return {
           exitCode: 0,
           stdout: JSON.stringify([
@@ -92,7 +92,7 @@ describe("feat/fix finalization", () => {
           stderr: "",
         };
       }
-      if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/2/comments") {
+      if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/2/comments?per_page=100") {
         return { exitCode: 0, stdout: JSON.stringify([]), stderr: "" };
       }
       if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/pulls" && args.includes("POST")) {
@@ -222,7 +222,7 @@ describe("feat/fix finalization", () => {
           stderr: "",
         };
       }
-      if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/10/comments") {
+      if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/10/comments?per_page=100") {
         return { exitCode: 0, stdout: JSON.stringify([]), stderr: "" };
       }
       if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/9/comments" && args.includes("POST")) {
@@ -284,6 +284,54 @@ describe("feat/fix finalization", () => {
       assert.ok(jiraTransitions.some((t) => t.key === "SF-9" && t.transitionId === "31"));
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("pushes targetBranch to origin remote before creating PR when origin exists", async () => {
+    const repoDir = createTempProject({ defaultBranch: "main" });
+    const bareRemote = mkdtempSync(path.join(tmpdir(), "sf-fin-remote-"));
+    git(bareRemote, ["init", "--bare"]);
+    git(repoDir, ["remote", "add", "origin", bareRemote]);
+    git(repoDir, ["checkout", "-b", "feat/pushed-branch"]);
+    writeFileSync(path.join(repoDir, "feature.mjs"), "export const pushed = true;\n", "utf8");
+    git(repoDir, ["add", "feature.mjs"]);
+    git(repoDir, ["commit", "-m", "feat: add pushed module"]);
+
+    const events = [];
+    const mockGhExec = async (_cmd, args, opts) => {
+      const endpoint = args[1] || "";
+      if (endpoint === "repos/Gefolgwar/software-factory/issues/1") {
+        return { exitCode: 0, stdout: JSON.stringify({ id: 1, number: 1, title: "Spec: Push", state: "open", labels: [] }), stderr: "" };
+      }
+      if (endpoint === "repos/Gefolgwar/software-factory/issues/1/sub_issues?per_page=100") {
+        return { exitCode: 0, stdout: JSON.stringify([]), stderr: "" };
+      }
+      if (endpoint === "repos/Gefolgwar/software-factory/pulls" && args.includes("POST")) {
+        events.push("gh:create-pr");
+        // At PR creation time, origin must already have feat/pushed-branch
+        const remoteRefs = git(bareRemote, ["show-ref"]);
+        assert.match(remoteRefs, /refs\/heads\/feat\/pushed-branch/);
+        const body = JSON.parse(opts.input);
+        return { exitCode: 0, stdout: JSON.stringify({ number: 55, title: body.title, html_url: "https://example.com/pull/55" }), stderr: "" };
+      }
+      throw new Error(`Unexpected gh: ${args.join(" ")}`);
+    };
+
+    try {
+      const result = await runFinalize({
+        cwd: repoDir,
+        mode: "feat",
+        parentIssueNumber: 1,
+        repo: "Gefolgwar/software-factory",
+        targetBranch: "feat/pushed-branch",
+        exec: mockGhExec,
+      });
+      assert.equal(result.ok, true);
+      assert.equal(result.pushed, true);
+      assert.deepEqual(events, ["gh:create-pr"]);
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+      rmSync(bareRemote, { recursive: true, force: true });
     }
   });
 });

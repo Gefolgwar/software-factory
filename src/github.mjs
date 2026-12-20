@@ -1,55 +1,10 @@
-import { execFile } from "node:child_process";
-
-function defaultExec(cmd, args, options = {}) {
-  return new Promise((resolve) => {
-    execFile(
-      cmd,
-      args,
-      {
-        cwd: options.cwd,
-        env: options.env,
-        windowsHide: true,
-        ...(options.input !== undefined ? {} : {}),
-      },
-      (error, stdout, stderr) => {
-        if (error) {
-          const exitCode = typeof error.code === "number" ? error.code : 1;
-          resolve({ exitCode, stdout: stdout ?? "", stderr: stderr || error.message });
-          return;
-        }
-        resolve({ exitCode: 0, stdout: stdout ?? "", stderr: stderr ?? "" });
-      }
-    );
-  });
-}
-
-function defaultExecWithInput(cmd, args, options = {}) {
-  if (options.input === undefined) {
-    return defaultExec(cmd, args, options);
-  }
-  return new Promise((resolve) => {
-    const child = execFile(
-      cmd,
-      args,
-      { cwd: options.cwd, env: options.env, windowsHide: true },
-      (error, stdout, stderr) => {
-        if (error) {
-          const exitCode = typeof error.code === "number" ? error.code : 1;
-          resolve({ exitCode, stdout: stdout ?? "", stderr: stderr || error.message });
-          return;
-        }
-        resolve({ exitCode: 0, stdout: stdout ?? "", stderr: stderr ?? "" });
-      }
-    );
-    child.stdin.end(options.input);
-  });
-}
+import { defaultExec } from "./shared.mjs";
 
 export function createGitHubClient({
   repo,
   cwd = process.cwd(),
   env = process.env,
-  exec = defaultExecWithInput,
+  exec = defaultExec,
 } = {}) {
   let cachedRepo = repo ?? null;
 
@@ -84,6 +39,22 @@ export function createGitHubClient({
       return runGhJson(args, JSON.stringify(body));
     }
     return runGhJson(args);
+  }
+
+  async function apiPaginate(baseEndpoint) {
+    const sep = baseEndpoint.includes("?") ? "&" : "?";
+    const all = [];
+    for (let page = 1; ; page += 1) {
+      const endpoint =
+        page === 1
+          ? `${baseEndpoint}${sep}per_page=100`
+          : `${baseEndpoint}${sep}per_page=100&page=${page}`;
+      const items = await apiJson(endpoint);
+      if (!Array.isArray(items) || items.length === 0) break;
+      all.push(...items);
+      if (items.length < 100) break;
+    }
+    return all;
   }
 
   async function getIssue(issueNumber) {
@@ -148,18 +119,37 @@ export function createGitHubClient({
     createSubIssue,
     addBlockedBy,
 
+    async updateIssue(issueNumber, { title, body, state, labels } = {}) {
+      if (!issueNumber) throw new Error("issueNumber is required.");
+      const slug = await resolveRepo();
+      const patch = {};
+      if (title !== undefined) patch.title = title;
+      if (body !== undefined) patch.body = body;
+      if (state !== undefined) patch.state = state;
+      if (labels !== undefined) patch.labels = labels;
+      const updated = await apiJson(`repos/${slug}/issues/${Number(issueNumber)}`, {
+        method: "PATCH",
+        body: patch,
+      });
+      return {
+        number: updated.number ?? Number(issueNumber),
+        title: updated.title,
+        body: updated.body,
+        state: updated.state,
+        url: updated.html_url,
+      };
+    },
+
     async listSubIssues(parentNumber) {
       if (!parentNumber) throw new Error("parentNumber is required.");
       const slug = await resolveRepo();
-      const items = await apiJson(`repos/${slug}/issues/${Number(parentNumber)}/sub_issues?per_page=100`);
-      return Array.isArray(items) ? items : [];
+      return apiPaginate(`repos/${slug}/issues/${Number(parentNumber)}/sub_issues`);
     },
 
     async listBlockedBy(issueNumber) {
       if (!issueNumber) throw new Error("issueNumber is required.");
       const slug = await resolveRepo();
-      const items = await apiJson(`repos/${slug}/issues/${Number(issueNumber)}/dependencies/blocked_by`);
-      return Array.isArray(items) ? items : [];
+      return apiPaginate(`repos/${slug}/issues/${Number(issueNumber)}/dependencies/blocked_by`);
     },
 
     async getSpecTree(parentNumber) {
@@ -194,6 +184,7 @@ export function createGitHubClient({
           id: spec.id,
           number: spec.number,
           title: spec.title,
+          body: spec.body || "",
           state: spec.state,
           url: spec.html_url,
           labels: (spec.labels || []).map((l) => (typeof l === "string" ? l : l.name)).filter(Boolean),
@@ -228,8 +219,7 @@ export function createGitHubClient({
     async listComments(issueNumber) {
       if (!issueNumber) throw new Error("issueNumber is required.");
       const slug = await resolveRepo();
-      const items = await apiJson(`repos/${slug}/issues/${Number(issueNumber)}/comments`);
-      return Array.isArray(items) ? items : [];
+      return apiPaginate(`repos/${slug}/issues/${Number(issueNumber)}/comments`);
     },
 
     async removeLabel(issueNumber, label) {

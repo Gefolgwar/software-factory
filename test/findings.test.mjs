@@ -102,9 +102,23 @@ describe("Tagged Finding -> Fix -> Report engine", () => {
       }
       if (args[0] === "api" && /issues\/\d+$/.test(endpoint) && args.includes("PATCH")) {
         const num = Number(endpoint.match(/issues\/(\d+)$/)[1]);
-        ghClosures.push(num);
-        events.push(`gh:close:#${num}`);
-        return { exitCode: 0, stdout: JSON.stringify({ number: num, state: "closed", html_url: `https://github.com/Gefolgwar/software-factory/issues/${num}` }), stderr: "" };
+        const body = JSON.parse(opts.input || "{}");
+        if (body.state === "closed") {
+          ghClosures.push(num);
+          events.push(`gh:close:#${num}`);
+          return { exitCode: 0, stdout: JSON.stringify({ number: num, state: "closed", html_url: `https://github.com/Gefolgwar/software-factory/issues/${num}` }), stderr: "" };
+        }
+        const existing = createdIssues.find((i) => i.num === num);
+        if (existing && body.body !== undefined) {
+          existing.body = body.body;
+        }
+        events.push(`gh:update:#${num}`);
+        return { exitCode: 0, stdout: JSON.stringify({ number: num, body: body.body, state: "open", html_url: `https://github.com/Gefolgwar/software-factory/issues/${num}` }), stderr: "" };
+      }
+      if (args[0] === "api" && /issues\/\d+\/labels\/in-progress$/.test(endpoint) && args.includes("DELETE")) {
+        const num = Number(endpoint.match(/issues\/(\d+)\/labels/)[1]);
+        events.push(`gh:unlabel:#${num}:in-progress`);
+        return { exitCode: 0, stdout: JSON.stringify({ removed: "in-progress" }), stderr: "" };
       }
       throw new Error(`Unexpected gh args: ${args.join(" ")}`);
     };
@@ -231,8 +245,10 @@ describe("Tagged Finding -> Fix -> Report engine", () => {
       assert.equal(result.resolved[0].jiraKey, "SF-50");
       assert.match(result.resolved[0].commitSha, /^[0-9a-f]{7,40}$/);
 
-      // GitHub issue has stage label + ready-for-agent
+      // GitHub issue has stage label + ready-for-agent, and persisted Jira key on body
       assert.deepEqual(createdIssues[0].labels, ["factory:security", "ready-for-agent"]);
+      assert.match(createdIssues[0].body, /Jira: SF-50/);
+      assert.ok(events.includes("gh:unlabel:#100:in-progress"), "expected in-progress label removed on close");
       // Jira sub-task linked to SF-1
       assert.equal(createdSubTasks[0].body.fields.parent.key, "SF-1");
 
@@ -300,8 +316,12 @@ describe("Tagged Finding -> Fix -> Report engine", () => {
         return { exitCode: 0, stdout: JSON.stringify({ id: 1, html_url: "https://example.com/c" }), stderr: "" };
       }
       if (args[0] === "api" && /issues\/\d+$/.test(endpoint) && args.includes("PATCH")) {
-        ghClosures.push(Number(endpoint.match(/issues\/(\d+)$/)[1]));
-        return { exitCode: 0, stdout: JSON.stringify({ number: 1, state: "closed" }), stderr: "" };
+        const body = JSON.parse(opts.input || "{}");
+        if (body.state === "closed") {
+          ghClosures.push(Number(endpoint.match(/issues\/(\d+)$/)[1]));
+          return { exitCode: 0, stdout: JSON.stringify({ number: 1, state: "closed" }), stderr: "" };
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ number: Number(endpoint.match(/issues\/(\d+)$/)[1]), body: body.body, state: "open" }), stderr: "" };
       }
       throw new Error(`Unexpected gh args: ${args.join(" ")}`);
     };
