@@ -17,6 +17,8 @@ import {
   resolveTargetBranch,
 } from "../src/worktree.mjs";
 import { runFrontierExecutor } from "../src/executor.mjs";
+import { runFindingsEngine } from "../src/findings.mjs";
+import { runFinalize } from "../src/finalize.mjs";
 
 function writeJson(payload, exitCode = 0) {
   process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
@@ -476,13 +478,96 @@ export async function runCliCommand(argv, deps = {}) {
     return { exitCode: result.ok ? 0 : 1, payload: result };
   }
 
+  if (command === "finding-run") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        cwd: { type: "string" },
+        parent: { type: "string" },
+        "jira-parent": { type: "string" },
+        repo: { type: "string" },
+        "target-branch": { type: "string" },
+        stage: { type: "string" },
+        "stage-pass": { type: "string" },
+        "total-passes": { type: "string" },
+        "findings-file": { type: "string" },
+        findings: { type: "string" },
+        workspace: { type: "string" },
+        "reuse-idle": { type: "boolean" },
+        timeout: { type: "string" },
+        "temp-base": { type: "string" },
+      },
+      strict: true,
+    });
+    const rawFindings = values["findings-file"]
+      ? await readFile(values["findings-file"], "utf8")
+      : values.findings || "[]";
+    const findings = JSON.parse(rawFindings);
+    const result = await runFindingsEngine({
+      cwd: values.cwd || process.cwd(),
+      parentIssueNumber: Number(values.parent),
+      jiraParentKey: values["jira-parent"],
+      repo: values.repo,
+      targetBranch: values["target-branch"],
+      stage: values.stage,
+      findings,
+      stagePass: values["stage-pass"] ? Number.parseInt(values["stage-pass"], 10) : 1,
+      totalPasses: values["total-passes"] ? Number.parseInt(values["total-passes"], 10) : 1,
+      workspaceId: values.workspace,
+      reuseIdle: Boolean(values["reuse-idle"]),
+      timeoutMs: values.timeout ? Number.parseInt(values.timeout, 10) : undefined,
+      ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
+      ...deps,
+    });
+    return { exitCode: result.ok ? 0 : 1, payload: result };
+  }
+
+  if (command === "finalize") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        cwd: { type: "string" },
+        mode: { type: "string" },
+        parent: { type: "string" },
+        "jira-parent": { type: "string" },
+        repo: { type: "string" },
+        "target-branch": { type: "string" },
+        "base-branch": { type: "string" },
+        "pr-title": { type: "string" },
+        before: { type: "string" },
+        after: { type: "string" },
+        door: { type: "string" },
+        "blast-radius": { type: "string" },
+      },
+      strict: true,
+    });
+    const result = await runFinalize({
+      cwd: values.cwd || process.cwd(),
+      mode: values.mode,
+      parentIssueNumber: Number(values.parent),
+      jiraParentKey: values["jira-parent"],
+      repo: values.repo,
+      targetBranch: values["target-branch"],
+      baseBranch: values["base-branch"],
+      prTitle: values["pr-title"],
+      beforeEvidence: values.before,
+      afterEvidence: values.after,
+      mergeDanger: {
+        ...(values.door ? { door: values.door } : {}),
+        ...(values["blast-radius"] ? { blastRadius: values["blast-radius"] } : {}),
+      },
+      ...deps,
+    });
+    return { exitCode: result.ok ? 0 : 1, payload: result };
+  }
+
   return {
     exitCode: 1,
     payload: {
       ok: false,
       error: command
         ? `Unknown command: ${command}`
-        : "Missing command. Expected: preflight | jira | github | herdr-spawn | herdr-status | herdr-prompt | herdr-read | herdr-cleanup | grill | worktree-branch | worktree-create | worktree-merge | worktree-cleanup | execute",
+        : "Missing command. Expected: preflight | jira | github | herdr-spawn | herdr-status | herdr-prompt | herdr-read | herdr-cleanup | grill | worktree-branch | worktree-create | worktree-merge | worktree-cleanup | execute | finding-run | finalize",
     },
   };
 }

@@ -302,6 +302,133 @@ describe("factory-cli entrypoint", () => {
       assert.equal(execRes.exitCode, 0);
       assert.equal(execRes.payload.ok, true);
       assert.equal(execRes.payload.targetBranch, "feat/cli-slice");
+
+      const findingsFile = path.join(tempBase, "findings.json");
+      writeFileSync(
+        findingsFile,
+        JSON.stringify([{ title: "CLI finding", description: "Fix export" }]),
+        "utf8"
+      );
+
+      const findingRunRes = await runCliCommand(
+        [
+          "finding-run",
+          "--cwd",
+          repoDir,
+          "--parent",
+          "1",
+          "--jira-parent",
+          "SF-1",
+          "--repo",
+          "Gefolgwar/software-factory",
+          "--target-branch",
+          "feat/cli-slice",
+          "--stage",
+          "review",
+          "--stage-pass",
+          "3",
+          "--findings-file",
+          findingsFile,
+          "--temp-base",
+          tempBase,
+        ],
+        {
+          env: {
+            ...process.env,
+            JIRA_BASE_URL: "https://jira.example.com",
+            JIRA_EMAIL: "bot@example.com",
+            JIRA_API_TOKEN: "secret",
+          },
+          exec: async (cmd, args) => {
+            const endpoint = args[1] || "";
+            if (cmd === "gh" && endpoint === "repos/Gefolgwar/software-factory/issues" && args.includes("POST")) {
+              return { exitCode: 0, stdout: JSON.stringify({ id: 910, number: 77, title: "CLI finding", html_url: "https://github.com/Gefolgwar/software-factory/issues/77" }), stderr: "" };
+            }
+            if (cmd === "gh" && endpoint === "repos/Gefolgwar/software-factory/issues/1/sub_issues") {
+              return { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+            }
+            if (cmd === "gh" && /labels$/.test(endpoint)) {
+              return { exitCode: 0, stdout: JSON.stringify([{ name: "ready-for-human" }]), stderr: "" };
+            }
+            if (cmd === "gh" && /comments$/.test(endpoint)) {
+              return { exitCode: 0, stdout: JSON.stringify({ id: 1, html_url: "https://example.com/c" }), stderr: "" };
+            }
+            throw new Error(`Unexpected exec: ${cmd} ${args.join(" ")}`);
+          },
+          fetch: async (url, init = {}) => {
+            if (url.endsWith("/rest/api/3/issue")) {
+              return { ok: true, status: 201, text: async () => JSON.stringify({ id: "77", key: "SF-77" }) };
+            }
+            if (url.endsWith("/remotelink")) {
+              return { ok: true, status: 201, text: async () => JSON.stringify({ id: "rl-1" }) };
+            }
+            if (url.endsWith("/transitions") && (!init.method || init.method === "GET")) {
+              return { ok: true, status: 200, text: async () => JSON.stringify({ transitions: [{ id: "41", name: "Blocked", to: { name: "Blocked" } }] }) };
+            }
+            if (url.endsWith("/transitions") && init.method === "POST") {
+              return { ok: true, status: 204, text: async () => "" };
+            }
+            throw new Error(`Unexpected fetch: ${url}`);
+          },
+        }
+      );
+      assert.equal(findingRunRes.exitCode, 1);
+      assert.equal(findingRunRes.payload.escalated, true);
+      assert.equal(findingRunRes.payload.stageLabel, "factory:review");
+
+      const finalizeRes = await runCliCommand(
+        [
+          "finalize",
+          "--cwd",
+          repoDir,
+          "--mode",
+          "fix",
+          "--parent",
+          "1",
+          "--jira-parent",
+          "SF-1",
+          "--repo",
+          "Gefolgwar/software-factory",
+          "--target-branch",
+          "feat/cli-slice",
+        ],
+        {
+          env: {
+            ...process.env,
+            JIRA_BASE_URL: "https://jira.example.com",
+            JIRA_EMAIL: "bot@example.com",
+            JIRA_API_TOKEN: "secret",
+          },
+          exec: async (cmd, args) => {
+            const endpoint = args[1] || "";
+            if (cmd === "gh" && endpoint === "repos/Gefolgwar/software-factory/issues/1" && args.includes("PATCH")) {
+              return { exitCode: 0, stdout: JSON.stringify({ number: 1, state: "closed", html_url: "https://example.com/1" }), stderr: "" };
+            }
+            if (cmd === "gh" && endpoint === "repos/Gefolgwar/software-factory/issues/1") {
+              return { exitCode: 0, stdout: JSON.stringify({ id: 1, number: 1, title: "Spec", state: "open", labels: [] }), stderr: "" };
+            }
+            if (cmd === "gh" && endpoint === "repos/Gefolgwar/software-factory/issues/1/sub_issues?per_page=100") {
+              return { exitCode: 0, stdout: JSON.stringify([]), stderr: "" };
+            }
+            if (cmd === "gh" && endpoint === "repos/Gefolgwar/software-factory/issues/1/comments") {
+              return { exitCode: 0, stdout: JSON.stringify({ id: 5, html_url: "https://example.com/c5" }), stderr: "" };
+            }
+            throw new Error(`Unexpected exec: ${cmd} ${args.join(" ")}`);
+          },
+          fetch: async (url, init = {}) => {
+            if (url.endsWith("/transitions") && (!init.method || init.method === "GET")) {
+              return { ok: true, status: 200, text: async () => JSON.stringify({ transitions: [{ id: "31", name: "Done", to: { name: "Done" } }] }) };
+            }
+            if (url.endsWith("/transitions") && init.method === "POST") {
+              return { ok: true, status: 204, text: async () => "" };
+            }
+            throw new Error(`Unexpected fetch: ${url}`);
+          },
+        }
+      );
+      assert.equal(finalizeRes.exitCode, 0);
+      assert.equal(finalizeRes.payload.ok, true);
+      assert.equal(finalizeRes.payload.specClosed, true);
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
       rmSync(tempBase, { recursive: true, force: true });

@@ -1,0 +1,289 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { runFinalize } from "../src/finalize.mjs";
+
+function git(cwd, args) {
+  return execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true }).trim();
+}
+
+function createTempProject({ defaultBranch = "main" } = {}) {
+  const dir = mkdtempSync(path.join(tmpdir(), "sf-fin-repo-"));
+  git(dir, ["init", "-b", defaultBranch]);
+  git(dir, ["config", "user.name", "Factory Test"]);
+  git(dir, ["config", "user.email", "factory@example.com"]);
+  git(dir, ["config", "core.autocrlf", "false"]);
+
+  mkdirSync(path.join(dir, ".claude"), { recursive: true });
+  writeFileSync(
+    path.join(dir, ".claude", "factory.json"),
+    JSON.stringify({
+      jira: {
+        projectKey: "SF",
+        issueTypes: { parent: "Story", subTask: "Sub-task" },
+        statuses: {
+          todo: "To Do",
+          inProgress: "In Progress",
+          inReview: "In Review",
+          done: "Done",
+          blocked: "Blocked",
+        },
+      },
+      git: { defaultBranch, branchPattern: "feat/<slug>" },
+      checks: {
+        test: "node -e \"process.exit(0)\"",
+        lint: "node -e \"process.exit(0)\"",
+      },
+      maxConcurrency: 3,
+      maxReworkPasses: 2,
+    }),
+    "utf8"
+  );
+  writeFileSync(path.join(dir, "index.mjs"), "export const ok = true;\n", "utf8");
+  git(dir, ["add", "."]);
+  git(dir, ["commit", "-m", "chore: init"]);
+  return dir;
+}
+
+describe("feat/fix finalization", () => {
+  it("opens a /pr formatted GitHub PR with Closes #<spec>, Jira parent key, closed tickets, and Fix Reports for feat, and transitions Jira to inReview", async () => {
+    const repoDir = createTempProject({ defaultBranch: "main" });
+    git(repoDir, ["checkout", "-b", "feat/demo-feature"]);
+    const prPayloads = [];
+    const jiraTransitions = [];
+    const ghClosures = [];
+
+    const mockGhExec = async (cmd, args, opts) => {
+      assert.equal(cmd, "gh");
+      const endpoint = args[1] || "";
+      if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/1") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            id: 1001,
+            number: 1,
+            title: "Spec: Demo Feature",
+            state: "open",
+            html_url: "https://github.com/Gefolgwar/software-factory/issues/1",
+            labels: [{ name: "spec" }],
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/1/sub_issues?per_page=100") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([
+            { id: 1002, number: 2, title: "1. Slice A", state: "closed", html_url: "https://github.com/Gefolgwar/software-factory/issues/2", labels: [] },
+            { id: 1003, number: 3, title: "Fix XSS", state: "closed", html_url: "https://github.com/Gefolgwar/software-factory/issues/3", labels: [{ name: "factory:security" }] },
+          ]),
+          stderr: "",
+        };
+      }
+      if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/3/comments") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([
+            { id: 9, body: "## Fix Report\n\n- **Root Cause:** Unescaped output\n- **Changes Made:** Escaped HTML\n- **Commit SHA:** abc1234\n- **Verification Output:** `npm test` (exit 0)" },
+          ]),
+          stderr: "",
+        };
+      }
+      if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/2/comments") {
+        return { exitCode: 0, stdout: JSON.stringify([]), stderr: "" };
+      }
+      if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/pulls" && args.includes("POST")) {
+        const body = JSON.parse(opts.input);
+        prPayloads.push(body);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            number: 42,
+            html_url: "https://github.com/Gefolgwar/software-factory/pull/42",
+            title: body.title,
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "api" && /issues\/\d+$/.test(endpoint) && args.includes("PATCH")) {
+        ghClosures.push(Number(endpoint.match(/issues\/(\d+)$/)[1]));
+        return { exitCode: 0, stdout: JSON.stringify({ number: 1, state: "closed" }), stderr: "" };
+      }
+      throw new Error(`Unexpected gh args: ${args.join(" ")}`);
+    };
+
+    const mockFetch = async (url, init = {}) => {
+      if (url.endsWith("/transitions") && (!init.method || init.method === "GET")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            transitions: [
+              { id: "25", name: "In Review", to: { name: "In Review" } },
+              { id: "31", name: "Done", to: { name: "Done" } },
+            ],
+          }),
+        };
+      }
+      if (url.endsWith("/transitions") && init.method === "POST") {
+        const key = url.match(/\/issue\/([^/]+)\/transitions/)[1];
+        jiraTransitions.push({ key, transitionId: JSON.parse(init.body).transition.id });
+        return { ok: true, status: 204, text: async () => "" };
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    try {
+      const result = await runFinalize({
+        cwd: repoDir,
+        mode: "feat",
+        parentIssueNumber: 1,
+        jiraParentKey: "SF-1",
+        repo: "Gefolgwar/software-factory",
+        targetBranch: "feat/demo-feature",
+        beforeEvidence: "0 failing -> feature not implemented",
+        afterEvidence: "34/34 tests passing (`npm test`)",
+        mergeDanger: { door: "two-way", blastRadius: "medium", notes: "Additive module changes" },
+        env: {
+          ...process.env,
+          JIRA_BASE_URL: "https://jira.example.com",
+          JIRA_EMAIL: "bot@example.com",
+          JIRA_API_TOKEN: "secret",
+        },
+        fetch: mockFetch,
+        exec: mockGhExec,
+      });
+
+      assert.equal(result.ok, true);
+      assert.equal(result.mode, "feat");
+      assert.equal(result.pr.number, 42);
+      assert.equal(result.jiraStatus, "In Review");
+      assert.deepEqual(ghClosures, []); // feat does NOT close spec immediately; PR has Closes #1
+
+      assert.equal(prPayloads.length, 1);
+      const pr = prPayloads[0];
+      assert.equal(pr.head, "feat/demo-feature");
+      assert.equal(pr.base, "main");
+      assert.match(pr.body, /## Summary/);
+      assert.match(pr.body, /## Evidence/);
+      assert.match(pr.body, /\*\*Before:\*\*/);
+      assert.match(pr.body, /\*\*After:\*\*/);
+      assert.match(pr.body, /## Merge Danger/);
+      assert.match(pr.body, /\*\*Door:\*\* two-way/);
+      assert.match(pr.body, /\*\*Blast Radius:\*\* medium/);
+      assert.match(pr.body, /Closes #1/);
+      assert.match(pr.body, /SF-1/);
+      assert.match(pr.body, /#2/);
+      assert.match(pr.body, /#3/);
+      assert.match(pr.body, /## Fix Report/);
+      assert.match(pr.body, /abc1234/);
+      assert.ok(jiraTransitions.some((t) => t.key === "SF-1" && t.transitionId === "25"));
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("posts Final Factory Summary, closes Spec issue immediately, and transitions Jira parent to done for fix mode", async () => {
+    const repoDir = createTempProject({ defaultBranch: "main" });
+    git(repoDir, ["checkout", "-b", "hotfix/null-deref"]);
+    const ghComments = [];
+    const ghClosures = [];
+    const jiraTransitions = [];
+
+    const mockGhExec = async (cmd, args, opts) => {
+      const endpoint = args[1] || "";
+      if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/9" && args.includes("PATCH")) {
+        ghClosures.push(9);
+        return { exitCode: 0, stdout: JSON.stringify({ number: 9, state: "closed", html_url: "https://github.com/Gefolgwar/software-factory/issues/9" }), stderr: "" };
+      }
+      if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/9") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            id: 1009,
+            number: 9,
+            title: "Spec: Fix null deref",
+            state: "open",
+            html_url: "https://github.com/Gefolgwar/software-factory/issues/9",
+            labels: [{ name: "spec" }],
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/9/sub_issues?per_page=100") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([
+            { id: 1010, number: 10, title: "1. Guard null input", state: "closed", html_url: "https://github.com/Gefolgwar/software-factory/issues/10", labels: [] },
+          ]),
+          stderr: "",
+        };
+      }
+      if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/10/comments") {
+        return { exitCode: 0, stdout: JSON.stringify([]), stderr: "" };
+      }
+      if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/9/comments" && args.includes("POST")) {
+        const body = JSON.parse(opts.input);
+        ghComments.push({ num: 9, body: body.body });
+        return { exitCode: 0, stdout: JSON.stringify({ id: 77, html_url: "https://github.com/Gefolgwar/software-factory/issues/9#c77" }), stderr: "" };
+      }
+      if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/pulls") {
+        throw new Error("fix mode must not open a PR");
+      }
+      throw new Error(`Unexpected gh args: ${args.join(" ")}`);
+    };
+
+    const mockFetch = async (url, init = {}) => {
+      if (url.endsWith("/transitions") && (!init.method || init.method === "GET")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ transitions: [{ id: "31", name: "Done", to: { name: "Done" } }] }),
+        };
+      }
+      if (url.endsWith("/transitions") && init.method === "POST") {
+        const key = url.match(/\/issue\/([^/]+)\/transitions/)[1];
+        jiraTransitions.push({ key, transitionId: JSON.parse(init.body).transition.id });
+        return { ok: true, status: 204, text: async () => "" };
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    try {
+      const result = await runFinalize({
+        cwd: repoDir,
+        mode: "fix",
+        parentIssueNumber: 9,
+        jiraParentKey: "SF-9",
+        repo: "Gefolgwar/software-factory",
+        targetBranch: "hotfix/null-deref",
+        afterEvidence: "35/35 tests passing",
+        env: {
+          ...process.env,
+          JIRA_BASE_URL: "https://jira.example.com",
+          JIRA_EMAIL: "bot@example.com",
+          JIRA_API_TOKEN: "secret",
+        },
+        fetch: mockFetch,
+        exec: mockGhExec,
+      });
+
+      assert.equal(result.ok, true);
+      assert.equal(result.mode, "fix");
+      assert.equal(result.specClosed, true);
+      assert.equal(result.jiraStatus, "Done");
+      assert.equal(ghComments.length, 1);
+      assert.match(ghComments[0].body, /## Final Factory Summary/);
+      assert.match(ghComments[0].body, /SF-9/);
+      assert.match(ghComments[0].body, /#10/);
+      assert.match(ghComments[0].body, /hotfix\/null-deref/);
+      assert.deepEqual(ghClosures, [9]);
+      assert.ok(jiraTransitions.some((t) => t.key === "SF-9" && t.transitionId === "31"));
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+});
