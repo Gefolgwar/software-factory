@@ -59,4 +59,27 @@ describe("factory-cli entrypoint", () => {
     assert.equal(payload.ok, false);
     assert.match(payload.error, /Unknown command/);
   });
+
+  it("exits non-zero with structured JSON error for invalid jira or github subcommands without writing repo clutter", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-cli-trackers-"));
+    try {
+      const jiraRes = await runCli(["jira", "unknown-action", "--cwd", dir], {
+        env: { JIRA_BASE_URL: "", JIRA_EMAIL: "", JIRA_API_TOKEN: "" },
+      });
+      assert.notEqual(jiraRes.exitCode, 0);
+      const jiraPayload = JSON.parse(jiraRes.stdout);
+      assert.equal(jiraPayload.ok, false);
+      assert.match(jiraPayload.error, /Unknown jira action/);
+
+      const ghRes = await runCli(["github", "unknown-action", "--cwd", dir]);
+      assert.notEqual(ghRes.exitCode, 0);
+      const ghPayload = JSON.parse(ghRes.stdout);
+      assert.equal(ghPayload.ok, false);
+      assert.match(ghPayload.error, /Unknown github action/);
+
+      assert.deepEqual(readdirSync(dir), []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
