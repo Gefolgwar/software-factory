@@ -1,0 +1,30 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+describe("plugin manifest & package contract", () => {
+  it("provides a valid .claude-plugin/plugin.json with zero external dependencies", () => {
+    const manifestPath = path.join(rootDir, ".claude-plugin", "plugin.json");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+
+    assert.equal(manifest.name, "software-factory");
+    assert.equal(typeof manifest.version, "string");
+    assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
+    assert.equal(typeof manifest.description, "string");
+    assert.ok(manifest.description.length > 0);
+    assert.ok(Array.isArray(manifest.skills));
+    assert.ok(manifest.skills.includes("./skills/factory"));
+
+    const pkgPath = path.join(rootDir, "package.json");
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+    assert.equal(pkg.type, "module");
+    assert.deepEqual(pkg.bin, { "factory-cli": "./bin/factory-cli.mjs" });
+    assert.equal(pkg.scripts?.test, "node --test");
+    assert.equal(pkg.dependencies, undefined);
+    assert.equal(pkg.devDependencies, undefined);
+  });
+});

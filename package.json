@@ -1,0 +1,15 @@
+{
+  "name": "software-factory",
+  "version": "0.1.0",
+  "description": "Zero-dependency ESM CLI helper and Claude Code plugin for Software Factory.",
+  "type": "module",
+  "bin": {
+    "factory-cli": "./bin/factory-cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "name": "software-factory",
+  "version": "0.1.0",
+  "description": "Autonomous spec-driven software factory orchestrating Herdr, GitHub Issues, Jira, and quality loops with zero repository clutter.",
+  "author": {
+    "name": "Gefolgwar"
+  },
+  "license": "MIT",
+  "keywords": [
+    "software-factory",
+    "herdr",
+    "spec-kit",
+    "jira",
+    "github",
+    "tdd"
+  ],
+  "skills": [
+    "./skills/factory"
+  ]
+}
