@@ -178,6 +178,7 @@ export function createGitHubClient({
             id: sub.id,
             number: sub.number,
             title: sub.title,
+            body: sub.body || "",
             state: sub.state,
             url: sub.html_url,
             labels,
