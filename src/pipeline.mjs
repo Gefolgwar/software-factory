@@ -1,7 +1,7 @@
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createGitHubClient } from "./github.mjs";
-import { createJiraClient } from "./jira.mjs";
+import { createOpenProjectClient } from "./openproject.mjs";
 import { runPreflight } from "./preflight.mjs";
 import { runGrillingLoop } from "./grilling.mjs";
 import { createHerdrCoordinator } from "./herdr.mjs";
@@ -10,9 +10,10 @@ import { runFindingsEngine } from "./findings.mjs";
 import { runQualityLoop } from "./quality.mjs";
 import { runFinalize } from "./finalize.mjs";
 import { slugify } from "./worktree.mjs";
+import { discoverSkills, formatSkillInstructions, selectRelevantSkills } from "./skills.mjs";
 import {
   defaultExec,
-  extractJiraKey,
+  extractOpenProjectKey,
   extractJsonObject,
   loadConfig,
   QUALITY_STAGE_ORDER,
@@ -353,7 +354,7 @@ export async function checkSpecConsistency({ cwd = process.cwd(), spec = {}, tic
   };
 }
 
-function formatSpecBody({ spec, mode, jiraParentKey }) {
+function formatSpecBody({ spec, mode, opParentKey }) {
   const stories = (spec.userStories || [])
     .map((s, idx) => (typeof s === "string" ? `${idx + 1}. ${s}` : `${idx + 1}. ${s.title || JSON.stringify(s)}`))
     .join("\n");
@@ -361,7 +362,7 @@ function formatSpecBody({ spec, mode, jiraParentKey }) {
   return [
     "## Metadata",
     `- Mode: \`${mode}\``,
-    jiraParentKey ? `- Jira: ${jiraParentKey}` : null,
+    opParentKey ? `- OpenProject: ${opParentKey}` : null,
     "",
     "## Problem Statement",
     spec.problem || "",
@@ -377,12 +378,12 @@ function formatSpecBody({ spec, mode, jiraParentKey }) {
     .join("\n");
 }
 
-function formatTicketBody({ ticket, specIssueNumber, jiraKey }) {
+function formatTicketBody({ ticket, specIssueNumber, openProjectKey }) {
   const criteria = (ticket.acceptanceCriteria || []).map((c) => `- [ ] ${c}`).join("\n");
   return [
     "## Parent",
     `#${specIssueNumber}`,
-    jiraKey ? `Jira: ${jiraKey}` : null,
+    openProjectKey ? `OpenProject: ${openProjectKey}` : null,
     "",
     "## What to build",
     ticket.body || ticket.title,
@@ -393,16 +394,16 @@ function formatTicketBody({ ticket, specIssueNumber, jiraKey }) {
     .join("\n");
 }
 
-async function publishTicketsToTrackers({ gh, jira, specIssueNumber, jiraParentKey, tickets }) {
+async function publishTicketsToTrackers({ gh, op, specIssueNumber, opParentKey, tickets }) {
   const idToIssue = new Map();
+  const idToOpKey = new Map();
   const publishedTickets = [];
 
   for (const ticket of tickets) {
-    const jiraSub = await jira.createSubTask({
-      parentKey: jiraParentKey,
+    const opSub = await op.createSubTask({
+      parentKey: opParentKey,
       summary: ticket.title,
       description: (ticket.acceptanceCriteria || []).join("\n"),
-      labels: ["software-factory"],
     });
 
     const subIssue = await gh.createSubIssue({
@@ -411,23 +412,24 @@ async function publishTicketsToTrackers({ gh, jira, specIssueNumber, jiraParentK
       body: formatTicketBody({
         ticket,
         specIssueNumber,
-        jiraKey: jiraSub.key,
+        openProjectKey: opSub.key,
       }),
       labels: ["ready-for-agent"],
     });
 
-    await jira.linkGitHubUrl(jiraSub.key, {
+    await op.linkGitHubUrl(opSub.key, {
       url: subIssue.url,
       title: `GitHub Ticket #${subIssue.number}: ${ticket.title}`,
     });
 
     idToIssue.set(ticket.id, subIssue.number);
+    idToOpKey.set(ticket.id, opSub.key);
     publishedTickets.push({
       id: ticket.id,
       issueNumber: subIssue.number,
       url: subIssue.url,
-      jiraKey: jiraSub.key,
-      jiraUrl: jiraSub.url,
+      openProjectKey: opSub.key,
+      openProjectUrl: opSub.url,
       blockedBy: ticket.blockedBy || [],
     });
   }
@@ -437,6 +439,13 @@ async function publishTicketsToTrackers({ gh, jira, specIssueNumber, jiraParentK
       const blockerIssueNumber = idToIssue.get(blockerId);
       if (blockerIssueNumber) {
         await gh.addBlockedBy(ticket.issueNumber, blockerIssueNumber);
+      }
+      const blockerOpKey = idToOpKey.get(blockerId);
+      if (blockerOpKey) {
+        await op.addRelation(ticket.openProjectKey, {
+          toKeyOrId: blockerOpKey,
+          type: "blocked",
+        });
       }
     }
   }
@@ -451,7 +460,7 @@ export async function publishPlan({
   spec,
   tickets = [],
   existingSpecIssue,
-  existingJiraParentKey,
+  existingOpParentKey,
   env = process.env,
   fetch: fetchFn = globalThis.fetch,
   exec,
@@ -467,16 +476,15 @@ export async function publishPlan({
 
   const config = await loadConfig(cwd);
   const gh = createGitHubClient({ repo, cwd, env, ...(exec ? { exec } : {}) });
-  const jira = createJiraClient({ env, config, fetch: fetchFn });
+  const op = createOpenProjectClient({ env, config, fetch: fetchFn });
 
-  let jiraParent;
-  if (existingJiraParentKey) {
-    jiraParent = await jira.getIssue(existingJiraParentKey);
+  let opParent;
+  if (existingOpParentKey) {
+    opParent = await op.getWorkPackage(existingOpParentKey);
   } else {
-    jiraParent = await jira.createParentIssue({
+    opParent = await op.createParentWorkPackage({
       summary: spec.title,
       description: `${spec.problem || ""}\n\n${spec.solution || ""}`.trim(),
-      labels: ["software-factory", mode],
     });
   }
 
@@ -484,10 +492,10 @@ export async function publishPlan({
   if (!specIssue) {
     specIssue = await gh.createIssue({
       title: spec.title,
-      body: formatSpecBody({ spec, mode, jiraParentKey: jiraParent.key }),
+      body: formatSpecBody({ spec, mode, opParentKey: opParent.key }),
       labels: ["spec", "ready-for-agent"],
     });
-    await jira.linkGitHubUrl(jiraParent.key, {
+    await op.linkGitHubUrl(opParent.key, {
       url: specIssue.url,
       title: `GitHub Spec #${specIssue.number}: ${spec.title}`,
     });
@@ -495,9 +503,9 @@ export async function publishPlan({
 
   const publishedTickets = await publishTicketsToTrackers({
     gh,
-    jira,
+    op,
     specIssueNumber: specIssue.number,
-    jiraParentKey: jiraParent.key,
+    opParentKey: opParent.key,
     tickets,
   });
 
@@ -505,7 +513,7 @@ export async function publishPlan({
     ok: true,
     mode,
     specIssue,
-    jiraParent,
+    opParent,
     tickets: publishedTickets,
     consistency,
   };
@@ -531,11 +539,11 @@ function groupFindingsByStage(openFindings = []) {
   }
   for (const sub of openFindings) {
     const stage = extractFindingStage(sub.labels);
-    const jiraKey = extractJiraKey(sub);
+    const openProjectKey = extractOpenProjectKey(sub);
     grouped.get(stage).push({
       issueNumber: sub.number,
       issueUrl: sub.url,
-      jiraKey,
+      openProjectKey,
       title: sub.title,
       description: sub.body || sub.title,
     });
@@ -588,7 +596,7 @@ export async function reconstructResumeState({
 
   const config = await loadConfig(cwd);
   const gh = createGitHubClient({ repo, cwd, env, ...(exec ? { exec } : {}) });
-  const jira = createJiraClient({ env, config, fetch: fetchFn });
+  const op = createOpenProjectClient({ env, config, fetch: fetchFn });
 
   const specRaw = await gh.getIssue(specIssueNumber);
   const tree = await gh.getSpecTree(specIssueNumber);
@@ -597,11 +605,11 @@ export async function reconstructResumeState({
   const currentBranch = branchRes.exitCode === 0 ? branchRes.stdout.trim() : "";
 
   const mode = extractModeFromSpecBody(specRaw?.body, currentBranch);
-  const jiraParentKey = extractJiraKey(specRaw);
+  const opParentKey = extractOpenProjectKey(specRaw);
 
-  let jiraParent = null;
-  if (jiraParentKey) {
-    jiraParent = await jira.getIssue(jiraParentKey);
+  let opParent = null;
+  if (opParentKey) {
+    opParent = await op.getWorkPackage(opParentKey);
   }
 
   const openFindings = [];
@@ -646,8 +654,8 @@ export async function reconstructResumeState({
     spec: tree.spec,
     mode,
     currentBranch,
-    jiraParentKey,
-    jiraParent,
+    opParentKey,
+    opParent,
     approved: hasApprovedLabel || hasStartedWork,
     resumePhase,
     subIssues: tree.subIssues,
@@ -666,6 +674,7 @@ async function synthesizePlanInHerdr({
   cwd,
   workspaceId,
   reuseIdle,
+  poolOnly = false,
   timeoutMs,
   exec,
   env,
@@ -674,6 +683,9 @@ async function synthesizePlanInHerdr({
 }) {
   const contributionDoc = await readOptionalText(path.join(cwd, "docs", "contribution.md"));
   const claudeDoc = await readOptionalText(path.join(cwd, "CLAUDE.md"));
+  const skillsCatalog = await discoverSkills({ cwd }).catch(() => ({ all: [] }));
+  const synthSkills = selectRelevantSkills(skillsCatalog, { defaults: ["to-spec", "to-tickets"] });
+  const synthSkillHint = formatSkillInstructions(synthSkills);
   const coordinator = createHerdrCoordinator({ exec, env, tempDir, pollIntervalMs });
 
   const synthPrompt = [
@@ -683,6 +695,7 @@ async function synthesizePlanInHerdr({
     "",
     `Mode: ${mode}`,
     `User Prompt: ${prompt}`,
+    synthSkillHint,
     grillSummary ? `Grilling Summary:\n${grillSummary}` : "",
     contributionDoc ? `docs/contribution.md:\n${contributionDoc}` : "",
     claudeDoc ? `CLAUDE.md:\n${claudeDoc}` : "",
@@ -696,6 +709,8 @@ async function synthesizePlanInHerdr({
       cwd,
       workspaceId,
       reuseIdle,
+      poolOnly,
+      waitForIdleMs: poolOnly ? timeoutMs : 0,
       direction: "right",
     });
     await coordinator.sendPrompt(pane.paneId, synthPrompt, { wait: true, timeoutMs });
@@ -743,8 +758,8 @@ async function runExecuteQualityFinalize({
   repo,
   mode,
   specIssue,
-  jiraParent,
-  jiraParentKey,
+  opParent,
+  opParentKey,
   slug,
   targetBranch: explicitTargetBranch,
   startStage = "review",
@@ -758,6 +773,7 @@ async function runExecuteQualityFinalize({
   maxConcurrency,
   workspaceId,
   reuseIdle,
+  poolOnly,
   timeoutMs,
   tempBase,
   pollIntervalMs,
@@ -782,6 +798,7 @@ async function runExecuteQualityFinalize({
       maxConcurrency,
       workspaceId,
       reuseIdle,
+      poolOnly,
       timeoutMs,
       tempBase,
       pollIntervalMs,
@@ -798,7 +815,7 @@ async function runExecuteQualityFinalize({
         status: "execution_failed",
         mode,
         specIssue,
-        jiraParent,
+        opParent,
         ...(resumeState ? { resumeState } : {}),
         ...(tickets ? { tickets } : {}),
         execution,
@@ -815,7 +832,7 @@ async function runExecuteQualityFinalize({
   const quality = await runQuality({
     cwd,
     parentIssueNumber: specIssue.number,
-    jiraParentKey,
+    opParentKey,
     repo,
     targetBranch,
     startStage,
@@ -839,7 +856,7 @@ async function runExecuteQualityFinalize({
       status: quality.escalated ? "quality_escalated" : "quality_failed",
       mode,
       specIssue,
-      jiraParent,
+      opParent,
       ...(resumeState ? { resumeState } : {}),
       ...(resumedFixes ? { resumedFixes } : {}),
       ...(tickets ? { tickets } : {}),
@@ -853,7 +870,7 @@ async function runExecuteQualityFinalize({
     cwd,
     mode,
     parentIssueNumber: specIssue.number,
-    jiraParentKey,
+    opParentKey,
     repo,
     targetBranch,
     ...evidence,
@@ -869,7 +886,7 @@ async function runExecuteQualityFinalize({
     status: "completed",
     mode,
     specIssue,
-    jiraParent,
+    opParent,
     ...(resumeState ? { resumeState } : {}),
     ...(resumedFixes ? { resumedFixes } : {}),
     ...(tickets ? { tickets } : {}),
@@ -892,6 +909,7 @@ async function handleResumeFlow({
   maxConcurrency,
   workspaceId,
   reuseIdle,
+  poolOnly,
   timeoutMs,
   tempBase,
   pollIntervalMs,
@@ -954,7 +972,7 @@ async function handleResumeFlow({
       spec: resolvedPlan.spec,
       tickets: resolvedPlan.tickets,
       existingSpecIssue: resumeState.spec,
-      existingJiraParentKey: resumeState.jiraParentKey,
+      existingOpParentKey: resumeState.opParentKey,
       env,
       fetch: fetchFn,
       exec,
@@ -987,7 +1005,7 @@ async function handleResumeFlow({
       status: "awaiting_approval",
       approvalPrompt: APPROVAL_PROMPT,
       specIssue: resumeState.spec,
-      jiraParent: resumeState.jiraParent,
+      opParent: resumeState.opParent,
       resumeState,
     };
   }
@@ -1005,14 +1023,15 @@ async function handleResumeFlow({
       repo,
       mode: resolvedMode,
       specIssue: resumeState.spec,
-      jiraParent: resumeState.jiraParent,
-      jiraParentKey: resumeState.jiraParentKey,
+      opParent: resumeState.opParent,
+      opParentKey: resumeState.opParentKey,
       slug: resolvedSlug,
       resumed: true,
       resumeState,
       maxConcurrency,
       workspaceId,
       reuseIdle,
+      poolOnly,
       timeoutMs,
       tempBase,
       pollIntervalMs,
@@ -1049,7 +1068,7 @@ async function handleResumeFlow({
         const fixRes = await runFindings({
           cwd,
           parentIssueNumber: resumeSpecNumber,
-          jiraParentKey: resumeState.jiraParentKey,
+          opParentKey: resumeState.opParentKey,
           repo,
           targetBranch,
           stage,
@@ -1074,7 +1093,7 @@ async function handleResumeFlow({
             status: fixRes.escalated ? "quality_escalated" : "quality_failed",
             mode: resolvedMode,
             specIssue: resumeState.spec,
-            jiraParent: resumeState.jiraParent,
+            opParent: resumeState.opParent,
             resumeState,
             resumedFixes,
           };
@@ -1091,8 +1110,8 @@ async function handleResumeFlow({
       repo,
       mode: resolvedMode,
       specIssue: resumeState.spec,
-      jiraParent: resumeState.jiraParent,
-      jiraParentKey: resumeState.jiraParentKey,
+      opParent: resumeState.opParent,
+      opParentKey: resumeState.opParentKey,
       slug: resolvedSlug,
       targetBranch,
       startStage,
@@ -1105,6 +1124,7 @@ async function handleResumeFlow({
       maxConcurrency,
       workspaceId,
       reuseIdle,
+      poolOnly,
       timeoutMs,
       tempBase,
       pollIntervalMs,
@@ -1124,7 +1144,7 @@ async function handleResumeFlow({
     status: resumeState.resumePhase,
     mode: resolvedMode,
     specIssue: resumeState.spec,
-    jiraParent: resumeState.jiraParent,
+    opParent: resumeState.opParent,
     resumeState,
   };
 }
@@ -1147,6 +1167,7 @@ export async function runFactoryPipeline({
   repo,
   workspaceId,
   reuseIdle = false,
+  poolOnly,
   maxConcurrency,
   timeoutMs = 120_000,
   tempBase = path.join(tmpdir(), "sf-worktrees"),
@@ -1176,6 +1197,9 @@ export async function runFactoryPipeline({
   }
 
   const gh = createGitHubClient({ repo, cwd, env, ...(exec ? { exec } : {}) });
+  const config = await loadConfig(cwd).catch(() => null);
+  const resolvedPoolOnly = poolOnly ?? config?.herdr?.poolOnly ?? false;
+  const resolvedWorkspaceId = workspaceId || (resolvedPoolOnly || reuseIdle ? env.HERDR_WORKSPACE_ID : undefined);
 
   if (resumeSpecNumber) {
     return handleResumeFlow({
@@ -1189,8 +1213,9 @@ export async function runFactoryPipeline({
       cwd,
       repo,
       maxConcurrency,
-      workspaceId,
+      workspaceId: resolvedWorkspaceId,
       reuseIdle,
+      poolOnly: resolvedPoolOnly,
       timeoutMs,
       tempBase,
       pollIntervalMs,
@@ -1222,8 +1247,9 @@ export async function runFactoryPipeline({
     prompt,
     cwd,
     timeoutMs,
-    workspaceId,
+    workspaceId: resolvedWorkspaceId,
     reuseIdle,
+    poolOnly: resolvedPoolOnly,
     initialAnswers,
     exec,
     env,
@@ -1255,8 +1281,9 @@ export async function runFactoryPipeline({
       mode,
       grillSummary: grillResult.summary,
       cwd,
-      workspaceId,
+      workspaceId: resolvedWorkspaceId,
       reuseIdle,
+      poolOnly: resolvedPoolOnly,
       timeoutMs,
       exec,
       env,
@@ -1290,7 +1317,7 @@ export async function runFactoryPipeline({
       approvalPrompt: APPROVAL_PROMPT,
       mode,
       specIssue: published.specIssue,
-      jiraParent: published.jiraParent,
+      opParent: published.opParent,
       tickets: published.tickets,
       resumeCommand: `/factory --resume #${published.specIssue.number}`,
     };
@@ -1304,13 +1331,14 @@ export async function runFactoryPipeline({
     repo,
     mode,
     specIssue: published.specIssue,
-    jiraParent: published.jiraParent,
-    jiraParentKey: published.jiraParent.key,
+    opParent: published.opParent,
+    opParentKey: published.opParent.key,
     slug: resolvedSlug,
     tickets: published.tickets,
     maxConcurrency,
-    workspaceId,
+    workspaceId: resolvedWorkspaceId,
     reuseIdle,
+    poolOnly: resolvedPoolOnly,
     timeoutMs,
     tempBase,
     pollIntervalMs,

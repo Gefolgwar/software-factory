@@ -219,6 +219,69 @@ describe("herdr coordinator", () => {
     }
   });
 
+  it("supports poolOnly mode across non-claude harnesses without spawning new panes and lists available space panes", async () => {
+    const tempBase = mkdtempSync(path.join(tmpdir(), "sf-herdr-pool-"));
+    const calls = [];
+    const mockExec = async (cmd, args) => {
+      calls.push({ cmd, args });
+      if (cmd === "herdr" && args[0] === "pane" && args[1] === "list") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            result: {
+              panes: [
+                { pane_id: "w5:p1", workspace_id: "w5", agent: "claude", agent_status: "working", focused: true, cwd: "/repo" },
+                { pane_id: "w5:p2", workspace_id: "w5", agent: "codex", agent_status: "idle", focused: false, cwd: "/other" },
+                { pane_id: "w5:p3", workspace_id: "w5", agent: "gemini", agent_status: "working", focused: false, cwd: "/repo" },
+              ],
+            },
+          }),
+          stderr: "",
+        };
+      }
+      if (cmd === "herdr" && args[0] === "agent" && args[1] === "prompt") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { status: "idle" } }), stderr: "" };
+      }
+      if (cmd === "herdr" && args[0] === "pane" && args[1] === "split") {
+        throw new Error("poolOnly must not split panes");
+      }
+      throw new Error(`Unexpected command: ${cmd} ${args.join(" ")}`);
+    };
+
+    try {
+      const coordinator = createHerdrCoordinator({ exec: mockExec, tempDir: tempBase, pollIntervalMs: 1 });
+      const pool = await coordinator.listAvailableSpacePanes("w5");
+      assert.equal(pool.length, 2);
+      assert.equal(pool[0].paneId, "w5:p2");
+      assert.equal(pool[0].agent, "codex");
+      assert.equal(pool[0].available, true);
+      assert.equal(pool[1].available, false);
+
+      const acquired = await coordinator.acquireClaudePane({
+        cwd: "/wt/ticket-1",
+        workspaceId: "w5",
+        poolOnly: true,
+      });
+      assert.equal(acquired.paneId, "w5:p2");
+      assert.equal(acquired.agent, "codex");
+      assert.equal(acquired.reused, true);
+      assert.ok(calls.some((c) => c.args[0] === "agent" && c.args[1] === "prompt" && c.args[2] === "w5:p2" && c.args[3] === "/new"));
+
+      await assert.rejects(
+        () =>
+          coordinator.acquireClaudePane({
+            cwd: "/wt/ticket-2",
+            workspaceId: "w5",
+            poolOnly: true,
+            excludePaneIds: ["w5:p2"],
+          }),
+        /poolOnly mode does not spawn new panes/
+      );
+    } finally {
+      rmSync(tempBase, { recursive: true, force: true });
+    }
+  });
+
   it("creates tempDir lazily when missing, matches cwd on reuseIdle (or locks worktree path), and ignores idle panes with mismatched cwd", async () => {
     const tempParent = mkdtempSync(path.join(tmpdir(), "sf-herdr-mkdir-"));
     const nestedTemp = path.join(tempParent, "nested", "prompts");

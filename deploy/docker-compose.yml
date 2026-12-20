@@ -1,0 +1,46 @@
+services:
+  db:
+    image: postgres:16
+    container_name: openproject-db
+    restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - fsync=off
+      - -c
+      - synchronous_commit=off
+      - -c
+      - full_page_writes=off
+    environment:
+      POSTGRES_USER: openproject
+      POSTGRES_PASSWORD: ${OPENPROJECT_DB_PASSWORD:-openproject_db_password}
+      POSTGRES_DB: openproject
+    volumes:
+      - op_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openproject -d openproject"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  openproject:
+    image: openproject/openproject:15
+    container_name: openproject
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${OPENPROJECT_PORT:-18321}:80"
+    environment:
+      DATABASE_URL: "postgres://openproject:${OPENPROJECT_DB_PASSWORD:-openproject_db_password}@db:5432/openproject"
+      OPENPROJECT_HOST__NAME: "localhost:${OPENPROJECT_PORT:-18321}"
+      OPENPROJECT_HTTPS: "false"
+      OPENPROJECT_SECRET__KEY__BASE: "${OPENPROJECT_SECRET_KEY_BASE:?Set OPENPROJECT_SECRET_KEY_BASE in .env}"
+      OPENPROJECT_DEFAULT__LANGUAGE: "en"
+    volumes:
+      - op_assets:/var/openproject/assets
+
+volumes:
+  op_pgdata:
+  op_assets:

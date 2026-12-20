@@ -3,6 +3,7 @@ import path from "node:path";
 import { createGitHubClient } from "./github.mjs";
 import { createHerdrCoordinator } from "./herdr.mjs";
 import { runFindingsEngine } from "./findings.mjs";
+import { discoverSkills, formatSkillInstructions, selectRelevantSkills } from "./skills.mjs";
 import {
   defaultExec,
   extractJsonObject,
@@ -173,13 +174,15 @@ export function parseQualityFindings(stage, rawText) {
   };
 }
 
-function buildStagePrompt(stage, { spec, contributionDoc, claudeDoc, scope }) {
+function buildStagePrompt(stage, { spec, contributionDoc, claudeDoc, scope, selectedSkills = [] }) {
   const touchedList = scope.touchedFiles.length > 0 ? scope.touchedFiles.join(", ") : "(none detected)";
+  const skillBlock = formatSkillInstructions(selectedSkills);
   const guardrails = [
     "CRITICAL GUARDRAILS:",
     "- Do NOT edit files, auto-patch, or run git commit. Report findings only as structured JSON.",
     "- Do NOT create any Markdown, HTML, .scratch/, jobs/, GLOSSARY.md, docs/adr/, or CLAUDE-SECURITY-* artifacts in the repo.",
     "- Do NOT open a browser.",
+    ...(skillBlock ? ["", skillBlock] : []),
   ].join("\n");
 
   if (stage === "review") {
@@ -245,9 +248,11 @@ async function runAuditStageInPane({
   contributionDoc,
   claudeDoc,
   scope,
+  selectedSkills,
   cwd,
   workspaceId,
   reuseIdle,
+  poolOnly,
   timeoutMs,
   coordinator,
 }) {
@@ -256,11 +261,13 @@ async function runAuditStageInPane({
     cwd,
     workspaceId,
     reuseIdle,
+    poolOnly,
+    waitForIdleMs: poolOnly ? timeoutMs : 0,
     direction: "right",
   });
 
   try {
-    const prompt = buildStagePrompt(stage, { spec, contributionDoc, claudeDoc, scope });
+    const prompt = buildStagePrompt(stage, { spec, contributionDoc, claudeDoc, scope, selectedSkills });
     await coordinator.sendPrompt(pane.paneId, prompt, { wait: true, timeoutMs });
     const waitRes = await coordinator.waitForCompletion(pane.paneId, { timeoutMs });
     if (!waitRes.ok) {
@@ -284,7 +291,7 @@ async function runAuditStageInPane({
 export async function runQualityLoop({
   cwd = process.cwd(),
   parentIssueNumber,
-  jiraParentKey,
+  opParentKey,
   repo,
   targetBranch,
   baseBranch,
@@ -294,6 +301,7 @@ export async function runQualityLoop({
   ticketNumbers = [],
   workspaceId,
   reuseIdle = false,
+  poolOnly,
   timeoutMs = 120_000,
   tempBase = path.join(tmpdir(), "sf-worktrees"),
   pollIntervalMs = 500,
@@ -312,6 +320,17 @@ export async function runQualityLoop({
   }
 
   const config = await loadConfig(cwd);
+  const resolvedPoolOnly = poolOnly ?? config.herdr?.poolOnly ?? false;
+  const resolvedWorkspaceId = workspaceId || (resolvedPoolOnly || reuseIdle ? env.HERDR_WORKSPACE_ID : undefined);
+  const skillsCatalog = await discoverSkills({
+    projectName: config.openproject.project,
+    cwd,
+  }).catch(() => ({ all: [] }));
+  const stageSkillMap = {
+    review: "code-review",
+    architecture: "architecture",
+    security: "security",
+  };
   const maxStagePasses = config.maxReworkPasses ?? 2;
   const resolvedBase = baseBranch || config.git.defaultBranch;
 
@@ -346,15 +365,22 @@ export async function runQualityLoop({
           env,
         });
 
+        const stageSkills = selectRelevantSkills(skillsCatalog, {
+          defaults: [stageSkillMap[stage]].filter(Boolean),
+          explicit: config.skills || [],
+        });
+
         const audit = await runAuditStageInPane({
           stage,
           spec,
           contributionDoc,
           claudeDoc,
           scope,
+          selectedSkills: stageSkills,
           cwd,
-          workspaceId,
+          workspaceId: resolvedWorkspaceId,
           reuseIdle,
+          poolOnly: resolvedPoolOnly,
           timeoutMs,
           coordinator,
         });
@@ -376,7 +402,7 @@ export async function runQualityLoop({
         const engineRes = await findingsRunner({
           cwd,
           parentIssueNumber,
-          jiraParentKey,
+          opParentKey,
           repo,
           targetBranch,
           stage,
@@ -384,8 +410,9 @@ export async function runQualityLoop({
           stagePass,
           totalPasses,
           maxTotalPasses,
-          workspaceId,
+          workspaceId: resolvedWorkspaceId,
           reuseIdle,
+          poolOnly: resolvedPoolOnly,
           timeoutMs,
           tempBase,
           pollIntervalMs,

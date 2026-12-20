@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 
+import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { createGitHubClient } from "../src/github.mjs";
-import { createJiraClient } from "../src/jira.mjs";
+import { createOpenProjectClient } from "../src/openproject.mjs";
 import { runPreflight } from "../src/preflight.mjs";
 import { createHerdrCoordinator } from "../src/herdr.mjs";
 import { runGrillingLoop } from "../src/grilling.mjs";
@@ -20,6 +21,7 @@ import { runFindingsEngine } from "../src/findings.mjs";
 import { runQualityLoop } from "../src/quality.mjs";
 import { runFinalize } from "../src/finalize.mjs";
 import { loadConfig } from "../src/shared.mjs";
+import { discoverSkills, formatSkillCatalog, selectRelevantSkills } from "../src/skills.mjs";
 import {
   checkSpecConsistency,
   classifyPrompt,
@@ -67,7 +69,7 @@ async function handlePreflight(rest, deps) {
   return { exitCode: result.ok ? 0 : 1, payload: result };
 }
 
-async function handleJira(rest, deps = {}) {
+async function handleOpenProject(rest, deps = {}) {
   const [action, ...flagArgs] = rest;
   const { values } = parseArgs({
     args: flagArgs,
@@ -80,9 +82,11 @@ async function handleJira(rest, deps = {}) {
       status: { type: "string" },
       body: { type: "string" },
       "time-spent": { type: "string" },
+      "spent-on": { type: "string" },
       url: { type: "string" },
       title: { type: "string" },
-      labels: { type: "string" },
+      to: { type: "string" },
+      type: { type: "string" },
     },
     strict: true,
   });
@@ -94,15 +98,16 @@ async function handleJira(rest, deps = {}) {
     "comment",
     "worklog",
     "link-github",
+    "add-relation",
     "get",
   ]);
   if (!supported.has(action)) {
-    throw new Error(`Unknown jira action: ${action || "(missing)"}`);
+    throw new Error(`Unknown openproject action: ${action || "(missing)"}`);
   }
 
   const cwd = values.cwd || process.cwd();
   const config = await loadConfig(cwd);
-  const jira = createJiraClient({
+  const op = createOpenProjectClient({
     config,
     ...(deps.env ? { env: deps.env } : {}),
     ...(deps.fetch ? { fetch: deps.fetch } : {}),
@@ -113,10 +118,9 @@ async function handleJira(rest, deps = {}) {
       exitCode: 0,
       payload: {
         ok: true,
-        data: await jira.createParentIssue({
+        data: await op.createParentWorkPackage({
           summary: values.summary,
           description: values.description || "",
-          labels: splitCsv(values.labels),
         }),
       },
     };
@@ -126,29 +130,35 @@ async function handleJira(rest, deps = {}) {
       exitCode: 0,
       payload: {
         ok: true,
-        data: await jira.createSubTask({
+        data: await op.createSubTask({
           parentKey: values["parent-key"],
           summary: values.summary,
           description: values.description || "",
-          labels: splitCsv(values.labels),
         }),
       },
     };
   }
   if (action === "transition") {
-    return { exitCode: 0, payload: { ok: true, data: await jira.transitionIssue(values.key, values.status) } };
+    return {
+      exitCode: 0,
+      payload: { ok: true, data: await op.transitionWorkPackage(values.key, values.status) },
+    };
   }
   if (action === "comment") {
-    return { exitCode: 0, payload: { ok: true, data: await jira.addComment(values.key, values.body ?? "") } };
+    return {
+      exitCode: 0,
+      payload: { ok: true, data: await op.addComment(values.key, values.body ?? "") },
+    };
   }
   if (action === "worklog") {
     return {
       exitCode: 0,
       payload: {
         ok: true,
-        data: await jira.addWorklog(values.key, {
+        data: await op.addWorklog(values.key, {
           timeSpent: values["time-spent"] || "1m",
           comment: values.body || "",
+          ...(values["spent-on"] ? { spentOn: values["spent-on"] } : {}),
         }),
       },
     };
@@ -156,10 +166,23 @@ async function handleJira(rest, deps = {}) {
   if (action === "link-github") {
     return {
       exitCode: 0,
-      payload: { ok: true, data: await jira.linkGitHubUrl(values.key, { url: values.url, title: values.title }) },
+      payload: { ok: true, data: await op.linkGitHubUrl(values.key, { url: values.url, title: values.title }) },
     };
   }
-  return { exitCode: 0, payload: { ok: true, data: await jira.getIssue(values.key) } };
+  if (action === "add-relation") {
+    return {
+      exitCode: 0,
+      payload: {
+        ok: true,
+        data: await op.addRelation(values.key, {
+          toKeyOrId: values.to,
+          type: values.type || "blocked",
+          description: values.description,
+        }),
+      },
+    };
+  }
+  return { exitCode: 0, payload: { ok: true, data: await op.getWorkPackage(values.key) } };
 }
 
 async function handleGitHub(rest, deps = {}) {
@@ -238,6 +261,7 @@ async function handleHerdrSpawn(rest, deps) {
       direction: { type: "string" },
       workspace: { type: "string" },
       "reuse-idle": { type: "boolean" },
+      "pool-only": { type: "boolean" },
     },
     strict: true,
   });
@@ -248,6 +272,7 @@ async function handleHerdrSpawn(rest, deps) {
     direction: values.direction || "right",
     workspaceId: values.workspace,
     reuseIdle: Boolean(values["reuse-idle"]),
+    poolOnly: Boolean(values["pool-only"]),
   });
   return { exitCode: 0, payload: { ok: true, ...pane } };
 }
@@ -341,6 +366,7 @@ async function handleGrill(rest, deps) {
       timeout: { type: "string" },
       workspace: { type: "string" },
       "reuse-idle": { type: "boolean" },
+      "pool-only": { type: "boolean" },
     },
     strict: true,
   });
@@ -353,6 +379,7 @@ async function handleGrill(rest, deps) {
     timeoutMs: parseIntOpt(values.timeout),
     workspaceId: values.workspace,
     reuseIdle: Boolean(values["reuse-idle"]),
+    ...(values["pool-only"] !== undefined ? { poolOnly: Boolean(values["pool-only"]) } : {}),
     ...(initialAnswers ? { initialAnswers } : {}),
     ...deps,
   });
@@ -415,7 +442,7 @@ async function handleWorktreeMerge(rest, deps) {
       branch: { type: "string" },
       title: { type: "string" },
       issue: { type: "string" },
-      "jira-key": { type: "string" },
+      "op-key": { type: "string" },
     },
     strict: true,
   });
@@ -426,7 +453,7 @@ async function handleWorktreeMerge(rest, deps) {
     worktreeBranch: values.branch,
     title: values.title,
     issueNumber: values.issue ? Number(values.issue) : undefined,
-    jiraKey: values["jira-key"],
+    openProjectKey: values["op-key"],
     ...(deps.exec ? { exec: deps.exec } : {}),
     ...(deps.env ? { env: deps.env } : {}),
   });
@@ -465,6 +492,7 @@ async function handleExecute(rest, deps) {
       "max-concurrency": { type: "string" },
       workspace: { type: "string" },
       "reuse-idle": { type: "boolean" },
+      "pool-only": { type: "boolean" },
       timeout: { type: "string" },
       "temp-base": { type: "string" },
     },
@@ -479,6 +507,7 @@ async function handleExecute(rest, deps) {
     maxConcurrency: parseIntOpt(values["max-concurrency"]),
     workspaceId: values.workspace,
     reuseIdle: Boolean(values["reuse-idle"]),
+    ...(values["pool-only"] !== undefined ? { poolOnly: Boolean(values["pool-only"]) } : {}),
     timeoutMs: parseIntOpt(values.timeout),
     ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
     ...deps,
@@ -492,7 +521,7 @@ async function handleFindingRun(rest, deps) {
     options: {
       cwd: { type: "string" },
       parent: { type: "string" },
-      "jira-parent": { type: "string" },
+      "op-parent": { type: "string" },
       repo: { type: "string" },
       "target-branch": { type: "string" },
       stage: { type: "string" },
@@ -502,6 +531,7 @@ async function handleFindingRun(rest, deps) {
       findings: { type: "string" },
       workspace: { type: "string" },
       "reuse-idle": { type: "boolean" },
+      "pool-only": { type: "boolean" },
       timeout: { type: "string" },
       "temp-base": { type: "string" },
     },
@@ -513,7 +543,7 @@ async function handleFindingRun(rest, deps) {
   const result = await runFindingsEngine({
     cwd: values.cwd || process.cwd(),
     parentIssueNumber: Number(values.parent),
-    jiraParentKey: values["jira-parent"],
+    opParentKey: values["op-parent"],
     repo: values.repo,
     targetBranch: values["target-branch"],
     stage: values.stage,
@@ -522,6 +552,7 @@ async function handleFindingRun(rest, deps) {
     totalPasses: parseIntOpt(values["total-passes"]) ?? 1,
     workspaceId: values.workspace,
     reuseIdle: Boolean(values["reuse-idle"]),
+    ...(values["pool-only"] !== undefined ? { poolOnly: Boolean(values["pool-only"]) } : {}),
     timeoutMs: parseIntOpt(values.timeout),
     ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
     ...deps,
@@ -535,7 +566,7 @@ async function handleQualityLoop(rest, deps) {
     options: {
       cwd: { type: "string" },
       parent: { type: "string" },
-      "jira-parent": { type: "string" },
+      "op-parent": { type: "string" },
       repo: { type: "string" },
       "target-branch": { type: "string" },
       "base-branch": { type: "string" },
@@ -544,6 +575,7 @@ async function handleQualityLoop(rest, deps) {
       "max-total-passes": { type: "string" },
       workspace: { type: "string" },
       "reuse-idle": { type: "boolean" },
+      "pool-only": { type: "boolean" },
       timeout: { type: "string" },
       "temp-base": { type: "string" },
     },
@@ -552,7 +584,7 @@ async function handleQualityLoop(rest, deps) {
   const result = await runQualityLoop({
     cwd: values.cwd || process.cwd(),
     parentIssueNumber: Number(values.parent),
-    jiraParentKey: values["jira-parent"],
+    opParentKey: values["op-parent"],
     repo: values.repo,
     targetBranch: values["target-branch"],
     baseBranch: values["base-branch"],
@@ -561,6 +593,7 @@ async function handleQualityLoop(rest, deps) {
     maxTotalPasses: parseIntOpt(values["max-total-passes"]) ?? 3,
     workspaceId: values.workspace,
     reuseIdle: Boolean(values["reuse-idle"]),
+    ...(values["pool-only"] !== undefined ? { poolOnly: Boolean(values["pool-only"]) } : {}),
     timeoutMs: parseIntOpt(values.timeout),
     ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
     ...deps,
@@ -575,7 +608,7 @@ async function handleFinalize(rest, deps) {
       cwd: { type: "string" },
       mode: { type: "string" },
       parent: { type: "string" },
-      "jira-parent": { type: "string" },
+      "op-parent": { type: "string" },
       repo: { type: "string" },
       "target-branch": { type: "string" },
       "base-branch": { type: "string" },
@@ -591,7 +624,7 @@ async function handleFinalize(rest, deps) {
     cwd: values.cwd || process.cwd(),
     mode: values.mode,
     parentIssueNumber: Number(values.parent),
-    jiraParentKey: values["jira-parent"],
+    opParentKey: values["op-parent"],
     repo: values.repo,
     targetBranch: values["target-branch"],
     baseBranch: values["base-branch"],
@@ -680,6 +713,59 @@ async function handleResumeState(rest, deps) {
   return { exitCode: result.ok ? 0 : 1, payload: result };
 }
 
+async function handleHerdrPool(rest, deps) {
+  const { values } = parseArgs({
+    args: rest,
+    options: { workspace: { type: "string" } },
+    strict: true,
+  });
+  const coordinator = createHerdrCoordinator(deps);
+  const panes = await coordinator.listAvailableSpacePanes(values.workspace);
+  return {
+    exitCode: 0,
+    payload: {
+      ok: true,
+      workspaceId: values.workspace || deps.env?.HERDR_WORKSPACE_ID || process.env.HERDR_WORKSPACE_ID || null,
+      panes,
+    },
+  };
+}
+
+async function handleSkillsList(rest) {
+  const { values } = parseArgs({
+    args: rest,
+    options: {
+      cwd: { type: "string" },
+      project: { type: "string" },
+      query: { type: "string" },
+    },
+    strict: true,
+  });
+  const cwd = values.cwd || process.cwd();
+  let projectName = values.project;
+  if (!projectName) {
+    try {
+      const cfg = await loadConfig(cwd);
+      projectName = cfg.openproject.project;
+    } catch {
+      projectName = path.basename(path.resolve(cwd));
+    }
+  }
+  const catalog = await discoverSkills({ cwd, projectName });
+  const matched = values.query ? selectRelevantSkills(catalog, { text: values.query }) : [];
+  return {
+    exitCode: 0,
+    payload: {
+      ok: true,
+      projectName: catalog.projectName,
+      total: catalog.all.length,
+      skills: catalog.all,
+      ...(values.query ? { matched } : {}),
+      catalogText: formatSkillCatalog(catalog),
+    },
+  };
+}
+
 async function handleRun(rest, deps) {
   const { values } = parseArgs({
     args: rest,
@@ -698,6 +784,7 @@ async function handleRun(rest, deps) {
       resume: { type: "string" },
       workspace: { type: "string" },
       "reuse-idle": { type: "boolean" },
+      "pool-only": { type: "boolean" },
       "max-concurrency": { type: "string" },
       timeout: { type: "string" },
       "temp-base": { type: "string" },
@@ -730,6 +817,7 @@ async function handleRun(rest, deps) {
     resumeSpecNumber,
     workspaceId: values.workspace,
     reuseIdle: Boolean(values["reuse-idle"]),
+    ...(values["pool-only"] !== undefined ? { poolOnly: Boolean(values["pool-only"]) } : {}),
     maxConcurrency: parseIntOpt(values["max-concurrency"]),
     timeoutMs: parseIntOpt(values.timeout),
     ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
@@ -740,13 +828,15 @@ async function handleRun(rest, deps) {
 
 const COMMAND_HANDLERS = {
   preflight: handlePreflight,
-  jira: handleJira,
+  openproject: handleOpenProject,
   github: handleGitHub,
   "herdr-spawn": handleHerdrSpawn,
   "herdr-status": handleHerdrStatus,
   "herdr-prompt": handleHerdrPrompt,
   "herdr-read": handleHerdrRead,
   "herdr-cleanup": handleHerdrCleanup,
+  "herdr-pool": handleHerdrPool,
+  "skills-list": handleSkillsList,
   grill: handleGrill,
   "worktree-branch": handleWorktreeBranch,
   "worktree-create": handleWorktreeCreate,
@@ -780,8 +870,16 @@ export async function runCliCommand(argv, deps = {}) {
   };
 }
 
-const isEntrypoint =
-  process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+const isEntrypoint = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    const resolvedArg = realpathSync(path.resolve(process.argv[1]));
+    const resolvedMeta = realpathSync(fileURLToPath(import.meta.url));
+    return resolvedArg === resolvedMeta;
+  } catch {
+    return import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+  }
+})();
 
 if (isEntrypoint) {
   runCliCommand(process.argv.slice(2))

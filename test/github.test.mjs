@@ -267,7 +267,7 @@ describe("GitHub Issues & native sub-issue/dependency adapter", () => {
         return { exitCode: 0, stdout: JSON.stringify([{ number: 2, state: "open" }]), stderr: "" };
       }
       if (endpoint === "repos/Gefolgwar/software-factory/issues/10/comments?per_page=100") {
-        return { exitCode: 0, stdout: JSON.stringify([{ id: 1, body: "Jira: SF-10" }]), stderr: "" };
+        return { exitCode: 0, stdout: JSON.stringify([{ id: 1, body: "OpenProject: OP#10" }]), stderr: "" };
       }
       if (endpoint === "repos/Gefolgwar/software-factory/issues/10" && args.includes("PATCH")) {
         const body = JSON.parse(opts.input);
@@ -288,8 +288,8 @@ describe("GitHub Issues & native sub-issue/dependency adapter", () => {
     const comments = await gh.listComments(10);
     assert.equal(comments.length, 1);
 
-    const updated = await gh.updateIssue(10, { body: "Updated\nJira: SF-10" });
+    const updated = await gh.updateIssue(10, { body: "Updated\nOpenProject: OP#10" });
     assert.equal(updated.number, 10);
-    assert.equal(patchedBodies[0].body, "Updated\nJira: SF-10");
+    assert.equal(patchedBodies[0].body, "Updated\nOpenProject: OP#10");
   });
 });

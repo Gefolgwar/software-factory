@@ -1,11 +1,12 @@
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createGitHubClient } from "./github.mjs";
-import { createJiraClient } from "./jira.mjs";
+import { createOpenProjectClient } from "./openproject.mjs";
 import { createHerdrCoordinator } from "./herdr.mjs";
+import { discoverSkills, formatSkillInstructions, selectRelevantSkills } from "./skills.mjs";
 import {
   defaultExec,
-  extractJiraKey,
+  extractOpenProjectKey,
   loadConfig,
   runConfiguredChecks,
 } from "./shared.mjs";
@@ -16,12 +17,14 @@ import {
   resolveTargetBranch,
 } from "./worktree.mjs";
 
-function buildImplementerPrompt(issue, targetBranch, worktreePath, checks) {
+function buildImplementerPrompt(issue, targetBranch, worktreePath, checks, selectedSkills = []) {
+  const skillBlock = formatSkillInstructions(selectedSkills);
   return [
     `Implement Ticket #${issue.number}: ${issue.title}`,
     "",
     "Instructions:",
     "- Follow /tdd (red -> green vertical slices) and docs/contribution.md.",
+    ...(skillBlock ? ["", skillBlock, ""] : []),
     `- Worktree Path: \`${worktreePath}\`. Work strictly inside this isolated worktree directory.`,
     `- Target branch is \`${targetBranch}\`. Before running final checks, merge the latest \`${targetBranch}\` tip into your worktree branch (\`git merge ${targetBranch}\`) so integrated changes are verified.`,
     "- Do NOT write factory Markdown, HTML reports, or scan directories inside the repo.",
@@ -40,6 +43,7 @@ export async function runFrontierExecutor({
   maxConcurrency,
   workspaceId,
   reuseIdle = false,
+  poolOnly,
   timeoutMs = 120_000,
   tempBase = path.join(tmpdir(), "sf-worktrees"),
   pollIntervalMs = 500,
@@ -53,11 +57,17 @@ export async function runFrontierExecutor({
   }
 
   const config = await loadConfig(cwd);
+  const resolvedPoolOnly = poolOnly ?? config.herdr?.poolOnly ?? false;
+  const resolvedWorkspaceId = workspaceId || (resolvedPoolOnly || reuseIdle ? env.HERDR_WORKSPACE_ID : undefined);
+  const skillsCatalog = await discoverSkills({
+    projectName: config.openproject.project,
+    cwd,
+  }).catch(() => ({ all: [] }));
   const concurrencyCap = maxConcurrency ?? config.maxConcurrency ?? 3;
   const resolvedGitExec = gitExec || defaultExec;
 
   const gh = createGitHubClient({ repo, cwd, env, ...(exec ? { exec } : {}) });
-  const jira = createJiraClient({ env, config, fetch: fetchFn });
+  const op = createOpenProjectClient({ env, config, fetch: fetchFn });
   const coordinator = createHerdrCoordinator({
     ...(exec ? { exec } : {}),
     env,
@@ -90,14 +100,14 @@ export async function runFrontierExecutor({
 
   async function processTicket(issue) {
     const fullIssue = await gh.getIssue(issue.number);
-    const jiraKey = extractJiraKey(fullIssue);
+    const openProjectKey = extractOpenProjectKey(fullIssue);
     let wt = null;
     let pane = null;
 
     try {
       await gh.addLabels(issue.number, ["in-progress"]);
-      if (jiraKey) {
-        await jira.transitionIssue(jiraKey, "inProgress").catch(() => {});
+      if (openProjectKey) {
+        await op.transitionWorkPackage(openProjectKey, "inProgress").catch(() => {});
       }
 
       wt = await createTicketWorktree({
@@ -112,15 +122,22 @@ export async function runFrontierExecutor({
       pane = await coordinator.acquireClaudePane({
         name: `sf-ticket-${issue.number}`,
         cwd: wt.worktreePath,
-        workspaceId,
+        workspaceId: resolvedWorkspaceId,
         reuseIdle,
-        excludePaneIds: [...inFlight.values()].map((entry) => entry.paneId).filter(Boolean),
+        poolOnly: resolvedPoolOnly,
+        waitForIdleMs: resolvedPoolOnly ? timeoutMs : 0,
+        excludePaneIds: () => [...inFlight.values()].map((entry) => entry.paneId).filter(Boolean),
       });
       if (inFlight.has(issue.number)) {
         inFlight.get(issue.number).paneId = pane.paneId;
       }
 
-      const prompt = buildImplementerPrompt(fullIssue, targetBranch, wt.worktreePath, config.checks);
+      const selectedSkills = selectRelevantSkills(skillsCatalog, {
+        text: `${fullIssue.title}\n${fullIssue.body || ""}`,
+        defaults: ["tdd"],
+        explicit: config.skills || [],
+      });
+      const prompt = buildImplementerPrompt(fullIssue, targetBranch, wt.worktreePath, config.checks, selectedSkills);
       await coordinator.sendPrompt(pane.paneId, prompt, { wait: true, timeoutMs });
       const waitRes = await coordinator.waitForCompletion(pane.paneId, { timeoutMs });
       if (!waitRes.ok) {
@@ -144,7 +161,7 @@ export async function runFrontierExecutor({
           worktreeBranch: wt.branch,
           title: fullIssue.title,
           issueNumber: issue.number,
-          jiraKey,
+          openProjectKey,
           ...(gitExec ? { exec: gitExec } : {}),
           env,
         });
@@ -182,7 +199,7 @@ export async function runFrontierExecutor({
       const commentBody = [
         `Integrated commit ${merged.commitSha} into \`${targetBranch}\`.`,
         `Verification: ${checkSummary}`,
-        jiraKey ? `Jira: ${jiraKey}` : null,
+        openProjectKey ? `OpenProject: ${openProjectKey}` : null,
       ]
         .filter(Boolean)
         .join("\n");
@@ -190,17 +207,17 @@ export async function runFrontierExecutor({
       await gh.removeLabel(issue.number, "in-progress").catch(() => {});
       await gh.closeIssue(issue.number, { comment: commentBody });
 
-      if (jiraKey) {
-        await jira.addWorklog(jiraKey, {
+      if (openProjectKey) {
+        await op.addWorklog(openProjectKey, {
           timeSpent: "5m",
           comment: `Pane ${pane.paneId} merged commit ${merged.commitSha} into ${targetBranch}. Checks: ${checkSummary}`,
         });
-        await jira.transitionIssue(jiraKey, "done");
+        await op.transitionWorkPackage(openProjectKey, "done");
       }
 
       completed.push({
         issueNumber: issue.number,
-        jiraKey,
+        openProjectKey,
         commitSha: merged.commitSha,
         targetBranch,
         verification: checkSummary,
@@ -209,12 +226,12 @@ export async function runFrontierExecutor({
       await gh.removeLabel(issue.number, "in-progress").catch(() => {});
       await gh.addLabels(issue.number, ["ready-for-human"]).catch(() => {});
       await gh.addComment(issue.number, `Execution failed: ${err.message}`).catch(() => {});
-      if (jiraKey) {
-        await jira.transitionIssue(jiraKey, "blocked").catch(() => {});
+      if (openProjectKey) {
+        await op.transitionWorkPackage(openProjectKey, "blocked").catch(() => {});
       }
       failed.push({
         issueNumber: issue.number,
-        jiraKey,
+        openProjectKey,
         error: err.message,
       });
     } finally {

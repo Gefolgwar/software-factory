@@ -28,15 +28,14 @@ describe("factory-cli entrypoint", () => {
   it("runs preflight, emits deterministic JSON on stdout, exits non-zero on failure, and writes no repo clutter", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "sf-cli-"));
     mkdirSync(path.join(dir, ".claude"), { recursive: true });
-    writeFileSync(path.join(dir, ".claude", "factory.json"), JSON.stringify({ jira: {} }));
+    writeFileSync(path.join(dir, ".claude", "factory.json"), JSON.stringify({ openproject: {} }));
 
     try {
       const result = await runCli(["preflight", "--cwd", dir], {
         env: {
           HERDR_ENV: "0",
-          JIRA_BASE_URL: "",
-          JIRA_EMAIL: "",
-          JIRA_API_TOKEN: "",
+          OPENPROJECT_BASE_URL: "",
+          OPENPROJECT_API_TOKEN: "",
         },
       });
 
@@ -61,16 +60,16 @@ describe("factory-cli entrypoint", () => {
     assert.match(payload.error, /Unknown command/);
   });
 
-  it("exits non-zero with structured JSON error for invalid jira or github subcommands without writing repo clutter", async () => {
+  it("exits non-zero with structured JSON error for invalid openproject or github subcommands without writing repo clutter", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "sf-cli-trackers-"));
     try {
-      const jiraRes = await runCli(["jira", "unknown-action", "--cwd", dir], {
-        env: { JIRA_BASE_URL: "", JIRA_EMAIL: "", JIRA_API_TOKEN: "" },
+      const opRes = await runCli(["openproject", "unknown-action", "--cwd", dir], {
+        env: { OPENPROJECT_BASE_URL: "", OPENPROJECT_API_TOKEN: "" },
       });
-      assert.notEqual(jiraRes.exitCode, 0);
-      const jiraPayload = JSON.parse(jiraRes.stdout);
-      assert.equal(jiraPayload.ok, false);
-      assert.match(jiraPayload.error, /Unknown jira action/);
+      assert.notEqual(opRes.exitCode, 0);
+      const opPayload = JSON.parse(opRes.stdout);
+      assert.equal(opPayload.ok, false);
+      assert.match(opPayload.error, /Unknown openproject action/);
 
       const ghRes = await runCli(["github", "unknown-action", "--cwd", dir]);
       assert.notEqual(ghRes.exitCode, 0);
@@ -171,6 +170,37 @@ describe("factory-cli entrypoint", () => {
     }
   });
 
+  it("exposes herdr-pool and skills-list returning structured JSON", async () => {
+    const mockExec = async (cmd, args) => {
+      if (cmd === "herdr" && args[0] === "pane" && args[1] === "list") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            result: {
+              panes: [
+                { pane_id: "w1:p2", workspace_id: "w1", agent: "codex", agent_status: "idle", focused: false, cwd: rootDir },
+              ],
+            },
+          }),
+          stderr: "",
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd} ${args.join(" ")}`);
+    };
+
+    const poolRes = await runCliCommand(["herdr-pool", "--workspace", "w1"], { exec: mockExec });
+    assert.equal(poolRes.exitCode, 0);
+    assert.equal(poolRes.payload.ok, true);
+    assert.equal(poolRes.payload.panes.length, 1);
+    assert.equal(poolRes.payload.panes[0].agent, "codex");
+
+    const skillsRes = await runCliCommand(["skills-list", "--cwd", rootDir, "--query", "tdd"]);
+    assert.equal(skillsRes.exitCode, 0);
+    assert.equal(skillsRes.payload.ok, true);
+    assert.ok(skillsRes.payload.skills.some((s) => s.name === "tdd"));
+    assert.ok(skillsRes.payload.matched.some((s) => s.name === "tdd"));
+  });
+
   it("exposes worktree-branch, worktree-create, worktree-merge, worktree-cleanup, and execute returning structured JSON", async () => {
     const repoDir = mkdtempSync(path.join(tmpdir(), "sf-cli-wt-"));
     const tempBase = mkdtempSync(path.join(tmpdir(), "sf-cli-wt-base-"));
@@ -184,10 +214,10 @@ describe("factory-cli entrypoint", () => {
     writeFileSync(
       path.join(repoDir, ".claude", "factory.json"),
       JSON.stringify({
-        jira: {
-          projectKey: "SF",
-          issueTypes: { parent: "Story", subTask: "Sub-task" },
-          statuses: { todo: "To Do", inProgress: "In Progress", inReview: "In Review", done: "Done", blocked: "Blocked" },
+        openproject: {
+          project: "software-factory",
+          types: { parent: "Feature", subTask: "Task" },
+          statuses: { todo: "New", inProgress: "In progress", inReview: "In testing", done: "Closed", blocked: "On hold" },
         },
         git: { defaultBranch: "main", branchPattern: "feat/<slug>" },
         checks: { test: "node -e \"process.exit(0)\"", lint: "node -e \"process.exit(0)\"" },
@@ -247,8 +277,8 @@ describe("factory-cli entrypoint", () => {
         "feat: cli worktree",
         "--issue",
         "55",
-        "--jira-key",
-        "SF-55",
+        "--op-key",
+        "OP#55",
       ]);
       assert.equal(mergeRes.exitCode, 0);
       assert.equal(mergeRes.payload.ok, true);
@@ -284,9 +314,8 @@ describe("factory-cli entrypoint", () => {
         {
           env: {
             ...process.env,
-            JIRA_BASE_URL: "https://jira.example.com",
-            JIRA_EMAIL: "bot@example.com",
-            JIRA_API_TOKEN: "secret",
+            OPENPROJECT_BASE_URL: "https://openproject.example.com",
+            OPENPROJECT_API_TOKEN: "secret",
           },
           exec: async (cmd, args) => {
             if (cmd === "gh" && args[1] === "repos/Gefolgwar/software-factory/issues/1") {
@@ -317,8 +346,8 @@ describe("factory-cli entrypoint", () => {
           repoDir,
           "--parent",
           "1",
-          "--jira-parent",
-          "SF-1",
+          "--op-parent",
+          "OP#1",
           "--repo",
           "Gefolgwar/software-factory",
           "--target-branch",
@@ -335,9 +364,8 @@ describe("factory-cli entrypoint", () => {
         {
           env: {
             ...process.env,
-            JIRA_BASE_URL: "https://jira.example.com",
-            JIRA_EMAIL: "bot@example.com",
-            JIRA_API_TOKEN: "secret",
+            OPENPROJECT_BASE_URL: "https://openproject.example.com",
+            OPENPROJECT_API_TOKEN: "secret",
           },
           exec: async (cmd, args) => {
             const endpoint = args[1] || "";
@@ -356,17 +384,26 @@ describe("factory-cli entrypoint", () => {
             throw new Error(`Unexpected exec: ${cmd} ${args.join(" ")}`);
           },
           fetch: async (url, init = {}) => {
-            if (url.endsWith("/rest/api/3/issue")) {
-              return { ok: true, status: 201, text: async () => JSON.stringify({ id: "77", key: "SF-77" }) };
+            if (url.includes("/api/v3/projects?filters=")) {
+              return { ok: true, status: 200, text: async () => JSON.stringify({ _embedded: { elements: [{ id: 7, identifier: "software-factory" }] } }) };
             }
-            if (url.endsWith("/remotelink")) {
-              return { ok: true, status: 201, text: async () => JSON.stringify({ id: "rl-1" }) };
+            if (url.endsWith("/api/v3/projects/7/types")) {
+              return { ok: true, status: 200, text: async () => JSON.stringify({ _embedded: { elements: [{ id: 1, name: "Task" }] } }) };
             }
-            if (url.endsWith("/transitions") && (!init.method || init.method === "GET")) {
-              return { ok: true, status: 200, text: async () => JSON.stringify({ transitions: [{ id: "41", name: "Blocked", to: { name: "Blocked" } }] }) };
+            if (url.endsWith("/api/v3/work_packages") && init.method === "POST") {
+              return { ok: true, status: 201, text: async () => JSON.stringify({ id: 77 }) };
             }
-            if (url.endsWith("/transitions") && init.method === "POST") {
-              return { ok: true, status: 204, text: async () => "" };
+            if (/\/api\/v3\/work_packages\/\d+\/activities$/.test(url) && init.method === "POST") {
+              return { ok: true, status: 201, text: async () => JSON.stringify({ id: 901 }) };
+            }
+            if (url.endsWith("/api/v3/statuses")) {
+              return { ok: true, status: 200, text: async () => JSON.stringify({ _embedded: { elements: [{ id: 13, name: "On hold", _links: { self: { href: "/api/v3/statuses/13" } } }] } }) };
+            }
+            if (/\/api\/v3\/work_packages\/77$/.test(url) && (!init.method || init.method === "GET")) {
+              return { ok: true, status: 200, text: async () => JSON.stringify({ id: 77, lockVersion: 1 }) };
+            }
+            if (/\/api\/v3\/work_packages\/77$/.test(url) && init.method === "PATCH") {
+              return { ok: true, status: 200, text: async () => JSON.stringify({ id: 77, lockVersion: 2 }) };
             }
             throw new Error(`Unexpected fetch: ${url}`);
           },
@@ -385,8 +422,8 @@ describe("factory-cli entrypoint", () => {
           "fix",
           "--parent",
           "1",
-          "--jira-parent",
-          "SF-1",
+          "--op-parent",
+          "OP#1",
           "--repo",
           "Gefolgwar/software-factory",
           "--target-branch",
@@ -395,9 +432,8 @@ describe("factory-cli entrypoint", () => {
         {
           env: {
             ...process.env,
-            JIRA_BASE_URL: "https://jira.example.com",
-            JIRA_EMAIL: "bot@example.com",
-            JIRA_API_TOKEN: "secret",
+            OPENPROJECT_BASE_URL: "https://openproject.example.com",
+            OPENPROJECT_API_TOKEN: "secret",
           },
           exec: async (cmd, args) => {
             const endpoint = args[1] || "";
@@ -416,11 +452,14 @@ describe("factory-cli entrypoint", () => {
             throw new Error(`Unexpected exec: ${cmd} ${args.join(" ")}`);
           },
           fetch: async (url, init = {}) => {
-            if (url.endsWith("/transitions") && (!init.method || init.method === "GET")) {
-              return { ok: true, status: 200, text: async () => JSON.stringify({ transitions: [{ id: "31", name: "Done", to: { name: "Done" } }] }) };
+            if (url.endsWith("/api/v3/statuses")) {
+              return { ok: true, status: 200, text: async () => JSON.stringify({ _embedded: { elements: [{ id: 12, name: "Closed", _links: { self: { href: "/api/v3/statuses/12" } } }] } }) };
             }
-            if (url.endsWith("/transitions") && init.method === "POST") {
-              return { ok: true, status: 204, text: async () => "" };
+            if (/\/api\/v3\/work_packages\/1$/.test(url) && (!init.method || init.method === "GET")) {
+              return { ok: true, status: 200, text: async () => JSON.stringify({ id: 1, lockVersion: 1 }) };
+            }
+            if (/\/api\/v3\/work_packages\/1$/.test(url) && init.method === "PATCH") {
+              return { ok: true, status: 200, text: async () => JSON.stringify({ id: 1, lockVersion: 2, _links: { status: { title: "Closed" } } }) };
             }
             throw new Error(`Unexpected fetch: ${url}`);
           },
@@ -437,8 +476,8 @@ describe("factory-cli entrypoint", () => {
           repoDir,
           "--parent",
           "1",
-          "--jira-parent",
-          "SF-1",
+          "--op-parent",
+          "OP#1",
           "--repo",
           "Gefolgwar/software-factory",
           "--target-branch",
@@ -449,9 +488,8 @@ describe("factory-cli entrypoint", () => {
         {
           env: {
             ...process.env,
-            JIRA_BASE_URL: "https://jira.example.com",
-            JIRA_EMAIL: "bot@example.com",
-            JIRA_API_TOKEN: "secret",
+            OPENPROJECT_BASE_URL: "https://openproject.example.com",
+            OPENPROJECT_API_TOKEN: "secret",
           },
           pollIntervalMs: 1,
           exec: async (cmd, args) => {
@@ -505,15 +543,15 @@ describe("factory-cli entrypoint", () => {
     writeFileSync(
       path.join(repoDir, ".claude", "factory.json"),
       JSON.stringify({
-        jira: {
-          projectKey: "SF",
-          issueTypes: { parent: "Story", subTask: "Sub-task" },
+        openproject: {
+          project: "software-factory",
+          types: { parent: "Feature", subTask: "Task" },
           statuses: {
-            todo: "To Do",
-            inProgress: "In Progress",
-            inReview: "In Review",
-            done: "Done",
-            blocked: "Blocked",
+            todo: "New",
+            inProgress: "In progress",
+            inReview: "In testing",
+            done: "Closed",
+            blocked: "On hold",
           },
         },
         git: { defaultBranch: "main", branchPattern: "feat/<slug>" },
@@ -614,20 +652,37 @@ describe("factory-cli entrypoint", () => {
     };
 
     const mockFetch = async (url, init = {}) => {
-      if (url.includes("/rest/api/3/project/SF")) {
-        return { ok: true, status: 200, json: async () => ({ key: "SF" }) };
-      }
-      if (url.endsWith("/rest/api/3/issue") && init.method === "POST") {
-        return { ok: true, status: 201, text: async () => JSON.stringify({ id: "j-1", key: "SF-300" }) };
-      }
-      if (url.includes("/remotelink") && init.method === "POST") {
-        return { ok: true, status: 201, text: async () => JSON.stringify({ id: "rl-1", self: url }) };
-      }
-      if (url.includes("/rest/api/3/issue/SF-300")) {
+      if (url.includes("/api/v3/projects?filters=")) {
         return {
           ok: true,
           status: 200,
-          text: async () => JSON.stringify({ id: "j-1", key: "SF-300", fields: { summary: "Spec", status: { name: "To Do" }, issuetype: { name: "Story" }, subtasks: [] } }),
+          json: async () => ({ _embedded: { elements: [{ id: 7, identifier: "software-factory" }] } }),
+          text: async () => JSON.stringify({ _embedded: { elements: [{ id: 7, identifier: "software-factory" }] } }),
+        };
+      }
+      if (url.endsWith("/api/v3/projects/7/types")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ _embedded: { elements: [{ id: 1, name: "Task" }, { id: 4, name: "Feature" }] } }),
+        };
+      }
+      if (url.endsWith("/api/v3/work_packages") && init.method === "POST") {
+        return { ok: true, status: 201, text: async () => JSON.stringify({ id: 300 }) };
+      }
+      if (/\/api\/v3\/work_packages\/\d+\/activities$/.test(url) && init.method === "POST") {
+        return { ok: true, status: 201, text: async () => JSON.stringify({ id: 901 }) };
+      }
+      if (/\/api\/v3\/work_packages\/300$/.test(url)) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            id: 300,
+            subject: "Spec",
+            lockVersion: 1,
+            _links: { status: { title: "New" }, type: { title: "Feature" }, children: [] },
+          }),
         };
       }
       throw new Error(`Unexpected fetch: ${url}`);
@@ -636,9 +691,8 @@ describe("factory-cli entrypoint", () => {
     const env = {
       ...process.env,
       HERDR_ENV: "1",
-      JIRA_BASE_URL: "https://jira.example.com",
-      JIRA_EMAIL: "bot@example.com",
-      JIRA_API_TOKEN: "secret",
+      OPENPROJECT_BASE_URL: "https://openproject.example.com",
+      OPENPROJECT_API_TOKEN: "secret",
     };
 
     try {
@@ -680,17 +734,17 @@ describe("factory-cli entrypoint", () => {
     }
   });
 
-  it("forwards deps into jira and github subcommands and supports --answers / --answers-file in grill and run", async () => {
+  it("forwards deps into openproject and github subcommands and supports --answers / --answers-file in grill and run", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "sf-cli-deps-"));
     mkdirSync(path.join(dir, ".claude"), { recursive: true });
     mkdirSync(path.join(dir, "docs"), { recursive: true });
     writeFileSync(
       path.join(dir, ".claude", "factory.json"),
       JSON.stringify({
-        jira: {
-          projectKey: "SF",
-          issueTypes: { parent: "Story", subTask: "Sub-task" },
-          statuses: { todo: "To Do", inProgress: "In Progress", inReview: "In Review", done: "Done", blocked: "Blocked" },
+        openproject: {
+          project: "software-factory",
+          types: { parent: "Feature", subTask: "Task" },
+          statuses: { todo: "New", inProgress: "In progress", inReview: "In testing", done: "Closed", blocked: "On hold" },
         },
         git: { defaultBranch: "main" },
         checks: { test: "npm test", lint: "npm run lint" },
@@ -702,17 +756,21 @@ describe("factory-cli entrypoint", () => {
     writeFileSync(answersFile, "Q1: Use Postgres.", "utf8");
 
     const env = {
-      JIRA_BASE_URL: "https://jira.example.com",
-      JIRA_EMAIL: "bot@example.com",
-      JIRA_API_TOKEN: "secret",
+      OPENPROJECT_BASE_URL: "https://openproject.example.com",
+      OPENPROJECT_API_TOKEN: "secret",
     };
 
     const mockFetch = async (url) => {
-      if (url.includes("/rest/api/3/issue/SF-42")) {
+      if (url.endsWith("/api/v3/work_packages/42")) {
         return {
           ok: true,
           status: 200,
-          text: async () => JSON.stringify({ id: "42", key: "SF-42", fields: { summary: "Demo", status: { name: "To Do" }, issuetype: { name: "Story" }, subtasks: [] } }),
+          text: async () => JSON.stringify({
+            id: 42,
+            subject: "Demo",
+            lockVersion: 1,
+            _links: { status: { title: "New" }, type: { title: "Feature" }, children: [] },
+          }),
         };
       }
       throw new Error(`Unexpected fetch: ${url}`);
@@ -767,12 +825,12 @@ describe("factory-cli entrypoint", () => {
     };
 
     try {
-      const jiraRes = await runCliCommand(["jira", "get", "--cwd", dir, "--key", "SF-42"], {
+      const opRes = await runCliCommand(["openproject", "get", "--cwd", dir, "--key", "OP#42"], {
         env,
         fetch: mockFetch,
       });
-      assert.equal(jiraRes.exitCode, 0);
-      assert.equal(jiraRes.payload.data.key, "SF-42");
+      assert.equal(opRes.exitCode, 0);
+      assert.equal(opRes.payload.data.key, "OP#42");
 
       const ghRes = await runCliCommand(
         ["github", "comment", "--cwd", dir, "--repo", "Gefolgwar/software-factory", "--issue", "5", "--body", "hi"],

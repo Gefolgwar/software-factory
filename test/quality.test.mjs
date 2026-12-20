@@ -23,15 +23,15 @@ function createQualityRepo({ defaultBranch = "main", maxReworkPasses = 2 } = {})
   writeFileSync(
     path.join(dir, ".claude", "factory.json"),
     JSON.stringify({
-      jira: {
-        projectKey: "SF",
-        issueTypes: { parent: "Story", subTask: "Sub-task" },
+      openproject: {
+        project: "software-factory",
+        types: { parent: "Feature", subTask: "Task" },
         statuses: {
-          todo: "To Do",
-          inProgress: "In Progress",
-          inReview: "In Review",
-          done: "Done",
-          blocked: "Blocked",
+          todo: "New",
+          inProgress: "In progress",
+          inReview: "In testing",
+          done: "Closed",
+          blocked: "On hold",
         },
       },
       git: { defaultBranch, branchPattern: "feat/<slug>" },
@@ -60,7 +60,7 @@ function createQualityRepo({ defaultBranch = "main", maxReworkPasses = 2 } = {})
     "utf8"
   );
   git(dir, ["add", "."]);
-  git(dir, ["commit", "-m", "feat(auth): validate active flag (#1, SF-1)"]);
+  git(dir, ["commit", "-m", "feat(auth): validate active flag (#1, OP#1)"]);
   return dir;
 }
 
@@ -131,16 +131,15 @@ describe("3-stage headless quality loop", () => {
       const result = await runQualityLoop({
         cwd: repoDir,
         parentIssueNumber: 1,
-        jiraParentKey: "SF-1",
+        opParentKey: "OP#1",
         repo: "Gefolgwar/software-factory",
         targetBranch: "feat/audit-auth",
         tempBase,
         pollIntervalMs: 1,
         env: {
           ...process.env,
-          JIRA_BASE_URL: "https://jira.example.com",
-          JIRA_EMAIL: "bot@example.com",
-          JIRA_API_TOKEN: "secret",
+          OPENPROJECT_BASE_URL: "https://openproject.example.com",
+          OPENPROJECT_API_TOKEN: "secret",
         },
         exec: mockExec,
       });
@@ -253,7 +252,7 @@ describe("3-stage headless quality loop", () => {
       const okResult = await runQualityLoop({
         cwd: repoDir,
         parentIssueNumber: 1,
-        jiraParentKey: "SF-1",
+        opParentKey: "OP#1",
         repo: "Gefolgwar/software-factory",
         targetBranch: "feat/audit-auth",
         tempBase,
@@ -267,7 +266,7 @@ describe("3-stage headless quality loop", () => {
             escalated: false,
             stage: opts.stage,
             stageLabel: `factory:${opts.stage}`,
-            resolved: [{ issueNumber: 101, jiraKey: "SF-101", commitSha: "abc1234" }],
+            resolved: [{ issueNumber: 101, openProjectKey: "OP#101", commitSha: "abc1234" }],
             escalatedFindings: [],
           };
         },
@@ -301,7 +300,7 @@ describe("3-stage headless quality loop", () => {
       const escalatedRes = await runQualityLoop({
         cwd: repoDir,
         parentIssueNumber: 1,
-        jiraParentKey: "SF-1",
+        opParentKey: "OP#1",
         repo: "Gefolgwar/software-factory",
         targetBranch: "feat/audit-auth",
         startStage: "security",
@@ -317,7 +316,7 @@ describe("3-stage headless quality loop", () => {
               stage: opts.stage,
               stageLabel: "factory:security",
               resolved: [],
-              escalatedFindings: [{ issueNumber: 205, jiraKey: "SF-205", reason: "Rework cap exceeded" }],
+              escalatedFindings: [{ issueNumber: 205, openProjectKey: "OP#205", reason: "Rework cap exceeded" }],
             };
           }
           return {
@@ -325,7 +324,7 @@ describe("3-stage headless quality loop", () => {
             escalated: false,
             stage: opts.stage,
             stageLabel: "factory:security",
-            resolved: [{ issueNumber: 200 + opts.stagePass, jiraKey: `SF-20${opts.stagePass}` }],
+            resolved: [{ issueNumber: 200 + opts.stagePass, openProjectKey: `OP#20${opts.stagePass}` }],
             escalatedFindings: [],
           };
         },
@@ -396,7 +395,7 @@ describe("3-stage headless quality loop", () => {
       const res = await runQualityLoop({
         cwd: repoDir,
         parentIssueNumber: 1,
-        jiraParentKey: "SF-1",
+        opParentKey: "OP#1",
         repo: "Gefolgwar/software-factory",
         targetBranch: "feat/audit-auth",
         workspaceId: "w1",
@@ -423,11 +422,11 @@ describe("3-stage headless quality loop", () => {
     git(repoDir, ["checkout", "main"]);
     writeFileSync(path.join(repoDir, "src", "fix1.mjs"), "export const fix1 = 1;\n", "utf8");
     git(repoDir, ["add", "src/fix1.mjs"]);
-    git(repoDir, ["commit", "-m", "fix: slice 1 (#10, SF-10)"]);
+    git(repoDir, ["commit", "-m", "fix: slice 1 (#10, OP#10)"]);
     const largeContent = "// " + "x".repeat(26_000) + "\nexport const fix2 = 2;\n";
     writeFileSync(path.join(repoDir, "src", "fix2.mjs"), largeContent, "utf8");
     git(repoDir, ["add", "src/fix2.mjs"]);
-    git(repoDir, ["commit", "-m", "fix: slice 2 (#11, SF-11)"]);
+    git(repoDir, ["commit", "-m", "fix: slice 2 (#11, OP#11)"]);
 
     const capturedPrompts = [];
     let fallbackTriggered = false;
@@ -485,7 +484,7 @@ describe("3-stage headless quality loop", () => {
       const res = await runQualityLoop({
         cwd: repoDir,
         parentIssueNumber: 1,
-        jiraParentKey: "SF-1",
+        opParentKey: "OP#1",
         repo: "Gefolgwar/software-factory",
         targetBranch: "main",
         baseBranch: "main",

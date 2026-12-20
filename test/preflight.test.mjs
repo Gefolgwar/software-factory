@@ -5,22 +5,22 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { runPreflight } from "../src/preflight.mjs";
 
-function createTempProject({ withConfig = true, withConstitution = true } = {}) {
+function createTempProject({ withConfig = true, withConstitution = true, project = "software-factory" } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "sf-preflight-"));
   if (withConfig) {
     mkdirSync(path.join(dir, ".claude"), { recursive: true });
     writeFileSync(
       path.join(dir, ".claude", "factory.json"),
       JSON.stringify({
-        jira: {
-          projectKey: "SF",
-          issueTypes: { parent: "Story", subTask: "Sub-task" },
+        openproject: {
+          project,
+          types: { parent: "Feature", subTask: "Task" },
           statuses: {
-            todo: "To Do",
-            inProgress: "In Progress",
-            inReview: "In Review",
-            done: "Done",
-            blocked: "Blocked",
+            todo: "New",
+            inProgress: "In progress",
+            inReview: "In testing",
+            done: "Closed",
+            blocked: "On hold",
           },
         },
         git: { defaultBranch: "main" },
@@ -45,7 +45,11 @@ describe("preflight gate", () => {
         return {
           ok: true,
           status: 200,
-          json: async () => ({ key: "SF", name: "Software Factory" }),
+          json: async () => ({
+            _embedded: {
+              elements: [{ id: 7, identifier: "software-factory", name: "Software Factory" }],
+            },
+          }),
         };
       };
       const mockExec = async (cmd, args) => {
@@ -62,9 +66,8 @@ describe("preflight gate", () => {
         cwd: dir,
         env: {
           HERDR_ENV: "1",
-          JIRA_BASE_URL: "https://example.atlassian.net/",
-          JIRA_EMAIL: "dev@example.com",
-          JIRA_API_TOKEN: "secret-token",
+          OPENPROJECT_BASE_URL: "https://openproject.example.com/",
+          OPENPROJECT_API_TOKEN: "secret-token",
         },
         fetch: mockFetch,
         exec: mockExec,
@@ -74,7 +77,7 @@ describe("preflight gate", () => {
       assert.deepEqual(Object.keys(result.gates), [
         "herdr",
         "gh",
-        "jira",
+        "openproject",
         "config",
         "constitution",
         "gitStatus",
@@ -84,19 +87,19 @@ describe("preflight gate", () => {
       }
 
       assert.equal(fetchCalls.length, 1);
-      assert.equal(fetchCalls[0].url, "https://example.atlassian.net/rest/api/3/project/SF");
-      const expectedAuth = `Basic ${Buffer.from("dev@example.com:secret-token").toString("base64")}`;
+      assert.match(fetchCalls[0].url, /^https:\/\/openproject\.example\.com\/api\/v3\/projects\?filters=/);
+      const expectedAuth = `Basic ${Buffer.from("apikey:secret-token").toString("base64")}`;
       assert.equal(fetchCalls[0].options.headers.Authorization, expectedAuth);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("reports per-gate failures when HERDR_ENV, gh, Jira, config, constitution, and git fail", async () => {
+  it("reports per-gate failures when HERDR_ENV, gh, OpenProject, config, constitution, and git fail", async () => {
     const dir = createTempProject({ withConfig: false, withConstitution: false });
     try {
       const mockFetch = async () => {
-        throw new Error("should not be called without projectKey");
+        throw new Error("should not be called without openproject.project");
       };
       const mockExec = async (cmd) => {
         if (cmd === "gh") return { exitCode: 1, stdout: "", stderr: "not logged in" };
@@ -114,7 +117,7 @@ describe("preflight gate", () => {
       assert.equal(result.ok, false);
       assert.equal(result.gates.herdr.ok, false);
       assert.equal(result.gates.gh.ok, false);
-      assert.equal(result.gates.jira.ok, false);
+      assert.equal(result.gates.openproject.ok, false);
       assert.equal(result.gates.config.ok, false);
       assert.equal(result.gates.constitution.ok, false);
       assert.equal(result.gates.gitStatus.ok, false);
@@ -123,8 +126,8 @@ describe("preflight gate", () => {
     }
   });
 
-  it("fails jira gate when Jira returns non-2xx HTTP status", async () => {
-    const dir = createTempProject();
+  it("fails openproject gate when OpenProject returns non-2xx HTTP status", async () => {
+    const dir = createTempProject({ project: 7 });
     try {
       const mockFetch = async () => ({
         ok: false,
@@ -137,17 +140,16 @@ describe("preflight gate", () => {
         cwd: dir,
         env: {
           HERDR_ENV: "1",
-          JIRA_BASE_URL: "https://example.atlassian.net",
-          JIRA_EMAIL: "dev@example.com",
-          JIRA_API_TOKEN: "bad-token",
+          OPENPROJECT_BASE_URL: "https://openproject.example.com",
+          OPENPROJECT_API_TOKEN: "bad-token",
         },
         fetch: mockFetch,
         exec: mockExec,
       });
 
       assert.equal(result.ok, false);
-      assert.equal(result.gates.jira.ok, false);
-      assert.match(result.gates.jira.message, /401/);
+      assert.equal(result.gates.openproject.ok, false);
+      assert.match(result.gates.openproject.message, /401/);
       assert.equal(result.gates.herdr.ok, true);
       assert.equal(result.gates.config.ok, true);
     } finally {

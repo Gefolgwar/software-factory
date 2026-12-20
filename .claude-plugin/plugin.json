@@ -1,7 +1,7 @@
 {
   "name": "software-factory",
-  "version": "0.1.0",
-  "description": "Autonomous spec-driven software factory orchestrating Herdr, GitHub Issues, Jira, and quality loops with zero repository clutter.",
+  "version": "0.2.0",
+  "description": "Autonomous spec-driven software factory orchestrating Herdr, GitHub Issues, OpenProject, and quality loops with zero repository clutter.",
   "author": {
     "name": "Gefolgwar"
   },
@@ -10,7 +10,7 @@
     "software-factory",
     "herdr",
     "spec-kit",
-    "jira",
+    "openproject",
     "github",
     "tdd"
   ],

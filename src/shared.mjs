@@ -93,15 +93,15 @@ export function extractJsonObject(text, errorMessage = "Output did not contain v
   return JSON.parse(candidate.slice(start, end + 1));
 }
 
-export function extractJiraKey(input) {
+export function extractOpenProjectKey(input) {
   const text =
     typeof input === "string"
       ? input
       : `${input?.title || ""}\n${input?.body || ""}`;
-  const explicitMatch = text.match(/(?:^|\n)\s*(?:[-*]\s*)?Jira:\s*([A-Z][A-Z0-9_]+-\d+)\b/im);
+  const explicitMatch = text.match(/(?:^|\n)\s*(?:[-*]\s*)?OpenProject:\s*(?:OP#)?(\d+)\b/im);
   if (explicitMatch) {
-    return explicitMatch[1];
+    return `OP#${explicitMatch[1]}`;
   }
-  const fallbackMatch = text.match(/\b([A-Z][A-Z0-9_]+-\d+)\b/);
-  return fallbackMatch ? fallbackMatch[1] : null;
+  const fallbackMatch = text.match(/\bOP#(\d+)\b/i);
+  return fallbackMatch ? `OP#${fallbackMatch[1]}` : null;
 }
