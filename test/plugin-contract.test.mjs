@@ -27,4 +27,21 @@ describe("plugin manifest & package contract", () => {
     assert.equal(pkg.dependencies, undefined);
     assert.equal(pkg.devDependencies, undefined);
   });
+
+  it("defines /factory orchestrator skill with --auto, --resume, approval gate, Herdr pane reuse/spawn, and Zero-Repo-MD guardrails", () => {
+    const skillPath = path.join(rootDir, "skills", "factory", "SKILL.md");
+    const skill = readFileSync(skillPath, "utf8");
+
+    assert.match(skill, /^---\r?\n[\s\S]*name:\s*factory[\s\S]*---/);
+    assert.match(skill, /--auto/);
+    assert.match(skill, /--resume\s+#<spec-issue>/);
+    assert.match(skill, /Approve spec & tickets to start implementation\?/);
+    assert.match(skill, /--reuse-idle|free.*pane|reuse/i);
+    assert.match(skill, /factory-cli/);
+    assert.match(skill, /\.specify\//);
+    assert.match(skill, /jobs\//);
+    assert.match(skill, /GLOSSARY\.md/);
+    assert.match(skill, /docs\/adr\//);
+    assert.match(skill, /os\.tmpdir|OS temp|tmpdir/i);
+  });
 });

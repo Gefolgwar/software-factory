@@ -1,0 +1,874 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import {
+  classifyPrompt,
+  parseFactoryArgs,
+  checkSpecConsistency,
+  publishPlan,
+  reconstructResumeState,
+  runFactoryPipeline,
+} from "../src/pipeline.mjs";
+
+function createContributionRepo(content) {
+  const dir = mkdtempSync(path.join(tmpdir(), "sf-pipe-"));
+  mkdirSync(path.join(dir, "docs"), { recursive: true });
+  writeFileSync(path.join(dir, "docs", "contribution.md"), content, "utf8");
+  return dir;
+}
+
+describe("factory pipeline", () => {
+  describe("intake & prompt classification", () => {
+    it("parses /factory flags (--auto, --resume #<spec-issue>) and prompt text", () => {
+      assert.deepEqual(parseFactoryArgs("--auto Add user audit log"), {
+        auto: true,
+        resumeSpecNumber: null,
+        prompt: "Add user audit log",
+      });
+
+      assert.deepEqual(parseFactoryArgs("--resume #42"), {
+        auto: false,
+        resumeSpecNumber: 42,
+        prompt: "",
+      });
+
+      assert.deepEqual(parseFactoryArgs("--resume 42 --auto"), {
+        auto: true,
+        resumeSpecNumber: 42,
+        prompt: "",
+      });
+    });
+
+    it("classifies clear feat and fix prompts using intent and docs/contribution.md rules", async () => {
+      const dir = createContributionRepo(
+        [
+          "# Contribution Guidelines",
+          "- Use `feat/<slug>` branch for new features (`feat` mode).",
+          "- Use current branch for bug fixes, regressions, or hotfixes (`fix` mode).",
+        ].join("\n")
+      );
+
+      try {
+        const featRes = await classifyPrompt({
+          cwd: dir,
+          prompt: "Implement OAuth2 login flow and session middleware",
+        });
+        assert.equal(featRes.mode, "feat");
+        assert.equal(featRes.ambiguous, false);
+        assert.ok(featRes.constitutionRules.length > 0);
+
+        const fixRes = await classifyPrompt({
+          cwd: dir,
+          prompt: "Fix race condition crashing session refresh on concurrent requests",
+        });
+        assert.equal(fixRes.mode, "fix");
+        assert.equal(fixRes.ambiguous, false);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("surfaces ambiguous classification instead of silently guessing when signals conflict or are absent", async () => {
+      const dir = createContributionRepo("# Contribution Guidelines\nUse feat or fix.\n");
+
+      try {
+        const mixed = await classifyPrompt({
+          cwd: dir,
+          prompt: "Add retry logic to fix webhook delivery timeout",
+        });
+        assert.equal(mixed.ambiguous, true);
+        assert.deepEqual(mixed.candidates, ["feat", "fix"]);
+
+        const vague = await classifyPrompt({
+          cwd: dir,
+          prompt: "Update authentication module",
+        });
+        assert.equal(vague.ambiguous, true);
+        assert.deepEqual(vague.candidates, ["feat", "fix"]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("in-memory Spec-Kit cross-artifact consistency check", () => {
+    it("passes when Constitution, Spec stories, and Ticket DAG are aligned and acyclic with test criteria", async () => {
+      const dir = createContributionRepo(
+        [
+          "# Contribution Guidelines",
+          "- Use zero-dependency Node.js ESM (`node:test`).",
+          "- Never write factory Markdown files into the target repository.",
+        ].join("\n")
+      );
+
+      try {
+        const result = await checkSpecConsistency({
+          cwd: dir,
+          spec: {
+            title: "Spec: Audit log pipeline",
+            problem: "Need structured audit logging.",
+            solution: "Emit JSON audit events.",
+            userStories: ["US-1: Operator views audit log entries"],
+            testingDecisions: "Verify JSON lines via node:test at logger seam.",
+          },
+          tickets: [
+            {
+              id: "T1",
+              title: "1. Audit event serializer",
+              storyRefs: ["US-1"],
+              acceptanceCriteria: ["Serializes event with timestamp and actor", "Verified via node:test"],
+              blockedBy: [],
+            },
+            {
+              id: "T2",
+              title: "2. Audit CLI command",
+              storyRefs: ["US-1"],
+              acceptanceCriteria: ["Prints JSON array on stdout", "Integration test covers exit code"],
+              blockedBy: ["T1"],
+            },
+          ],
+        });
+
+        assert.equal(result.ok, true);
+        assert.equal(result.issues.length, 0);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("detects unmapped user stories, cyclic/unknown blockers, missing test criteria, and Zero-Repo-MD violations", async () => {
+      const dir = createContributionRepo("# Contribution Guidelines\nUse node:test.\n");
+
+      try {
+        const result = await checkSpecConsistency({
+          cwd: dir,
+          spec: {
+            title: "Spec: Broken plan",
+            problem: "Problem",
+            solution: "Write specs into .specify/spec.md and jobs/run.md",
+            userStories: ["US-1: First story", "US-2: Orphan story"],
+            testingDecisions: "",
+          },
+          tickets: [
+            {
+              id: "T1",
+              title: "1. First slice",
+              storyRefs: ["US-1"],
+              acceptanceCriteria: [],
+              blockedBy: ["T2", "T99"],
+            },
+            {
+              id: "T2",
+              title: "2. Second slice",
+              storyRefs: ["US-1"],
+              acceptanceCriteria: ["Works"],
+              blockedBy: ["T1"],
+            },
+          ],
+        });
+
+        assert.equal(result.ok, false);
+        const codes = new Set(result.issues.map((i) => i.code));
+        assert.ok(codes.has("UNMAPPED_USER_STORY"), "expected UNMAPPED_USER_STORY");
+        assert.ok(codes.has("UNKNOWN_BLOCKER"), "expected UNKNOWN_BLOCKER");
+        assert.ok(codes.has("DEPENDENCY_CYCLE"), "expected DEPENDENCY_CYCLE");
+        assert.ok(codes.has("MISSING_TEST_CRITERIA"), "expected MISSING_TEST_CRITERIA");
+        assert.ok(codes.has("ZERO_REPO_MD_VIOLATION"), "expected ZERO_REPO_MD_VIOLATION");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("publishPlan (GitHub Spec + blocked_by sub-issues + Jira parent/sub-tasks)", () => {
+    it("publishes Spec, sub-issues with native blocked_by edges, and synced Jira Parent/Sub-tasks without writing repo files", async () => {
+      const dir = createContributionRepo("# Contribution Guidelines\nUse ESM and node:test.\n");
+      mkdirSync(path.join(dir, ".claude"), { recursive: true });
+      writeFileSync(
+        path.join(dir, ".claude", "factory.json"),
+        JSON.stringify({
+          jira: {
+            projectKey: "SF",
+            issueTypes: { parent: "Story", subTask: "Sub-task" },
+            statuses: {
+              todo: "To Do",
+              inProgress: "In Progress",
+              inReview: "In Review",
+              done: "Done",
+              blocked: "Blocked",
+            },
+          },
+          git: { defaultBranch: "main" },
+          checks: { test: "npm test", lint: "npm run lint" },
+        }),
+        "utf8"
+      );
+
+      let nextGhNumber = 100;
+      let nextJiraSeq = 10;
+      const createdGhIssues = [];
+      const createdSubEdges = [];
+      const createdBlockers = [];
+      const createdJira = [];
+      const jiraLinks = [];
+
+      const mockExec = async (cmd, args, opts) => {
+        assert.equal(cmd, "gh");
+        const endpoint = args[1] || "";
+        if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues" && args.includes("POST")) {
+          const body = JSON.parse(opts.input);
+          const num = nextGhNumber++;
+          const record = {
+            id: 5000 + num,
+            number: num,
+            title: body.title,
+            body: body.body,
+            labels: body.labels || [],
+            html_url: `https://github.com/Gefolgwar/software-factory/issues/${num}`,
+          };
+          createdGhIssues.push(record);
+          return { exitCode: 0, stdout: JSON.stringify(record), stderr: "" };
+        }
+        const subMatch = endpoint.match(/issues\/(\d+)\/sub_issues$/);
+        if (args[0] === "api" && subMatch && args.includes("POST")) {
+          const body = JSON.parse(opts.input);
+          createdSubEdges.push({ parentNumber: Number(subMatch[1]), subIssueId: body.sub_issue_id });
+          return { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+        }
+        const issueGetMatch = endpoint.match(/issues\/(\d+)$/);
+        if (args[0] === "api" && issueGetMatch && !args.includes("POST")) {
+          const found = createdGhIssues.find((i) => i.number === Number(issueGetMatch[1]));
+          return { exitCode: 0, stdout: JSON.stringify(found), stderr: "" };
+        }
+        const blockMatch = endpoint.match(/issues\/(\d+)\/dependencies\/blocked_by$/);
+        if (args[0] === "api" && blockMatch && args.includes("POST")) {
+          const body = JSON.parse(opts.input);
+          createdBlockers.push({ issueNumber: Number(blockMatch[1]), blockerId: body.issue_id });
+          return { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+        }
+        throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+      };
+
+      const mockFetch = async (url, init = {}) => {
+        if (url.endsWith("/rest/api/3/issue") && init.method === "POST") {
+          const payload = JSON.parse(init.body);
+          const key = `SF-${nextJiraSeq++}`;
+          createdJira.push({ key, fields: payload.fields });
+          return {
+            ok: true,
+            status: 201,
+            text: async () => JSON.stringify({ id: `j-${key}`, key }),
+          };
+        }
+        if (url.includes("/remotelink") && init.method === "POST") {
+          jiraLinks.push(JSON.parse(init.body));
+          return {
+            ok: true,
+            status: 201,
+            text: async () => JSON.stringify({ id: "rl-1", self: url }),
+          };
+        }
+        throw new Error(`Unexpected fetch: ${init.method} ${url}`);
+      };
+
+      try {
+        const published = await publishPlan({
+          cwd: dir,
+          repo: "Gefolgwar/software-factory",
+          mode: "feat",
+          spec: {
+            title: "Spec: Audit Log",
+            problem: "Missing audit trail.",
+            solution: "Emit structured JSON logs.",
+            userStories: ["US-1: View audit logs"],
+            testingDecisions: "Test serializer and CLI seam.",
+          },
+          tickets: [
+            {
+              id: "T1",
+              title: "1. Audit serializer",
+              storyRefs: ["US-1"],
+              acceptanceCriteria: ["Formats JSON line"],
+              blockedBy: [],
+            },
+            {
+              id: "T2",
+              title: "2. Audit CLI integration",
+              storyRefs: ["US-1"],
+              acceptanceCriteria: ["Outputs JSON via factory-cli"],
+              blockedBy: ["T1"],
+            },
+          ],
+          env: {
+            JIRA_BASE_URL: "https://jira.example.com",
+            JIRA_EMAIL: "bot@example.com",
+            JIRA_API_TOKEN: "secret",
+          },
+          exec: mockExec,
+          fetch: mockFetch,
+        });
+
+        assert.equal(published.ok, true);
+        assert.equal(published.specIssue.number, 100);
+        assert.deepEqual(createdGhIssues[0].labels, ["spec", "ready-for-agent"]);
+        assert.equal(published.jiraParent.key, "SF-10");
+        assert.equal(published.tickets.length, 2);
+        assert.equal(published.tickets[0].issueNumber, 101);
+        assert.equal(published.tickets[0].jiraKey, "SF-11");
+        assert.equal(published.tickets[1].issueNumber, 102);
+        assert.equal(published.tickets[1].jiraKey, "SF-12");
+
+        // Verify native sub-issues and blocked_by edge
+        assert.equal(createdSubEdges.length, 2);
+        assert.equal(createdBlockers.length, 1);
+        assert.deepEqual(createdBlockers[0], { issueNumber: 102, blockerId: 5101 });
+
+        // Verify Jira parent & sub-tasks + remote links
+        assert.equal(createdJira[0].fields.issuetype.name, "Story");
+        assert.equal(createdJira[1].fields.issuetype.name, "Sub-task");
+        assert.equal(createdJira[1].fields.parent.key, "SF-10");
+        assert.equal(jiraLinks.length, 3);
+        assert.match(createdGhIssues[0].body, /SF-10/);
+        assert.match(createdGhIssues[1].body, /SF-11/);
+
+        // Zero repo MD clutter
+        assert.deepEqual(readdirSync(dir).sort(), [".claude", "docs"]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("reconstructResumeState (idempotent --resume recovery)", () => {
+    function initRepoWithBranch(branchName) {
+      const dir = mkdtempSync(path.join(tmpdir(), "sf-resume-"));
+      const git = (args) => execFileSync("git", args, { cwd: dir, encoding: "utf8", windowsHide: true }).trim();
+      git(["init", "-b", "main"]);
+      git(["config", "user.name", "Factory Test"]);
+      git(["config", "user.email", "factory@example.com"]);
+      mkdirSync(path.join(dir, ".claude"), { recursive: true });
+      writeFileSync(
+        path.join(dir, ".claude", "factory.json"),
+        JSON.stringify({
+          jira: {
+            projectKey: "SF",
+            issueTypes: { parent: "Story", subTask: "Sub-task" },
+            statuses: {
+              todo: "To Do",
+              inProgress: "In Progress",
+              inReview: "In Review",
+              done: "Done",
+              blocked: "Blocked",
+            },
+          },
+          git: { defaultBranch: "main", branchPattern: "feat/<slug>" },
+          checks: { test: "npm test", lint: "npm run lint" },
+        }),
+        "utf8"
+      );
+      writeFileSync(path.join(dir, "README.md"), "# Demo\n", "utf8");
+      git(["add", "."]);
+      git(["commit", "-m", "chore: init"]);
+      if (branchName && branchName !== "main") {
+        git(["checkout", "-b", branchName]);
+      }
+      return dir;
+    }
+
+    it("resumes at implementation phase when open implementation sub-issues remain without duplicating issues", async () => {
+      const dir = initRepoWithBranch("feat/spec-42");
+      const issues = new Map([
+        [42, { id: 4200, number: 42, title: "Spec: Audit", state: "open", html_url: "https://github.com/o/r/issues/42", labels: [{ name: "spec" }], body: "Mode: `feat`\nJira: SF-100" }],
+        [43, { id: 4300, number: 43, title: "1. Done slice", state: "closed", html_url: "https://github.com/o/r/issues/43", labels: [{ name: "ready-for-agent" }], body: "Jira: SF-101" }],
+        [44, { id: 4400, number: 44, title: "2. Open slice", state: "open", html_url: "https://github.com/o/r/issues/44", labels: [{ name: "ready-for-agent" }], body: "Jira: SF-102" }],
+      ]);
+
+      const mockExec = async (cmd, args) => {
+        assert.equal(cmd, "gh");
+        const endpoint = args[1] || "";
+        if (endpoint === "repos/Gefolgwar/software-factory/issues/42") {
+          return { exitCode: 0, stdout: JSON.stringify(issues.get(42)), stderr: "" };
+        }
+        if (endpoint === "repos/Gefolgwar/software-factory/issues/42/sub_issues?per_page=100") {
+          return { exitCode: 0, stdout: JSON.stringify([issues.get(43), issues.get(44)]), stderr: "" };
+        }
+        if (endpoint === "repos/Gefolgwar/software-factory/issues/44/dependencies/blocked_by") {
+          return { exitCode: 0, stdout: JSON.stringify([{ number: 43, state: "closed" }]), stderr: "" };
+        }
+        throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+      };
+
+      const mockFetch = async (url) => {
+        if (url.includes("/rest/api/3/issue/SF-100")) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              id: "100",
+              key: "SF-100",
+              fields: {
+                summary: "Spec: Audit",
+                status: { name: "In Progress" },
+                issuetype: { name: "Story" },
+                subtasks: [
+                  { id: "101", key: "SF-101", fields: { summary: "1. Done slice", status: { name: "Done" } } },
+                  { id: "102", key: "SF-102", fields: { summary: "2. Open slice", status: { name: "To Do" } } },
+                ],
+              },
+            }),
+          };
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      };
+
+      try {
+        const state = await reconstructResumeState({
+          cwd: dir,
+          repo: "Gefolgwar/software-factory",
+          specIssueNumber: 42,
+          env: {
+            JIRA_BASE_URL: "https://jira.example.com",
+            JIRA_EMAIL: "bot@example.com",
+            JIRA_API_TOKEN: "secret",
+          },
+          exec: mockExec,
+          fetch: mockFetch,
+        });
+
+        assert.equal(state.ok, true);
+        assert.equal(state.resumePhase, "implement");
+        assert.equal(state.mode, "feat");
+        assert.equal(state.currentBranch, "feat/spec-42");
+        assert.equal(state.jiraParentKey, "SF-100");
+        assert.deepEqual(state.frontier.map((f) => f.number), [44]);
+        assert.deepEqual(state.closedSubIssues.map((i) => i.number), [43]);
+        assert.equal(state.openFindings.length, 0);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("resumes at quality_fix when implementation tickets are closed but open findings exist, and finalize when all sub-issues are closed", async () => {
+      const dir = initRepoWithBranch("main");
+      const mockExecWithFinding = async (cmd, args) => {
+        const endpoint = args[1] || "";
+        if (endpoint === "repos/Gefolgwar/software-factory/issues/50") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              id: 5000,
+              number: 50,
+              title: "Spec: Fix login",
+              state: "open",
+              html_url: "https://github.com/o/r/issues/50",
+              labels: [{ name: "spec" }],
+              body: "Mode: `fix`\nJira: SF-200",
+            }),
+            stderr: "",
+          };
+        }
+        if (endpoint === "repos/Gefolgwar/software-factory/issues/50/sub_issues?per_page=100") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              { id: 5001, number: 51, title: "1. Patch auth", state: "closed", html_url: "https://github.com/o/r/issues/51", labels: [{ name: "ready-for-agent" }] },
+              { id: 5002, number: 52, title: "Review finding: missing test", state: "open", html_url: "https://github.com/o/r/issues/52", labels: [{ name: "factory:review" }, { name: "ready-for-agent" }] },
+            ]),
+            stderr: "",
+          };
+        }
+        if (endpoint === "repos/Gefolgwar/software-factory/issues/52/dependencies/blocked_by") {
+          return { exitCode: 0, stdout: JSON.stringify([]), stderr: "" };
+        }
+        throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+      };
+
+      const mockExecAllClosed = async (cmd, args) => {
+        const endpoint = args[1] || "";
+        if (endpoint === "repos/Gefolgwar/software-factory/issues/50") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              id: 5000,
+              number: 50,
+              title: "Spec: Fix login",
+              state: "open",
+              html_url: "https://github.com/o/r/issues/50",
+              labels: [{ name: "spec" }],
+              body: "Mode: `fix`\nJira: SF-200",
+            }),
+            stderr: "",
+          };
+        }
+        if (endpoint === "repos/Gefolgwar/software-factory/issues/50/sub_issues?per_page=100") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              { id: 5001, number: 51, title: "1. Patch auth", state: "closed", html_url: "https://github.com/o/r/issues/51", labels: [{ name: "ready-for-agent" }] },
+              { id: 5002, number: 52, title: "Review finding: missing test", state: "closed", html_url: "https://github.com/o/r/issues/52", labels: [{ name: "factory:review" }] },
+            ]),
+            stderr: "",
+          };
+        }
+        throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+      };
+
+      const mockFetch = async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          id: "200",
+          key: "SF-200",
+          fields: { summary: "Spec: Fix login", status: { name: "In Progress" }, issuetype: { name: "Story" }, subtasks: [] },
+        }),
+      });
+
+      try {
+        const findingState = await reconstructResumeState({
+          cwd: dir,
+          repo: "Gefolgwar/software-factory",
+          specIssueNumber: 50,
+          env: {
+            JIRA_BASE_URL: "https://jira.example.com",
+            JIRA_EMAIL: "bot@example.com",
+            JIRA_API_TOKEN: "secret",
+          },
+          exec: mockExecWithFinding,
+          fetch: mockFetch,
+        });
+        assert.equal(findingState.resumePhase, "quality_fix");
+        assert.equal(findingState.mode, "fix");
+        assert.deepEqual(findingState.openFindings.map((f) => f.number), [52]);
+
+        const finalizeState = await reconstructResumeState({
+          cwd: dir,
+          repo: "Gefolgwar/software-factory",
+          specIssueNumber: 50,
+          env: {
+            JIRA_BASE_URL: "https://jira.example.com",
+            JIRA_EMAIL: "bot@example.com",
+            JIRA_API_TOKEN: "secret",
+          },
+          exec: mockExecAllClosed,
+          fetch: mockFetch,
+        });
+        assert.equal(finalizeState.resumePhase, "quality_or_finalize");
+        assert.equal(finalizeState.openFindings.length, 0);
+        assert.equal(finalizeState.openTickets.length, 0);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("runFactoryPipeline (approval gate, --auto, and --resume orchestration)", () => {
+    function setupPipelineRepo() {
+      const dir = mkdtempSync(path.join(tmpdir(), "sf-pipe-run-"));
+      const git = (args) => execFileSync("git", args, { cwd: dir, encoding: "utf8", windowsHide: true }).trim();
+      git(["init", "-b", "main"]);
+      git(["config", "user.name", "Factory Test"]);
+      git(["config", "user.email", "factory@example.com"]);
+      git(["config", "core.autocrlf", "false"]);
+      mkdirSync(path.join(dir, ".claude"), { recursive: true });
+      mkdirSync(path.join(dir, "docs"), { recursive: true });
+      writeFileSync(
+        path.join(dir, ".claude", "factory.json"),
+        JSON.stringify({
+          jira: {
+            projectKey: "SF",
+            issueTypes: { parent: "Story", subTask: "Sub-task" },
+            statuses: {
+              todo: "To Do",
+              inProgress: "In Progress",
+              inReview: "In Review",
+              done: "Done",
+              blocked: "Blocked",
+            },
+          },
+          git: { defaultBranch: "main", branchPattern: "feat/<slug>" },
+          checks: { test: "node -e \"process.exit(0)\"", lint: "node -e \"process.exit(0)\"" },
+          maxConcurrency: 2,
+          maxReworkPasses: 2,
+        }),
+        "utf8"
+      );
+      writeFileSync(path.join(dir, "docs", "contribution.md"), "# Guide\nUse ESM.\n", "utf8");
+      writeFileSync(path.join(dir, "index.mjs"), "export const ok = true;\n", "utf8");
+      git(["add", "."]);
+      git(["commit", "-m", "chore: init"]);
+      return dir;
+    }
+
+    it("pauses at single approval gate after publishing Spec & tickets unless approved or --auto is set, and writes zero repo clutter", async () => {
+      const dir = setupPipelineRepo();
+      const tempBase = mkdtempSync(path.join(tmpdir(), "sf-pipe-wt-"));
+      let nextIssue = 200;
+      const ghIssues = new Map();
+      const subIssueLinks = [];
+      let executeInvoked = 0;
+
+      const mockExec = async (cmd, args, opts) => {
+        if (cmd === "gh") {
+          if (args[0] === "auth" && args[1] === "status") {
+            return { exitCode: 0, stdout: "Logged in", stderr: "" };
+          }
+          const endpoint = args[1] || "";
+          if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues" && args.includes("POST")) {
+            const body = JSON.parse(opts.input);
+            const num = nextIssue++;
+            const rec = {
+              id: 8000 + num,
+              number: num,
+              title: body.title,
+              body: body.body,
+              state: "open",
+              labels: (body.labels || []).map((name) => ({ name })),
+              html_url: `https://github.com/Gefolgwar/software-factory/issues/${num}`,
+            };
+            ghIssues.set(num, rec);
+            return { exitCode: 0, stdout: JSON.stringify(rec), stderr: "" };
+          }
+          const subMatch = endpoint.match(/issues\/(\d+)\/sub_issues$/);
+          if (args[0] === "api" && subMatch && args.includes("POST")) {
+            subIssueLinks.push(Number(subMatch[1]));
+            return { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+          }
+          const getMatch = endpoint.match(/issues\/(\d+)$/);
+          if (args[0] === "api" && getMatch && !args.includes("POST") && !args.includes("PATCH")) {
+            return { exitCode: 0, stdout: JSON.stringify(ghIssues.get(Number(getMatch[1]))), stderr: "" };
+          }
+          throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+        }
+        if (cmd === "herdr") {
+          if (args[0] === "pane" && args[1] === "split") {
+            return { exitCode: 0, stdout: JSON.stringify({ result: { pane: { pane_id: "w1:p9" } } }), stderr: "" };
+          }
+          if (args[0] === "agent" && args[1] === "start") {
+            return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: args[args.indexOf("--pane") + 1] } } }), stderr: "" };
+          }
+          if (args[0] === "agent" && args[1] === "prompt") {
+            return { exitCode: 0, stdout: JSON.stringify({ result: { status: "idle" } }), stderr: "" };
+          }
+          if (args[0] === "agent" && args[1] === "list") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ result: { agents: [{ pane_id: "w1:p9", agent: "claude", agent_status: "idle" }] } }),
+              stderr: "",
+            };
+          }
+          if (args[0] === "agent" && args[1] === "get") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ result: { agent: { pane_id: args[2], agent: "claude", agent_status: "idle" } } }),
+              stderr: "",
+            };
+          }
+          if (args[0] === "agent" && args[1] === "read") {
+            return { exitCode: 0, stdout: "FRONTIER_EMPTY\nSummary: Ready.", stderr: "" };
+          }
+          if (args[0] === "pane" && args[1] === "close") {
+            return { exitCode: 0, stdout: JSON.stringify({ result: { closed: true } }), stderr: "" };
+          }
+        }
+        if (cmd === "git" && args[0] === "status") {
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        throw new Error(`Unexpected exec: ${cmd} ${args.join(" ")}`);
+      };
+
+      const mockFetch = async (url, init = {}) => {
+        if (url.includes("/rest/api/3/project/SF")) {
+          return { ok: true, status: 200, json: async () => ({ key: "SF" }) };
+        }
+        if (url.endsWith("/rest/api/3/issue") && init.method === "POST") {
+          return { ok: true, status: 201, text: async () => JSON.stringify({ id: "j-1", key: "SF-300" }) };
+        }
+        if (url.includes("/remotelink") && init.method === "POST") {
+          return { ok: true, status: 201, text: async () => JSON.stringify({ id: "rl-1", self: url }) };
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      };
+
+      const plan = {
+        spec: {
+          title: "Spec: Audit trail",
+          problem: "Need audit events.",
+          solution: "Emit structured JSON audit records.",
+          userStories: ["US-1: View audit events"],
+          testingDecisions: "Verify JSON records via node:test.",
+        },
+        tickets: [
+          {
+            id: "T1",
+            title: "1. Audit record formatter",
+            storyRefs: ["US-1"],
+            acceptanceCriteria: ["Formats JSON record"],
+            blockedBy: [],
+          },
+        ],
+      };
+
+      try {
+        const paused = await runFactoryPipeline({
+          cwd: dir,
+          repo: "Gefolgwar/software-factory",
+          args: "Implement audit logging",
+          plan,
+          tempBase,
+          pollIntervalMs: 1,
+          env: {
+            ...process.env,
+            HERDR_ENV: "1",
+            JIRA_BASE_URL: "https://jira.example.com",
+            JIRA_EMAIL: "bot@example.com",
+            JIRA_API_TOKEN: "secret",
+          },
+          exec: mockExec,
+          fetch: mockFetch,
+          runExecutor: async () => {
+            executeInvoked += 1;
+            return { ok: true, completed: [], failed: [] };
+          },
+        });
+
+        assert.equal(paused.ok, true);
+        assert.equal(paused.status, "awaiting_approval");
+        assert.equal(paused.approvalPrompt, "Approve spec & tickets to start implementation?");
+        assert.equal(paused.specIssue.number, 200);
+        assert.equal(executeInvoked, 0);
+
+        const autoRes = await runFactoryPipeline({
+          cwd: dir,
+          repo: "Gefolgwar/software-factory",
+          args: "--auto Implement audit logging",
+          plan,
+          tempBase,
+          pollIntervalMs: 1,
+          env: {
+            ...process.env,
+            HERDR_ENV: "1",
+            JIRA_BASE_URL: "https://jira.example.com",
+            JIRA_EMAIL: "bot@example.com",
+            JIRA_API_TOKEN: "secret",
+          },
+          exec: mockExec,
+          fetch: mockFetch,
+          runExecutor: async (opts) => {
+            executeInvoked += 1;
+            return { ok: true, parentIssueNumber: opts.parentIssueNumber, completed: [{ issueNumber: 203 }], failed: [] };
+          },
+        });
+
+        assert.equal(autoRes.ok, true);
+        assert.equal(autoRes.status, "executed");
+        assert.equal(executeInvoked, 1);
+        assert.deepEqual(readdirSync(dir).sort(), [".claude", ".git", "docs", "index.mjs"]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(tempBase, { recursive: true, force: true });
+      }
+    });
+
+    it("resumes via --resume #<spec-issue> at the open frontier without creating duplicate Spec or ticket issues", async () => {
+      const dir = setupPipelineRepo();
+      const createdPosts = [];
+      let executorInput = null;
+
+      const mockExec = async (cmd, args) => {
+        if (cmd === "gh") {
+          if (args[0] === "auth" && args[1] === "status") {
+            return { exitCode: 0, stdout: "Logged in", stderr: "" };
+          }
+          if (args.includes("POST")) {
+            createdPosts.push(args);
+            throw new Error("Should not create duplicate issues during --resume");
+          }
+          const endpoint = args[1] || "";
+          if (endpoint === "repos/Gefolgwar/software-factory/issues/77") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                id: 7700,
+                number: 77,
+                title: "Spec: Resume Demo",
+                state: "open",
+                html_url: "https://github.com/o/r/issues/77",
+                labels: [{ name: "spec" }],
+                body: "Mode: `feat`\nJira: SF-77",
+              }),
+              stderr: "",
+            };
+          }
+          if (endpoint === "repos/Gefolgwar/software-factory/issues/77/sub_issues?per_page=100") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify([
+                { id: 7701, number: 78, title: "1. Done", state: "closed", html_url: "https://github.com/o/r/issues/78", labels: [{ name: "ready-for-agent" }] },
+                { id: 7702, number: 79, title: "2. Pending", state: "open", html_url: "https://github.com/o/r/issues/79", labels: [{ name: "ready-for-agent" }] },
+              ]),
+              stderr: "",
+            };
+          }
+          if (endpoint === "repos/Gefolgwar/software-factory/issues/79/dependencies/blocked_by") {
+            return { exitCode: 0, stdout: JSON.stringify([{ number: 78, state: "closed" }]), stderr: "" };
+          }
+        }
+        if (cmd === "git" && args[0] === "status") {
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        throw new Error(`Unexpected exec: ${cmd} ${args.join(" ")}`);
+      };
+
+      const mockFetch = async (url) => {
+        if (url.includes("/rest/api/3/project/SF")) {
+          return { ok: true, status: 200, json: async () => ({ key: "SF" }) };
+        }
+        if (url.includes("/rest/api/3/issue/SF-77")) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              id: "77",
+              key: "SF-77",
+              fields: { summary: "Spec: Resume Demo", status: { name: "In Progress" }, issuetype: { name: "Story" }, subtasks: [] },
+            }),
+          };
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      };
+
+      try {
+        const res = await runFactoryPipeline({
+          cwd: dir,
+          repo: "Gefolgwar/software-factory",
+          args: "--resume #77 --auto",
+          env: {
+            ...process.env,
+            HERDR_ENV: "1",
+            JIRA_BASE_URL: "https://jira.example.com",
+            JIRA_EMAIL: "bot@example.com",
+            JIRA_API_TOKEN: "secret",
+          },
+          exec: mockExec,
+          fetch: mockFetch,
+          runExecutor: async (opts) => {
+            executorInput = opts;
+            return { ok: true, completed: [{ issueNumber: 79 }], failed: [] };
+          },
+        });
+
+        assert.equal(res.ok, true);
+        assert.equal(res.resumed, true);
+        assert.equal(res.status, "executed");
+        assert.equal(createdPosts.length, 0);
+        assert.equal(executorInput.parentIssueNumber, 77);
+        assert.equal(executorInput.mode, "feat");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+});
