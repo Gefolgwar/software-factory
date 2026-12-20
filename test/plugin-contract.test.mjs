@@ -43,5 +43,13 @@ describe("plugin manifest & package contract", () => {
     assert.match(skill, /GLOSSARY\.md/);
     assert.match(skill, /docs\/adr\//);
     assert.match(skill, /os\.tmpdir|OS temp|tmpdir/i);
+    assert.match(skill, /quality-loop/);
+    assert.match(skill, /Code Review/i);
+    assert.match(skill, /Architecture/i);
+    assert.match(skill, /Security Audit/i);
+    assert.match(skill, /CLAUDE-SECURITY-/);
+    assert.match(skill, /HTML/i);
+    assert.match(skill, /finding-run|Finding.*Fix.*Report/i);
+    assert.match(skill, /finalize/);
   });
 });

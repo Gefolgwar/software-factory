@@ -740,6 +740,7 @@ describe("factory pipeline", () => {
         assert.equal(paused.specIssue.number, 200);
         assert.equal(executeInvoked, 0);
 
+        const stageOrder = [];
         const autoRes = await runFactoryPipeline({
           cwd: dir,
           repo: "Gefolgwar/software-factory",
@@ -758,13 +759,34 @@ describe("factory pipeline", () => {
           fetch: mockFetch,
           runExecutor: async (opts) => {
             executeInvoked += 1;
-            return { ok: true, parentIssueNumber: opts.parentIssueNumber, completed: [{ issueNumber: 203 }], failed: [] };
+            stageOrder.push("execute");
+            return {
+              ok: true,
+              parentIssueNumber: opts.parentIssueNumber,
+              targetBranch: "feat/audit-trail",
+              completed: [{ issueNumber: 203 }],
+              failed: [],
+            };
+          },
+          runQuality: async (opts) => {
+            stageOrder.push(`quality:${opts.startStage || "review"}`);
+            assert.equal(opts.targetBranch, "feat/audit-trail");
+            assert.equal(opts.jiraParentKey, "SF-300");
+            return { ok: true, escalated: false, totalPasses: 0, stages: [] };
+          },
+          runFinalizer: async (opts) => {
+            stageOrder.push(`finalize:${opts.mode}`);
+            assert.equal(opts.targetBranch, "feat/audit-trail");
+            assert.equal(opts.jiraParentKey, "SF-300");
+            return { ok: true, mode: opts.mode, pr: { number: 88, url: "https://github.com/o/r/pull/88" } };
           },
         });
 
         assert.equal(autoRes.ok, true);
-        assert.equal(autoRes.status, "executed");
+        assert.equal(autoRes.status, "completed");
         assert.equal(executeInvoked, 1);
+        assert.deepEqual(stageOrder, ["execute", "quality:review", "finalize:feat"]);
+        assert.equal(autoRes.finalization.pr.number, 88);
         assert.deepEqual(readdirSync(dir).sort(), [".claude", ".git", "docs", "index.mjs"]);
       } finally {
         rmSync(dir, { recursive: true, force: true });
@@ -776,6 +798,7 @@ describe("factory pipeline", () => {
       const dir = setupPipelineRepo();
       const createdPosts = [];
       let executorInput = null;
+      const resumeOrder = [];
 
       const mockExec = async (cmd, args) => {
         if (cmd === "gh") {
@@ -856,16 +879,173 @@ describe("factory pipeline", () => {
           fetch: mockFetch,
           runExecutor: async (opts) => {
             executorInput = opts;
-            return { ok: true, completed: [{ issueNumber: 79 }], failed: [] };
+            resumeOrder.push("execute");
+            return { ok: true, targetBranch: "feat/spec-77", completed: [{ issueNumber: 79 }], failed: [] };
+          },
+          runQuality: async (opts) => {
+            resumeOrder.push(`quality:${opts.startStage}`);
+            return { ok: true, escalated: false, totalPasses: 0, stages: [] };
+          },
+          runFinalizer: async (opts) => {
+            resumeOrder.push(`finalize:${opts.mode}`);
+            return { ok: true, mode: opts.mode, pr: { number: 77 } };
           },
         });
 
         assert.equal(res.ok, true);
         assert.equal(res.resumed, true);
-        assert.equal(res.status, "executed");
+        assert.equal(res.status, "completed");
         assert.equal(createdPosts.length, 0);
         assert.equal(executorInput.parentIssueNumber, 77);
         assert.equal(executorInput.mode, "feat");
+        assert.deepEqual(resumeOrder, ["execute", "quality:review", "finalize:feat"]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("resumes via --resume #<spec-issue> directly into quality_fix (resolving open tagged findings then continuing quality -> finalize) and quality_or_finalize", async () => {
+      const dir = setupPipelineRepo();
+      const git = (args) => execFileSync("git", args, { cwd: dir, encoding: "utf8", windowsHide: true }).trim();
+      git(["checkout", "-b", "feat/spec-88"]);
+
+      const resolvedFindings = [];
+      const qualityStarts = [];
+      let finalized = false;
+      let openFinding = true;
+
+      const mockExec = async (cmd, args) => {
+        if (cmd === "gh") {
+          if (args[0] === "auth" && args[1] === "status") {
+            return { exitCode: 0, stdout: "Logged in", stderr: "" };
+          }
+          const endpoint = args[1] || "";
+          if (endpoint === "repos/Gefolgwar/software-factory/issues/88") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                id: 8800,
+                number: 88,
+                title: "Spec: Quality Resume",
+                state: "open",
+                html_url: "https://github.com/o/r/issues/88",
+                labels: [{ name: "spec" }, { name: "approved" }],
+                body: "Mode: `feat`\nJira: SF-88",
+              }),
+              stderr: "",
+            };
+          }
+          if (endpoint === "repos/Gefolgwar/software-factory/issues/88/sub_issues?per_page=100") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify([
+                { id: 8801, number: 89, title: "1. Slice", state: "closed", html_url: "https://github.com/o/r/issues/89", labels: [{ name: "ready-for-agent" }] },
+                {
+                  id: 8802,
+                  number: 90,
+                  title: "Arch deepening",
+                  state: openFinding ? "open" : "closed",
+                  html_url: "https://github.com/o/r/issues/90",
+                  labels: [{ name: "factory:architecture" }, { name: "ready-for-agent" }],
+                  body: "Jira: SF-90\nFile: index.mjs\nFix shallow seam",
+                },
+              ]),
+              stderr: "",
+            };
+          }
+          if (endpoint === "repos/Gefolgwar/software-factory/issues/90/dependencies/blocked_by") {
+            return { exitCode: 0, stdout: JSON.stringify([]), stderr: "" };
+          }
+        }
+        if (cmd === "git" && args[0] === "status") {
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        throw new Error(`Unexpected exec: ${cmd} ${args.join(" ")}`);
+      };
+
+      const mockFetch = async (url) => {
+        if (url.includes("/rest/api/3/project/SF")) {
+          return { ok: true, status: 200, json: async () => ({ key: "SF" }) };
+        }
+        if (url.includes("/rest/api/3/issue/SF-88")) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              id: "88",
+              key: "SF-88",
+              fields: { summary: "Spec: Quality Resume", status: { name: "In Progress" }, issuetype: { name: "Story" }, subtasks: [] },
+            }),
+          };
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      };
+
+      try {
+        const resFix = await runFactoryPipeline({
+          cwd: dir,
+          repo: "Gefolgwar/software-factory",
+          args: "--resume #88",
+          env: {
+            ...process.env,
+            HERDR_ENV: "1",
+            JIRA_BASE_URL: "https://jira.example.com",
+            JIRA_EMAIL: "bot@example.com",
+            JIRA_API_TOKEN: "secret",
+          },
+          exec: mockExec,
+          fetch: mockFetch,
+          runFindings: async (opts) => {
+            resolvedFindings.push({ stage: opts.stage, issueNumber: opts.findings[0].issueNumber, targetBranch: opts.targetBranch });
+            openFinding = false;
+            return { ok: true, escalated: false, resolved: [{ issueNumber: 90 }], escalatedFindings: [] };
+          },
+          runQuality: async (opts) => {
+            qualityStarts.push(opts.startStage);
+            return { ok: true, escalated: false, totalPasses: 0, stages: [] };
+          },
+          runFinalizer: async (opts) => {
+            finalized = true;
+            return { ok: true, mode: opts.mode, pr: { number: 123 } };
+          },
+        });
+
+        assert.equal(resFix.ok, true);
+        assert.equal(resFix.resumed, true);
+        assert.equal(resFix.status, "completed");
+        assert.deepEqual(resolvedFindings, [{ stage: "architecture", issueNumber: 90, targetBranch: "feat/spec-88" }]);
+        assert.deepEqual(qualityStarts, ["architecture"]);
+        assert.equal(finalized, true);
+
+        // Now all sub-issues are closed -> quality_or_finalize runs quality from review then finalizes
+        finalized = false;
+        const resQuality = await runFactoryPipeline({
+          cwd: dir,
+          repo: "Gefolgwar/software-factory",
+          args: "--resume #88",
+          env: {
+            ...process.env,
+            HERDR_ENV: "1",
+            JIRA_BASE_URL: "https://jira.example.com",
+            JIRA_EMAIL: "bot@example.com",
+            JIRA_API_TOKEN: "secret",
+          },
+          exec: mockExec,
+          fetch: mockFetch,
+          runQuality: async (opts) => {
+            qualityStarts.push(opts.startStage);
+            return { ok: true, escalated: false, totalPasses: 0, stages: [] };
+          },
+          runFinalizer: async (opts) => {
+            finalized = true;
+            return { ok: true, mode: opts.mode, pr: { number: 124 } };
+          },
+        });
+
+        assert.equal(resQuality.ok, true);
+        assert.equal(resQuality.status, "completed");
+        assert.deepEqual(qualityStarts, ["architecture", "review"]);
+        assert.equal(finalized, true);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

@@ -9,6 +9,9 @@ import { runPreflight } from "./preflight.mjs";
 import { runGrillingLoop } from "./grilling.mjs";
 import { createHerdrCoordinator } from "./herdr.mjs";
 import { runFrontierExecutor } from "./executor.mjs";
+import { runFindingsEngine } from "./findings.mjs";
+import { runQualityLoop } from "./quality.mjs";
+import { runFinalize } from "./finalize.mjs";
 import { slugify } from "./worktree.mjs";
 
 const FEAT_VERBS = [
@@ -461,6 +464,51 @@ function extractModeFromSpecBody(body, currentBranch) {
 }
 
 const FINDING_LABELS = new Set(["factory:review", "factory:architecture", "factory:security"]);
+const LABEL_TO_STAGE = {
+  "factory:review": "review",
+  "factory:architecture": "architecture",
+  "factory:security": "security",
+};
+const QUALITY_STAGE_ORDER = ["review", "architecture", "security"];
+
+function extractFindingStage(labels = []) {
+  for (const label of labels) {
+    if (LABEL_TO_STAGE[label]) return LABEL_TO_STAGE[label];
+  }
+  return "review";
+}
+
+function groupFindingsByStage(openFindings = []) {
+  const grouped = new Map();
+  for (const stage of QUALITY_STAGE_ORDER) {
+    grouped.set(stage, []);
+  }
+  for (const sub of openFindings) {
+    const stage = extractFindingStage(sub.labels);
+    const jiraKey = extractJiraKeyFromText(`${sub.title || ""}\n${sub.body || ""}`);
+    grouped.get(stage).push({
+      issueNumber: sub.number,
+      issueUrl: sub.url,
+      jiraKey,
+      title: sub.title,
+      description: sub.body || sub.title,
+    });
+  }
+  return grouped;
+}
+
+async function resolveTargetBranchForResume({ cwd, mode, specIssueNumber, currentBranch, slug, gitExec, env }) {
+  if (mode === "fix") {
+    return currentBranch || (await loadValidatedConfig(cwd)).git.defaultBranch;
+  }
+  if (currentBranch && currentBranch.startsWith("feat/")) {
+    return currentBranch;
+  }
+  const config = await loadValidatedConfig(cwd);
+  const pattern = config.git.branchPattern || "feat/<slug>";
+  const resolvedSlug = slug || `spec-${specIssueNumber}`;
+  return pattern.includes("<slug>") ? pattern.replace("<slug>", resolvedSlug) : `feat/${resolvedSlug}`;
+}
 
 export async function reconstructResumeState({
   cwd = process.cwd(),
@@ -630,6 +678,9 @@ export async function runFactoryPipeline({
   onUserActionNeeded,
   onApprovalNeeded,
   runExecutor = runFrontierExecutor,
+  runFindings = runFindingsEngine,
+  runQuality = runQualityLoop,
+  runFinalizer = runFinalize,
   cwd = process.cwd(),
   repo,
   workspaceId,
@@ -719,11 +770,12 @@ export async function runFactoryPipeline({
         await gh.removeLabel(stalled.number, "in-progress").catch(() => {});
       }
 
+      const resolvedMode = explicitMode || resumeState.mode;
       const execution = await runExecutor({
         cwd,
         parentIssueNumber: resumeSpecNumber,
         repo,
-        mode: explicitMode || resumeState.mode,
+        mode: resolvedMode,
         slug: slug || `spec-${resumeSpecNumber}`,
         maxConcurrency,
         workspaceId,
@@ -737,15 +789,192 @@ export async function runFactoryPipeline({
         gitExec,
       });
 
+      if (!execution.ok) {
+        return {
+          ok: false,
+          resumed: true,
+          status: "execution_failed",
+          mode: resolvedMode,
+          specIssue: resumeState.spec,
+          jiraParent: resumeState.jiraParent,
+          resumeState,
+          execution,
+        };
+      }
+
+      const quality = await runQuality({
+        cwd,
+        parentIssueNumber: resumeSpecNumber,
+        jiraParentKey: resumeState.jiraParentKey,
+        repo,
+        targetBranch: execution.targetBranch,
+        startStage: "review",
+        workspaceId,
+        reuseIdle,
+        timeoutMs,
+        tempBase,
+        pollIntervalMs,
+        env,
+        fetch: fetchFn,
+        exec,
+        gitExec,
+      });
+
+      if (!quality.ok) {
+        return {
+          ok: false,
+          resumed: true,
+          status: quality.escalated ? "quality_escalated" : "quality_failed",
+          mode: resolvedMode,
+          specIssue: resumeState.spec,
+          jiraParent: resumeState.jiraParent,
+          resumeState,
+          execution,
+          quality,
+        };
+      }
+
+      const finalization = await runFinalizer({
+        cwd,
+        mode: resolvedMode,
+        parentIssueNumber: resumeSpecNumber,
+        jiraParentKey: resumeState.jiraParentKey,
+        repo,
+        targetBranch: execution.targetBranch,
+        env,
+        fetch: fetchFn,
+        exec,
+      });
+
       return {
-        ok: execution.ok,
+        ok: finalization.ok,
         resumed: true,
-        status: "executed",
-        mode: explicitMode || resumeState.mode,
+        status: "completed",
+        mode: resolvedMode,
         specIssue: resumeState.spec,
         jiraParent: resumeState.jiraParent,
         resumeState,
         execution,
+        quality,
+        finalization,
+      };
+    }
+
+    if (resumeState.resumePhase === "quality_fix" || resumeState.resumePhase === "quality_or_finalize") {
+      const resolvedMode = explicitMode || resumeState.mode;
+      const targetBranch = await resolveTargetBranchForResume({
+        cwd,
+        mode: resolvedMode,
+        specIssueNumber: resumeSpecNumber,
+        currentBranch: resumeState.currentBranch,
+        slug,
+        gitExec,
+        env,
+      });
+
+      let startStage = "review";
+      const resumedFixes = [];
+      if (resumeState.resumePhase === "quality_fix" && resumeState.openFindings.length > 0) {
+        const grouped = groupFindingsByStage(resumeState.openFindings);
+        let firstPendingStage = null;
+        for (const stage of QUALITY_STAGE_ORDER) {
+          const items = grouped.get(stage);
+          if (!items || items.length === 0) continue;
+          if (!firstPendingStage) firstPendingStage = stage;
+          const fixRes = await runFindings({
+            cwd,
+            parentIssueNumber: resumeSpecNumber,
+            jiraParentKey: resumeState.jiraParentKey,
+            repo,
+            targetBranch,
+            stage,
+            findings: items,
+            stagePass: 1,
+            totalPasses: resumedFixes.length + 1,
+            workspaceId,
+            reuseIdle,
+            timeoutMs,
+            tempBase,
+            pollIntervalMs,
+            env,
+            fetch: fetchFn,
+            exec,
+            gitExec,
+          });
+          resumedFixes.push(fixRes);
+          if (!fixRes.ok) {
+            return {
+              ok: false,
+              resumed: true,
+              status: fixRes.escalated ? "quality_escalated" : "quality_failed",
+              mode: resolvedMode,
+              specIssue: resumeState.spec,
+              jiraParent: resumeState.jiraParent,
+              resumeState,
+              resumedFixes,
+            };
+          }
+        }
+        if (firstPendingStage) {
+          startStage = firstPendingStage;
+        }
+      }
+
+      const quality = await runQuality({
+        cwd,
+        parentIssueNumber: resumeSpecNumber,
+        jiraParentKey: resumeState.jiraParentKey,
+        repo,
+        targetBranch,
+        startStage,
+        workspaceId,
+        reuseIdle,
+        timeoutMs,
+        tempBase,
+        pollIntervalMs,
+        env,
+        fetch: fetchFn,
+        exec,
+        gitExec,
+      });
+
+      if (!quality.ok) {
+        return {
+          ok: false,
+          resumed: true,
+          status: quality.escalated ? "quality_escalated" : "quality_failed",
+          mode: resolvedMode,
+          specIssue: resumeState.spec,
+          jiraParent: resumeState.jiraParent,
+          resumeState,
+          resumedFixes,
+          quality,
+        };
+      }
+
+      const finalization = await runFinalizer({
+        cwd,
+        mode: resolvedMode,
+        parentIssueNumber: resumeSpecNumber,
+        jiraParentKey: resumeState.jiraParentKey,
+        repo,
+        targetBranch,
+        env,
+        fetch: fetchFn,
+        exec,
+      });
+
+      return {
+        ok: finalization.ok,
+        resumed: true,
+        status: "completed",
+        mode: resolvedMode,
+        specIssue: resumeState.spec,
+        jiraParent: resumeState.jiraParent,
+        resumeState,
+        resumedFixes,
+        quality,
+        finalization,
       };
     }
 
@@ -907,13 +1136,70 @@ export async function runFactoryPipeline({
     gitExec,
   });
 
+  if (!execution.ok) {
+    return {
+      ok: false,
+      status: "execution_failed",
+      mode,
+      specIssue: published.specIssue,
+      jiraParent: published.jiraParent,
+      tickets: published.tickets,
+      execution,
+    };
+  }
+
+  const quality = await runQuality({
+    cwd,
+    parentIssueNumber: published.specIssue.number,
+    jiraParentKey: published.jiraParent.key,
+    repo,
+    targetBranch: execution.targetBranch,
+    startStage: "review",
+    workspaceId,
+    reuseIdle,
+    timeoutMs,
+    tempBase,
+    pollIntervalMs,
+    env,
+    fetch: fetchFn,
+    exec,
+    gitExec,
+  });
+
+  if (!quality.ok) {
+    return {
+      ok: false,
+      status: quality.escalated ? "quality_escalated" : "quality_failed",
+      mode,
+      specIssue: published.specIssue,
+      jiraParent: published.jiraParent,
+      tickets: published.tickets,
+      execution,
+      quality,
+    };
+  }
+
+  const finalization = await runFinalizer({
+    cwd,
+    mode,
+    parentIssueNumber: published.specIssue.number,
+    jiraParentKey: published.jiraParent.key,
+    repo,
+    targetBranch: execution.targetBranch,
+    env,
+    fetch: fetchFn,
+    exec,
+  });
+
   return {
-    ok: execution.ok,
-    status: "executed",
+    ok: finalization.ok,
+    status: "completed",
     mode,
     specIssue: published.specIssue,
     jiraParent: published.jiraParent,
     tickets: published.tickets,
     execution,
+    quality,
+    finalization,
   };
 }

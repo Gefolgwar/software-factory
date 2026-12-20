@@ -429,6 +429,65 @@ describe("factory-cli entrypoint", () => {
       assert.equal(finalizeRes.exitCode, 0);
       assert.equal(finalizeRes.payload.ok, true);
       assert.equal(finalizeRes.payload.specClosed, true);
+
+      const qualRes = await runCliCommand(
+        [
+          "quality-loop",
+          "--cwd",
+          repoDir,
+          "--parent",
+          "1",
+          "--jira-parent",
+          "SF-1",
+          "--repo",
+          "Gefolgwar/software-factory",
+          "--target-branch",
+          "feat/cli-slice",
+          "--temp-base",
+          tempBase,
+        ],
+        {
+          env: {
+            ...process.env,
+            JIRA_BASE_URL: "https://jira.example.com",
+            JIRA_EMAIL: "bot@example.com",
+            JIRA_API_TOKEN: "secret",
+          },
+          pollIntervalMs: 1,
+          exec: async (cmd, args) => {
+            if (cmd === "gh" && args[1] === "repos/Gefolgwar/software-factory/issues/1") {
+              return { exitCode: 0, stdout: JSON.stringify({ id: 1, number: 1, title: "Spec", body: "Check", state: "open", labels: [] }), stderr: "" };
+            }
+            if (cmd === "herdr") {
+              if (args[0] === "pane" && args[1] === "split") {
+                return { exitCode: 0, stdout: JSON.stringify({ result: { pane: { pane_id: "w1:qcli" } } }), stderr: "" };
+              }
+              if (args[0] === "agent" && args[1] === "start") {
+                return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: "w1:qcli" } } }), stderr: "" };
+              }
+              if (args[0] === "agent" && args[1] === "prompt") {
+                return { exitCode: 0, stdout: JSON.stringify({ result: { status: "idle" } }), stderr: "" };
+              }
+              if (args[0] === "agent" && args[1] === "list") {
+                return { exitCode: 0, stdout: JSON.stringify({ result: { agents: [{ pane_id: "w1:qcli", agent: "claude", agent_status: "idle" }] } }), stderr: "" };
+              }
+              if (args[0] === "agent" && args[1] === "get") {
+                return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: "w1:qcli", agent: "claude", agent_status: "idle" } } }), stderr: "" };
+              }
+              if (args[0] === "agent" && args[1] === "read") {
+                return { exitCode: 0, stdout: JSON.stringify({ standards: [], spec: [], findings: [], summary: "Clean" }), stderr: "" };
+              }
+              if (args[0] === "pane" && args[1] === "close") {
+                return { exitCode: 0, stdout: JSON.stringify({ result: { closed: true } }), stderr: "" };
+              }
+            }
+            throw new Error(`Unexpected exec: ${cmd} ${args.join(" ")}`);
+          },
+        }
+      );
+      assert.equal(qualRes.exitCode, 0);
+      assert.equal(qualRes.payload.ok, true);
+      assert.deepEqual(qualRes.payload.stages.map((s) => s.stage), ["review", "architecture", "security"]);
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
       rmSync(tempBase, { recursive: true, force: true });

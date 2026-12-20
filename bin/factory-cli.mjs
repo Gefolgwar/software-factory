@@ -18,6 +18,7 @@ import {
 } from "../src/worktree.mjs";
 import { runFrontierExecutor } from "../src/executor.mjs";
 import { runFindingsEngine } from "../src/findings.mjs";
+import { runQualityLoop } from "../src/quality.mjs";
 import { runFinalize } from "../src/finalize.mjs";
 import {
   checkSpecConsistency,
@@ -529,6 +530,43 @@ export async function runCliCommand(argv, deps = {}) {
     return { exitCode: result.ok ? 0 : 1, payload: result };
   }
 
+  if (command === "quality-loop") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        cwd: { type: "string" },
+        parent: { type: "string" },
+        "jira-parent": { type: "string" },
+        repo: { type: "string" },
+        "target-branch": { type: "string" },
+        "base-branch": { type: "string" },
+        "start-stage": { type: "string" },
+        "max-total-passes": { type: "string" },
+        workspace: { type: "string" },
+        "reuse-idle": { type: "boolean" },
+        timeout: { type: "string" },
+        "temp-base": { type: "string" },
+      },
+      strict: true,
+    });
+    const result = await runQualityLoop({
+      cwd: values.cwd || process.cwd(),
+      parentIssueNumber: Number(values.parent),
+      jiraParentKey: values["jira-parent"],
+      repo: values.repo,
+      targetBranch: values["target-branch"],
+      baseBranch: values["base-branch"],
+      startStage: values["start-stage"] || "review",
+      maxTotalPasses: values["max-total-passes"] ? Number.parseInt(values["max-total-passes"], 10) : 3,
+      workspaceId: values.workspace,
+      reuseIdle: Boolean(values["reuse-idle"]),
+      timeoutMs: values.timeout ? Number.parseInt(values.timeout, 10) : undefined,
+      ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
+      ...deps,
+    });
+    return { exitCode: result.ok ? 0 : 1, payload: result };
+  }
+
   if (command === "finalize") {
     const { values } = parseArgs({
       args: rest,
@@ -714,7 +752,7 @@ export async function runCliCommand(argv, deps = {}) {
       ok: false,
       error: command
         ? `Unknown command: ${command}`
-        : "Missing command. Expected: preflight | jira | github | herdr-spawn | herdr-status | herdr-prompt | herdr-read | herdr-cleanup | grill | worktree-branch | worktree-create | worktree-merge | worktree-cleanup | execute | finding-run | finalize | classify | spec-check | publish-plan | resume-state | run",
+        : "Missing command. Expected: preflight | jira | github | herdr-spawn | herdr-status | herdr-prompt | herdr-read | herdr-cleanup | grill | worktree-branch | worktree-create | worktree-merge | worktree-cleanup | execute | finding-run | quality-loop | finalize | classify | spec-check | publish-plan | resume-state | run",
     },
   };
 }

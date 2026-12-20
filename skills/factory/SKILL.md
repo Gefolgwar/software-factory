@@ -57,4 +57,19 @@ Run `factory-cli grill --cwd <repo> --prompt "<prompt>"` (pass `--reuse-idle` an
 Launch the frontier executor (which reuses idle workspace panes via `/clear` when `--reuse-idle` is enabled or spawns isolated sibling Herdr panes per ticket in temporary Git worktrees):
 `factory-cli execute --cwd <repo> --parent <spec-issue> --mode <feat|fix> --slug <slug> [--reuse-idle --workspace <id>]`
 
-For full headless execution in one call when a temp plan file is ready, `factory-cli run` executes Preflight -> Intake/Resume -> Grilling -> Spec-Check -> Publish -> Approval Gate -> Frontier Execution and emits structured JSON on stdout.
+### 7. 3-Stage Headless Quality Loop
+After all implementation tickets close, run the sequential headless quality loop (reusing idle panes via `/clear` or spawning fresh sibling Herdr panes per stage):
+`factory-cli quality-loop --cwd <repo> --parent <spec-issue> --jira-parent <JIRA-KEY> --target-branch <branch> [--reuse-idle --workspace <id>]`
+
+1. **Stage 1 — Code Review**: Dual-axis Standards (`docs/contribution.md` + Fowler smell baseline) and Spec compliance against the GitHub Spec, emitting structured JSON findings.
+2. **Stage 2 — Architecture & Code Quality**: Scoped strictly to touched files/modules using `codebase-design` vocabulary (module, interface, depth, seam, adapter, leverage, locality, deletion test), emitting structured JSON findings without opening a browser or writing HTML files.
+3. **Stage 3 — Security Audit**: Diff-scoped vulnerability audit emitting structured JSON findings without writing `CLAUDE-SECURITY-*` directories or auto-patching outside the Finding -> Fix -> Report engine.
+4. Any actionable findings feed into `factory-cli finding-run` (`runFindingsEngine`) — tagged `factory:review`, `factory:architecture`, or `factory:security` — and re-verify within the rework cap (`2` per stage, `3` total across the pipeline), escalating unresolved blockers to `ready-for-human` / Jira `blocked`.
+
+### 8. Finalization
+Once all 3 quality stages pass, finalize delivery:
+`factory-cli finalize --cwd <repo> --mode <feat|fix> --parent <spec-issue> --jira-parent <JIRA-KEY> --target-branch <branch>`
+- `feat`: opens a `/pr`-formatted GitHub PR (`Closes #<spec-issue>`) and moves Jira to `inReview`.
+- `fix`: posts a Final Factory Summary comment, closes the Spec issue immediately, and moves Jira to `done`.
+
+For full headless execution in one call when a temp plan file is ready, `factory-cli run` executes Preflight -> Intake/Resume -> Grilling -> Spec-Check -> Publish -> Approval Gate -> Frontier Execution -> 3-Stage Quality Loop -> Finalization and emits structured JSON on stdout.
