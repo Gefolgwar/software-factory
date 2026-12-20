@@ -224,6 +224,13 @@ export function createGitHubClient({
       };
     },
 
+    async listComments(issueNumber) {
+      if (!issueNumber) throw new Error("issueNumber is required.");
+      const slug = await resolveRepo();
+      const items = await apiJson(`repos/${slug}/issues/${Number(issueNumber)}/comments`);
+      return Array.isArray(items) ? items : [];
+    },
+
     async addComment(issueNumber, body) {
       if (!issueNumber) throw new Error("issueNumber is required.");
       const slug = await resolveRepo();
@@ -234,6 +241,22 @@ export function createGitHubClient({
       return {
         id: created.id,
         issueNumber: Number(issueNumber),
+        url: created.html_url,
+      };
+    },
+
+    async createPullRequest({ title, head, base, body = "" } = {}) {
+      if (!title) throw new Error("title is required.");
+      if (!head) throw new Error("head is required.");
+      if (!base) throw new Error("base is required.");
+      const slug = await resolveRepo();
+      const created = await apiJson(`repos/${slug}/pulls`, {
+        method: "POST",
+        body: { title, head, base, body },
+      });
+      return {
+        number: created.number,
+        title: created.title ?? title,
         url: created.html_url,
       };
     },
