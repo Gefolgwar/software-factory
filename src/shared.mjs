@@ -51,6 +51,31 @@ export async function readOptionalText(filePath) {
   }
 }
 
+export const CONSTITUTION_RELATIVE_PATH = path.join("docs", "constitution.md");
+const LEGACY_CONSTITUTION_RELATIVE_PATH = path.join("docs", "contribution.md");
+
+export async function resolveConstitutionPath(cwd) {
+  const primary = path.join(cwd, CONSTITUTION_RELATIVE_PATH);
+  try {
+    await readFile(primary, "utf8");
+    return primary;
+  } catch {
+    return path.join(cwd, LEGACY_CONSTITUTION_RELATIVE_PATH);
+  }
+}
+
+export async function readConstitutionDoc(cwd) {
+  const primary = await readOptionalText(path.join(cwd, CONSTITUTION_RELATIVE_PATH));
+  if (primary.trim().length > 0) {
+    return { path: "docs/constitution.md", content: primary };
+  }
+  const legacy = await readOptionalText(path.join(cwd, LEGACY_CONSTITUTION_RELATIVE_PATH));
+  if (legacy.trim().length > 0) {
+    return { path: "docs/contribution.md", content: legacy };
+  }
+  return { path: "docs/constitution.md", content: "" };
+}
+
 function runShellCommand(command, cwd, env) {
   return new Promise((resolve) => {
     shellExec(command, { cwd, env, windowsHide: true, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {

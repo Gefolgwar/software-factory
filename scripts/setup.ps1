@@ -156,9 +156,9 @@ if ($TargetRepo) {
     Set-Content $factoryJsonDest $tpl -Encoding UTF8
   }
 
-  $contribDest = Join-Path $docsDir "contribution.md"
-  if (-not (Test-Path $contribDest)) {
-    Copy-Item (Join-Path $RepoRoot "deploy\contribution.template.md") $contribDest
+  $constDest = Join-Path $docsDir "constitution.md"
+  if (-not (Test-Path $constDest)) {
+    Copy-Item (Join-Path $RepoRoot "deploy\constitution.template.md") $constDest
   }
 }
 

@@ -8,7 +8,7 @@ import { runGrillingLoop } from "../src/grilling.mjs";
 function createProjectFixture() {
   const dir = mkdtempSync(path.join(tmpdir(), "sf-grilling-"));
   mkdirSync(path.join(dir, "docs"), { recursive: true });
-  writeFileSync(path.join(dir, "docs", "contribution.md"), "# Contribution Rules\nUse ESM.\n", "utf8");
+  writeFileSync(path.join(dir, "docs", "constitution.md"), "# Project Constitution\nUse ESM.\n", "utf8");
   writeFileSync(path.join(dir, "CLAUDE.md"), "# Project Rules\nSimplicity first.\n", "utf8");
   return dir;
 }

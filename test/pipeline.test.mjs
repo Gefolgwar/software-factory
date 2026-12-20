@@ -16,7 +16,7 @@ import {
 function createContributionRepo(content) {
   const dir = mkdtempSync(path.join(tmpdir(), "sf-pipe-"));
   mkdirSync(path.join(dir, "docs"), { recursive: true });
-  writeFileSync(path.join(dir, "docs", "contribution.md"), content, "utf8");
+  writeFileSync(path.join(dir, "docs", "constitution.md"), content, "utf8");
   return dir;
 }
 
@@ -695,7 +695,7 @@ describe("factory pipeline", () => {
         }),
         "utf8"
       );
-      writeFileSync(path.join(dir, "docs", "contribution.md"), "# Guide\nUse ESM.\n", "utf8");
+      writeFileSync(path.join(dir, "docs", "constitution.md"), "# Constitution\nUse ESM.\n", "utf8");
       writeFileSync(path.join(dir, "index.mjs"), "export const ok = true;\n", "utf8");
       git(["add", "."]);
       git(["commit", "-m", "chore: init"]);

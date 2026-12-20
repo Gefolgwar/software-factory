@@ -86,7 +86,7 @@ describe("factory-cli entrypoint", () => {
   it("exposes herdr-spawn, herdr-status, herdr-prompt, herdr-read, herdr-cleanup, and grill returning structured JSON", async () => {
     const tempBase = mkdtempSync(path.join(tmpdir(), "sf-cli-herdr-"));
     mkdirSync(path.join(tempBase, "docs"), { recursive: true });
-    writeFileSync(path.join(tempBase, "docs", "contribution.md"), "# Guide\n", "utf8");
+    writeFileSync(path.join(tempBase, "docs", "constitution.md"), "# Constitution\n", "utf8");
 
     const mockExec = async (cmd, args) => {
       if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
@@ -559,7 +559,7 @@ describe("factory-cli entrypoint", () => {
       }),
       "utf8"
     );
-    writeFileSync(path.join(repoDir, "docs", "contribution.md"), "# Guide\nUse ESM.\n", "utf8");
+    writeFileSync(path.join(repoDir, "docs", "constitution.md"), "# Constitution\nUse ESM.\n", "utf8");
     const planFile = path.join(tmpdir(), `sf-cli-plan-${Date.now()}.json`);
     const validPlan = {
       spec: {
@@ -751,7 +751,7 @@ describe("factory-cli entrypoint", () => {
       }),
       "utf8"
     );
-    writeFileSync(path.join(dir, "docs", "contribution.md"), "# Guide\n", "utf8");
+    writeFileSync(path.join(dir, "docs", "constitution.md"), "# Constitution\n", "utf8");
     const answersFile = path.join(dir, "..", `sf-answers-${Date.now()}.txt`);
     writeFileSync(answersFile, "Q1: Use Postgres.", "utf8");
 

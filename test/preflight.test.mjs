@@ -30,7 +30,7 @@ function createTempProject({ withConfig = true, withConstitution = true, project
   }
   if (withConstitution) {
     mkdirSync(path.join(dir, "docs"), { recursive: true });
-    writeFileSync(path.join(dir, "docs", "contribution.md"), "# Contribution Guide\n");
+    writeFileSync(path.join(dir, "docs", "constitution.md"), "# Project Constitution\n");
   }
   return dir;
 }
@@ -152,6 +152,37 @@ describe("preflight gate", () => {
       assert.match(result.gates.openproject.message, /401/);
       assert.equal(result.gates.herdr.ok, true);
       assert.equal(result.gates.config.ok, true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports legacy docs/contribution.md fallback when docs/constitution.md is absent", async () => {
+    const dir = createTempProject({ withConstitution: false });
+    try {
+      mkdirSync(path.join(dir, "docs"), { recursive: true });
+      writeFileSync(path.join(dir, "docs", "contribution.md"), "# Legacy Contribution Guide\n");
+      const mockFetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          _embedded: { elements: [{ id: 7, identifier: "software-factory", name: "Software Factory" }] },
+        }),
+      });
+      const mockExec = async () => ({ exitCode: 0, stdout: "", stderr: "" });
+      const result = await runPreflight({
+        cwd: dir,
+        env: {
+          HERDR_ENV: "1",
+          OPENPROJECT_BASE_URL: "https://openproject.example.com",
+          OPENPROJECT_API_TOKEN: "secret-token",
+        },
+        fetch: mockFetch,
+        exec: mockExec,
+      });
+      assert.equal(result.ok, true);
+      assert.equal(result.gates.constitution.ok, true);
+      assert.match(result.gates.constitution.message, /docs\/contribution\.md/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

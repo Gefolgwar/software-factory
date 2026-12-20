@@ -45,8 +45,8 @@ function createQualityRepo({ defaultBranch = "main", maxReworkPasses = 2 } = {})
     "utf8"
   );
   writeFileSync(
-    path.join(dir, "docs", "contribution.md"),
-    "# Contribution Guide\n- Use zero-dependency Node.js ESM.\n- Keep modules cohesive.\n",
+    path.join(dir, "docs", "constitution.md"),
+    "# Project Constitution\n- Use zero-dependency Node.js ESM.\n- Keep modules cohesive.\n",
     "utf8"
   );
   writeFileSync(path.join(dir, "src", "auth.mjs"), "export function login(user) { return Boolean(user); }\n", "utf8");
@@ -153,10 +153,10 @@ describe("3-stage headless quality loop", () => {
       );
       assert.equal(capturedPrompts.length, 3);
 
-      // Stage 1: dual-axis Standards (contribution.md + Fowler baseline) & Spec
+      // Stage 1: dual-axis Standards (constitution.md + Fowler baseline) & Spec
       assert.match(capturedPrompts[0].prompt, /Mysterious Name/);
       assert.match(capturedPrompts[0].prompt, /Feature Envy/);
-      assert.match(capturedPrompts[0].prompt, /docs\/contribution\.md/);
+      assert.match(capturedPrompts[0].prompt, /docs\/constitution\.md/);
       assert.match(capturedPrompts[0].prompt, /Spec: Validate active user on login/);
       assert.match(capturedPrompts[0].prompt, /src\/auth\.mjs/);
 

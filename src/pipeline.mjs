@@ -17,6 +17,7 @@ import {
   extractJsonObject,
   loadConfig,
   QUALITY_STAGE_ORDER,
+  readConstitutionDoc,
   readOptionalText,
 } from "./shared.mjs";
 
@@ -148,12 +149,12 @@ function findConstitutionViolations(text, constitutionRules) {
 }
 
 async function loadConstitutionRules(cwd) {
-  const [contributionDoc, claudeDoc] = await Promise.all([
-    readOptionalText(path.join(cwd, "docs", "contribution.md")),
+  const [constitutionDoc, claudeDoc] = await Promise.all([
+    readConstitutionDoc(cwd),
     readOptionalText(path.join(cwd, "CLAUDE.md")),
   ]);
   return [
-    ...extractConstitutionRules(contributionDoc),
+    ...extractConstitutionRules(constitutionDoc.content),
     ...extractConstitutionRules(claudeDoc),
   ];
 }
@@ -681,7 +682,7 @@ async function synthesizePlanInHerdr({
   tempDir,
   pollIntervalMs,
 }) {
-  const contributionDoc = await readOptionalText(path.join(cwd, "docs", "contribution.md"));
+  const constitutionDoc = await readConstitutionDoc(cwd);
   const claudeDoc = await readOptionalText(path.join(cwd, "CLAUDE.md"));
   const skillsCatalog = await discoverSkills({ cwd }).catch(() => ({ all: [] }));
   const synthSkills = selectRelevantSkills(skillsCatalog, { defaults: ["to-spec", "to-tickets"] });
@@ -697,7 +698,7 @@ async function synthesizePlanInHerdr({
     `User Prompt: ${prompt}`,
     synthSkillHint,
     grillSummary ? `Grilling Summary:\n${grillSummary}` : "",
-    contributionDoc ? `docs/contribution.md:\n${contributionDoc}` : "",
+    constitutionDoc.content ? `${constitutionDoc.path}:\n${constitutionDoc.content}` : "",
     claudeDoc ? `CLAUDE.md:\n${claudeDoc}` : "",
   ]
     .filter(Boolean)

@@ -126,16 +126,22 @@ async function checkOpenProject(env, projectRef, fetchFn) {
 }
 
 async function checkConstitution(cwd) {
-  const constitutionPath = path.join(cwd, "docs", "contribution.md");
-  try {
-    const content = await readFile(constitutionPath, "utf8");
-    if (content.trim().length === 0) {
-      return { ok: false, message: "docs/contribution.md is empty." };
+  const candidates = [
+    { rel: "docs/constitution.md", full: path.join(cwd, "docs", "constitution.md") },
+    { rel: "docs/contribution.md", full: path.join(cwd, "docs", "contribution.md") },
+  ];
+  for (const candidate of candidates) {
+    try {
+      const content = await readFile(candidate.full, "utf8");
+      if (content.trim().length === 0) {
+        return { ok: false, message: `${candidate.rel} is empty.` };
+      }
+      return { ok: true, message: `${candidate.rel} is readable.` };
+    } catch {
+      // try next candidate
     }
-    return { ok: true, message: "docs/contribution.md is readable." };
-  } catch (err) {
-    return { ok: false, message: `Cannot read docs/contribution.md: ${err.message}` };
   }
+  return { ok: false, message: "Cannot read docs/constitution.md (or legacy docs/contribution.md)." };
 }
 
 async function checkGitStatus(exec, cwd, env) {

@@ -1,6 +1,6 @@
 import path from "node:path";
 import { createHerdrCoordinator } from "./herdr.mjs";
-import { readOptionalText } from "./shared.mjs";
+import { readConstitutionDoc, readOptionalText } from "./shared.mjs";
 import { discoverSkills, formatSkillInstructions, selectRelevantSkills } from "./skills.mjs";
 
 const USER_ACTION_MARKER = "[USER ACTION NEEDED]";
@@ -29,10 +29,10 @@ export function extractUserActionItems(text) {
   return items.filter(Boolean);
 }
 
-function buildConstitutionContext(contributionDoc, claudeDoc) {
+function buildConstitutionContext(constitutionDoc, claudeDoc) {
   const parts = [];
-  if (contributionDoc.trim()) {
-    parts.push(`## docs/contribution.md\n${contributionDoc.trim()}`);
+  if (constitutionDoc?.content?.trim()) {
+    parts.push(`## ${constitutionDoc.path}\n${constitutionDoc.content.trim()}`);
   }
   if (claudeDoc.trim()) {
     parts.push(`## CLAUDE.md\n${claudeDoc.trim()}`);
@@ -59,7 +59,7 @@ function buildGrillerInitPrompt(prompt, constitution) {
 function buildExpertInitPrompt(constitution, questions) {
   return [
     "You are the **Codebase Expert** agent paired with the Griller.",
-    "Inspect the repository code, tests, docs/contribution.md, and CLAUDE.md to answer technical questions directly.",
+    "Inspect the repository code, tests, docs/constitution.md, and CLAUDE.md to answer technical questions directly.",
     `Only emit \`${USER_ACTION_MARKER} <question and recommended default>\` for irreducible product, UX, or business decisions that cannot be verified from the codebase or docs.`,
     "Do not edit files.",
     "",
@@ -91,9 +91,9 @@ export async function runGrillingLoop({
     return { ok: false, error: "prompt must be a non-empty string." };
   }
 
-  const contributionDoc = await readOptionalText(path.join(cwd, "docs", "contribution.md"));
+  const constitutionDoc = await readConstitutionDoc(cwd);
   const claudeDoc = await readOptionalText(path.join(cwd, "CLAUDE.md"));
-  const constitution = buildConstitutionContext(contributionDoc, claudeDoc);
+  const constitution = buildConstitutionContext(constitutionDoc, claudeDoc);
   const resolvedWorkspaceId = workspaceId || (poolOnly || reuseIdle ? env.HERDR_WORKSPACE_ID : undefined);
   const skillsCatalog = await discoverSkills({ cwd }).catch(() => ({ all: [] }));
   const grillingSkills = selectRelevantSkills(skillsCatalog, { defaults: ["grilling"] });

@@ -61,7 +61,7 @@ function buildFixerPrompt(finding, issueNumber, stageLabel, targetBranch, worktr
     `Fix Finding #${issueNumber} [${stageLabel}]: ${finding.title}`,
     "",
     "Instructions:",
-    "- Follow /tdd and docs/contribution.md. Work only inside this isolated worktree.",
+    "- Follow /tdd and docs/constitution.md. Work only inside this isolated worktree.",
     ...(skillBlock ? ["", skillBlock, ""] : []),
     `- Worktree Path: \`${worktreePath}\`.`,
     `- Target branch is \`${targetBranch}\`. Merge the latest \`${targetBranch}\` tip (\`git merge ${targetBranch}\`) before running final checks.`,

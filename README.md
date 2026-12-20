@@ -14,7 +14,7 @@ Autonomous spec-driven software factory orchestrator for multi-harness agent poo
 - **Herdr** running (`HERDR_ENV=1`)
 - **GitHub CLI** (`gh`) authenticated (`gh auth status`)
 - **OpenProject API v3 credentials** in environment variables: `OPENPROJECT_BASE_URL`, `OPENPROJECT_API_TOKEN`
-- Target repository containing `.claude/factory.json` and `docs/contribution.md`
+- Target repository containing `.claude/factory.json` and `docs/constitution.md`
 
 ## Usage
 

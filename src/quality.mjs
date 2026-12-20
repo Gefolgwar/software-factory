@@ -9,6 +9,7 @@ import {
   extractJsonObject,
   loadConfig,
   QUALITY_STAGE_ORDER,
+  readConstitutionDoc,
   readOptionalText,
 } from "./shared.mjs";
 
@@ -174,7 +175,7 @@ export function parseQualityFindings(stage, rawText) {
   };
 }
 
-function buildStagePrompt(stage, { spec, contributionDoc, claudeDoc, scope, selectedSkills = [] }) {
+function buildStagePrompt(stage, { spec, constitutionDoc, claudeDoc, scope, selectedSkills = [] }) {
   const touchedList = scope.touchedFiles.length > 0 ? scope.touchedFiles.join(", ") : "(none detected)";
   const skillBlock = formatSkillInstructions(selectedSkills);
   const guardrails = [
@@ -190,14 +191,14 @@ function buildStagePrompt(stage, { spec, contributionDoc, claudeDoc, scope, sele
       "Stage 1 — Dual-Axis Headless Code Review (Standards & Spec).",
       guardrails,
       "Evaluate two separate axes independently:",
-      "1. **Standards axis**: check the diff against docs/contribution.md, CLAUDE.md, and the Fowler smell baseline (repo standards override baseline; skip tooling-enforced formatting):",
+      "1. **Standards axis**: check the diff against docs/constitution.md, CLAUDE.md, and the Fowler smell baseline (repo standards override baseline; skip tooling-enforced formatting):",
       FOWLER_SMELL_BASELINE,
       "2. **Spec axis**: verify missing requirements, scope creep, or wrong behaviour against the GitHub Spec.",
       'Return ONLY JSON: {"standards":[{"title","file","severity","description"}],"spec":[{"title","file","severity","description"}],"summary":"..."}',
       "",
       `GitHub Spec #${spec.number}: ${spec.title}`,
       spec.body || "",
-      contributionDoc ? `docs/contribution.md:\n${contributionDoc}` : "",
+      constitutionDoc?.content ? `${constitutionDoc.path}:\n${constitutionDoc.content}` : "",
       claudeDoc ? `CLAUDE.md:\n${claudeDoc}` : "",
       `Touched files (${scope.diffRange}): ${touchedList}`,
       scope.diffText ? `Diff:\n${scope.diffText}` : "",
@@ -245,7 +246,7 @@ const STAGE_JSON_MARKER = {
 async function runAuditStageInPane({
   stage,
   spec,
-  contributionDoc,
+  constitutionDoc,
   claudeDoc,
   scope,
   selectedSkills,
@@ -267,7 +268,7 @@ async function runAuditStageInPane({
   });
 
   try {
-    const prompt = buildStagePrompt(stage, { spec, contributionDoc, claudeDoc, scope, selectedSkills });
+    const prompt = buildStagePrompt(stage, { spec, constitutionDoc, claudeDoc, scope, selectedSkills });
     await coordinator.sendPrompt(pane.paneId, prompt, { wait: true, timeoutMs });
     const waitRes = await coordinator.waitForCompletion(pane.paneId, { timeoutMs });
     if (!waitRes.ok) {
@@ -336,7 +337,7 @@ export async function runQualityLoop({
 
   const gh = createGitHubClient({ repo, cwd, env, ...(exec ? { exec } : {}) });
   const spec = await gh.getIssue(parentIssueNumber);
-  const contributionDoc = await readOptionalText(path.join(cwd, "docs", "contribution.md"));
+  const constitutionDoc = await readConstitutionDoc(cwd);
   const claudeDoc = await readOptionalText(path.join(cwd, "CLAUDE.md"));
 
   const coordinator = createHerdrCoordinator({
@@ -373,7 +374,7 @@ export async function runQualityLoop({
         const audit = await runAuditStageInPane({
           stage,
           spec,
-          contributionDoc,
+          constitutionDoc,
           claudeDoc,
           scope,
           selectedSkills: stageSkills,

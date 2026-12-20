@@ -23,7 +23,7 @@ function buildImplementerPrompt(issue, targetBranch, worktreePath, checks, selec
     `Implement Ticket #${issue.number}: ${issue.title}`,
     "",
     "Instructions:",
-    "- Follow /tdd (red -> green vertical slices) and docs/contribution.md.",
+    "- Follow /tdd (red -> green vertical slices) and docs/constitution.md.",
     ...(skillBlock ? ["", skillBlock, ""] : []),
     `- Worktree Path: \`${worktreePath}\`. Work strictly inside this isolated worktree directory.`,
     `- Target branch is \`${targetBranch}\`. Before running final checks, merge the latest \`${targetBranch}\` tip into your worktree branch (\`git merge ${targetBranch}\`) so integrated changes are verified.`,

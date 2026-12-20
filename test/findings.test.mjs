@@ -43,7 +43,7 @@ function createTempProject({ defaultBranch = "main", maxReworkPasses = 2 } = {})
     }),
     "utf8"
   );
-  writeFileSync(path.join(dir, "docs", "contribution.md"), "# Guide\nUse TDD.\n", "utf8");
+  writeFileSync(path.join(dir, "docs", "constitution.md"), "# Constitution\nUse TDD.\n", "utf8");
   writeFileSync(path.join(dir, "app.mjs"), "export const v = 1;\n", "utf8");
   git(dir, ["add", "."]);
   git(dir, ["commit", "-m", "chore: init"]);

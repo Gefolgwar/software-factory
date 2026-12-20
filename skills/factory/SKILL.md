@@ -27,7 +27,7 @@ Before starting work, inspect the current Herdr space pool and centralized skill
 - `factory-cli skills-list --cwd <repo>` — returns a compact index of global skills (`skills/`) and project-specific skills (`project-skills/<project>/` and `<repo>/.agents/skills/`). Only pass the relevant `SKILL.md` paths into worker prompts (`execute`, `finding-run`, `quality-loop`, or manual `herdr-prompt`) instead of preloading all skills into every harness.
 
 ### 1. Preflight Gate (Fail Fast)
-Run `factory-cli preflight --cwd <repo>` and inspect JSON on stdout. Halt immediately if any gate fails (`HERDR_ENV=1`, `gh auth status`, OpenProject project lookup, `.claude/factory.json`, `docs/contribution.md`, clean git tree).
+Run `factory-cli preflight --cwd <repo>` and inspect JSON on stdout. Halt immediately if any gate fails (`HERDR_ENV=1`, `gh auth status`, OpenProject project lookup, `.claude/factory.json`, `docs/constitution.md`, clean git tree).
 
 ### 2. Intake or Resume Reconstruction
 - **If `--resume #<spec-issue>` is present**:
@@ -46,7 +46,7 @@ Run `factory-cli grill --cwd <repo> --prompt "<prompt>" --pool-only --workspace 
 - If `status === "needs_user_input"`, present the batched `[USER ACTION NEEDED]` items with recommended defaults to the user, collect answers, and continue until `FRONTIER_EMPTY`.
 
 ### 4. In-Memory Spec-Kit Synthesis, Consistency Check & Publishing
-1. Synthesize `{ spec, tickets }` strictly in memory (or in a temp file under `os.tmpdir()`), grounded in `docs/contribution.md` and `CLAUDE.md` as the Constitution.
+1. Synthesize `{ spec, tickets }` strictly in memory (or in a temp file under `os.tmpdir()`), grounded in `docs/constitution.md` and `CLAUDE.md` as the Constitution.
 2. Validate cross-artifact consistency (Constitution <-> Spec <-> Ticket DAG, acyclic `blockedBy`, story coverage, test criteria, Zero-Repo-MD compliance):
    `factory-cli spec-check --cwd <repo> --plan-file <tmpdir-plan.json>`
 3. Publish Spec + native `blocked_by` sub-issues to GitHub and synced Parent + Child work packages (with `blocked` relations) to OpenProject:
@@ -66,7 +66,7 @@ Launch the frontier executor across the available panes in the current Herdr spa
 After all implementation tickets close, run the sequential headless quality loop across the available panes in the current Herdr space:
 `factory-cli quality-loop --cwd <repo> --parent <spec-issue> --op-parent <OP#ID> --target-branch <branch> --pool-only --workspace "$HERDR_WORKSPACE_ID"`
 
-1. **Stage 1 — Code Review**: Dual-axis Standards (`docs/contribution.md` + Fowler smell baseline) and Spec compliance against the GitHub Spec, emitting structured JSON findings.
+1. **Stage 1 — Code Review**: Dual-axis Standards (`docs/constitution.md` + Fowler smell baseline) and Spec compliance against the GitHub Spec, emitting structured JSON findings.
 2. **Stage 2 — Architecture & Code Quality**: Scoped strictly to touched files/modules using `codebase-design` vocabulary (module, interface, depth, seam, adapter, leverage, locality, deletion test), emitting structured JSON findings without opening a browser or writing HTML files.
 3. **Stage 3 — Security Audit**: Diff-scoped vulnerability audit emitting structured JSON findings without writing `CLAUDE-SECURITY-*` directories or auto-patching outside the Finding -> Fix -> Report engine.
 4. Any actionable findings feed into `factory-cli finding-run` (`runFindingsEngine`) — tagged `factory:review`, `factory:architecture`, or `factory:security` — and re-verify within the rework cap (`2` per stage, `3` total across the pipeline), escalating unresolved blockers to `ready-for-human` / OpenProject `blocked`.
