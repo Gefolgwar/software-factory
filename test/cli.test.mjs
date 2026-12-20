@@ -4,7 +4,9 @@ import { execFile } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { fileURLToPath } from "node:url";
+import { runCliCommand } from "../bin/factory-cli.mjs";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cliPath = path.join(rootDir, "bin", "factory-cli.mjs");
@@ -58,5 +60,92 @@ describe("factory-cli entrypoint", () => {
     const payload = JSON.parse(result.stdout);
     assert.equal(payload.ok, false);
     assert.match(payload.error, /Unknown command/);
+  });
+
+  it("exposes herdr-spawn, herdr-status, herdr-prompt, herdr-read, herdr-cleanup, and grill returning structured JSON", async () => {
+    const tempBase = mkdtempSync(path.join(tmpdir(), "sf-cli-herdr-"));
+    mkdirSync(path.join(tempBase, "docs"), { recursive: true });
+    writeFileSync(path.join(tempBase, "docs", "contribution.md"), "# Guide\n", "utf8");
+
+    const mockExec = async (cmd, args) => {
+      if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
+      if (args[0] === "pane" && args[1] === "split") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { pane: { pane_id: "w1:p3" } } }), stderr: "" };
+      }
+      if (args[0] === "agent" && args[1] === "start") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: "w1:p3" } } }), stderr: "" };
+      }
+      if (args[0] === "agent" && args[1] === "list") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            result: {
+              agents: [
+                { pane_id: "w1:p3", agent: "claude", agent_status: "idle" },
+                { pane_id: "w1:p4", agent: "claude", agent_status: "idle" },
+              ],
+            },
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "agent" && args[1] === "get") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ result: { agent: { pane_id: args[2], agent: "claude", agent_status: "idle" } } }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "agent" && args[1] === "prompt") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { status: "idle" } }), stderr: "" };
+      }
+      if (args[0] === "agent" && args[1] === "read") {
+        return { exitCode: 0, stdout: "FRONTIER_EMPTY\nDone.", stderr: "" };
+      }
+      if (args[0] === "pane" && args[1] === "close") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { closed: true } }), stderr: "" };
+      }
+      throw new Error(`Unexpected args: ${args.join(" ")}`);
+    };
+
+    try {
+      const spawnRes = await runCliCommand(["herdr-spawn", "--cwd", tempBase, "--name", "worker"], {
+        exec: mockExec,
+        tempDir: tempBase,
+      });
+      assert.equal(spawnRes.exitCode, 0);
+      assert.equal(spawnRes.payload.ok, true);
+      assert.equal(spawnRes.payload.paneId, "w1:p3");
+
+      const statusRes = await runCliCommand(["herdr-status", "--pane", "w1:p3"], { exec: mockExec });
+      assert.equal(statusRes.exitCode, 0);
+      assert.equal(statusRes.payload.status, "idle");
+      assert.equal(statusRes.payload.consistent, true);
+
+      const promptRes = await runCliCommand(
+        ["herdr-prompt", "--pane", "w1:p3", "--prompt", "/tdd slice 1"],
+        { exec: mockExec, tempDir: tempBase }
+      );
+      assert.equal(promptRes.exitCode, 0);
+      assert.equal(promptRes.payload.ok, true);
+
+      const readRes = await runCliCommand(["herdr-read", "--pane", "w1:p3", "--lines", "50"], { exec: mockExec });
+      assert.equal(readRes.exitCode, 0);
+      assert.match(readRes.payload.text, /FRONTIER_EMPTY/);
+
+      const cleanupRes = await runCliCommand(["herdr-cleanup", "--pane", "w1:p3"], { exec: mockExec });
+      assert.equal(cleanupRes.exitCode, 0);
+      assert.equal(cleanupRes.payload.ok, true);
+
+      const grillRes = await runCliCommand(
+        ["grill", "--cwd", tempBase, "--prompt", "Add telemetry"],
+        { exec: mockExec, tempDir: tempBase, pollIntervalMs: 1 }
+      );
+      assert.equal(grillRes.exitCode, 0);
+      assert.equal(grillRes.payload.ok, true);
+      assert.equal(grillRes.payload.status, "completed");
+    } finally {
+      rmSync(tempBase, { recursive: true, force: true });
+    }
   });
 });
