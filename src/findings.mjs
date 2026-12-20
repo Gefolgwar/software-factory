@@ -3,6 +3,7 @@ import path from "node:path";
 import { createGitHubClient } from "./github.mjs";
 import { createOpenProjectClient } from "./openproject.mjs";
 import { createHerdrCoordinator } from "./herdr.mjs";
+import { discoverSkills, formatSkillInstructions, selectRelevantSkills } from "./skills.mjs";
 import {
   defaultExec,
   loadConfig,
@@ -54,12 +55,14 @@ function parseFixerOutput(text, fallbackTitle) {
   };
 }
 
-function buildFixerPrompt(finding, issueNumber, stageLabel, targetBranch, worktreePath, checks) {
+function buildFixerPrompt(finding, issueNumber, stageLabel, targetBranch, worktreePath, checks, selectedSkills = []) {
+  const skillBlock = formatSkillInstructions(selectedSkills);
   return [
     `Fix Finding #${issueNumber} [${stageLabel}]: ${finding.title}`,
     "",
     "Instructions:",
     "- Follow /tdd and docs/contribution.md. Work only inside this isolated worktree.",
+    ...(skillBlock ? ["", skillBlock, ""] : []),
     `- Worktree Path: \`${worktreePath}\`.`,
     `- Target branch is \`${targetBranch}\`. Merge the latest \`${targetBranch}\` tip (\`git merge ${targetBranch}\`) before running final checks.`,
     "- Do NOT write factory Markdown, HTML reports, or scan directories inside the repo.",
@@ -100,6 +103,7 @@ export async function runFindingsEngine({
   maxTotalPasses = 3,
   workspaceId,
   reuseIdle = false,
+  poolOnly,
   timeoutMs = 120_000,
   tempBase = path.join(tmpdir(), "sf-worktrees"),
   pollIntervalMs = 500,
@@ -113,6 +117,12 @@ export async function runFindingsEngine({
 
   const stageLabel = mapStageToLabel(stage);
   const config = await loadConfig(cwd);
+  const resolvedPoolOnly = poolOnly ?? config.herdr?.poolOnly ?? false;
+  const resolvedWorkspaceId = workspaceId || (resolvedPoolOnly || reuseIdle ? env.HERDR_WORKSPACE_ID : undefined);
+  const skillsCatalog = await discoverSkills({
+    projectName: config.openproject.project,
+    cwd,
+  }).catch(() => ({ all: [] }));
   const maxStagePasses = config.maxReworkPasses ?? 2;
   const resolvedGitExec = gitExec || defaultExec;
 
@@ -220,11 +230,18 @@ export async function runFindingsEngine({
         pane = await coordinator.acquireClaudePane({
           name: `sf-fix-${rec.issueNumber}`,
           cwd: wt.worktreePath,
-          workspaceId,
+          workspaceId: resolvedWorkspaceId,
           reuseIdle,
+          poolOnly: resolvedPoolOnly,
+          waitForIdleMs: resolvedPoolOnly ? timeoutMs : 0,
         });
 
-        const prompt = buildFixerPrompt(rec.finding, rec.issueNumber, stageLabel, targetBranch, wt.worktreePath, config.checks);
+        const selectedSkills = selectRelevantSkills(skillsCatalog, {
+          text: `${rec.finding.title || ""}\n${rec.finding.file || ""}\n${rec.finding.description || ""}`,
+          defaults: ["tdd"],
+          explicit: config.skills || [],
+        });
+        const prompt = buildFixerPrompt(rec.finding, rec.issueNumber, stageLabel, targetBranch, wt.worktreePath, config.checks, selectedSkills);
         await coordinator.sendPrompt(pane.paneId, prompt, { wait: true, timeoutMs });
         const waitRes = await coordinator.waitForCompletion(pane.paneId, { timeoutMs });
         if (!waitRes.ok) {

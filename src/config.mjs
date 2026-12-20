@@ -113,6 +113,29 @@ export function validateFactoryConfig(raw) {
     errors.push({ field: "maxReworkPasses", message: "maxReworkPasses must be a positive integer." });
   }
 
+  let herdr;
+  if (raw.herdr !== undefined) {
+    if (raw.herdr === null || typeof raw.herdr !== "object" || Array.isArray(raw.herdr)) {
+      errors.push({ field: "herdr", message: "herdr must be an object when provided." });
+    } else {
+      if (raw.herdr.poolOnly !== undefined && typeof raw.herdr.poolOnly !== "boolean") {
+        errors.push({ field: "herdr.poolOnly", message: "herdr.poolOnly must be a boolean when provided." });
+      }
+      herdr = {
+        poolOnly: Boolean(raw.herdr.poolOnly),
+      };
+    }
+  }
+
+  let projectSkills;
+  if (raw.skills !== undefined) {
+    if (!Array.isArray(raw.skills) || raw.skills.some((s) => !isNonEmptyString(s))) {
+      errors.push({ field: "skills", message: "skills must be an array of non-empty strings when provided." });
+    } else {
+      projectSkills = raw.skills.map((s) => s.trim());
+    }
+  }
+
   if (errors.length > 0) {
     return { valid: false, errors };
   }
@@ -143,6 +166,8 @@ export function validateFactoryConfig(raw) {
         lint: raw.checks.lint.trim(),
         ...(raw.checks.typecheck !== undefined ? { typecheck: raw.checks.typecheck.trim() } : {}),
       },
+      ...(herdr ? { herdr } : {}),
+      ...(projectSkills ? { skills: projectSkills } : {}),
       maxConcurrency,
       maxReworkPasses,
     },

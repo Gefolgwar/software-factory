@@ -1,0 +1,31 @@
+{
+  "openproject": {
+    "project": "software-factory",
+    "types": {
+      "parent": "Feature",
+      "subTask": "Task"
+    },
+    "statuses": {
+      "todo": "New",
+      "inProgress": "In progress",
+      "inReview": "In testing",
+      "done": "Closed",
+      "blocked": "On hold"
+    },
+    "timeEntryActivity": "Development"
+  },
+  "git": {
+    "defaultBranch": "main",
+    "branchPattern": "feat/<slug>"
+  },
+  "checks": {
+    "test": "npm test",
+    "lint": "npm run lint"
+  },
+  "herdr": {
+    "poolOnly": true
+  },
+  "skills": [],
+  "maxConcurrency": 3,
+  "maxReworkPasses": 2
+}

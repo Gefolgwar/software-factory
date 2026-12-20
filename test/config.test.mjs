@@ -102,4 +102,17 @@ describe(".claude/factory.json config schema validation", () => {
     assert.equal(result.config.maxReworkPasses, 2);
     assert.equal(result.config.git.branchPattern, "feat/<slug>");
   });
+
+  it("supports optional herdr.poolOnly and skills array", () => {
+    const res = validateFactoryConfig({
+      openproject: validConfig.openproject,
+      git: { defaultBranch: "main" },
+      checks: validConfig.checks,
+      herdr: { poolOnly: true },
+      skills: ["ui-kit", "db-migrate"],
+    });
+    assert.equal(res.valid, true);
+    assert.deepEqual(res.config.herdr, { poolOnly: true });
+    assert.deepEqual(res.config.skills, ["ui-kit", "db-migrate"]);
+  });
 });

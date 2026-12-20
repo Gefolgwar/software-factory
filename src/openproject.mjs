@@ -193,9 +193,12 @@ export function createOpenProjectClient({
     };
   }
 
-  async function fetchTimeEntryActivities() {
+  async function fetchTimeEntryActivities(workPackageId) {
     if (!cachedActivities) {
-      const form = await request("/api/v3/time_entries/form", { method: "POST", body: {} });
+      const formBody = workPackageId
+        ? { _links: { workPackage: { href: `/api/v3/work_packages/${workPackageId}` } } }
+        : {};
+      const form = await request("/api/v3/time_entries/form", { method: "POST", body: formBody });
       const allowed = form?._embedded?.schema?.activity?._embedded?.allowedValues;
       cachedActivities = {
         defaultHref: form?._embedded?.payload?._links?.activity?.href ?? null,
@@ -205,10 +208,10 @@ export function createOpenProjectClient({
     return cachedActivities;
   }
 
-  async function resolveTimeEntryActivityHref(activityRef) {
+  async function resolveTimeEntryActivityHref(activityRef, workPackageId) {
     if (!activityRef) {
       try {
-        const { defaultHref, allowed } = await fetchTimeEntryActivities();
+        const { defaultHref, allowed } = await fetchTimeEntryActivities(workPackageId);
         if (defaultHref) return defaultHref;
         const defaultActivity = allowed.find((a) => a?.default === true) || allowed[0];
         return defaultActivity ? (defaultActivity._links?.self?.href || `/api/v3/time_entries/activities/${defaultActivity.id}`) : null;
@@ -216,7 +219,7 @@ export function createOpenProjectClient({
         return null;
       }
     }
-    const { allowed } = await fetchTimeEntryActivities();
+    const { allowed } = await fetchTimeEntryActivities(workPackageId);
     const wanted = String(activityRef).trim();
     const wantedLower = wanted.toLowerCase();
     const match = allowed.find(
@@ -338,14 +341,14 @@ export function createOpenProjectClient({
       const key = formatOpenProjectKey(id);
       const hours = toIsoDuration(timeSpent);
       const resolvedDate = spentOn || new Date().toISOString().slice(0, 10);
-      const activityHref = await resolveTimeEntryActivityHref(config.openproject.timeEntryActivity);
+      const activityHref = await resolveTimeEntryActivityHref(config.openproject.timeEntryActivity, id);
 
       const payload = {
         spentOn: resolvedDate,
         hours,
         ...(comment ? { comment: { format: "plain", raw: String(comment) } } : {}),
         _links: {
-          entity: { href: `/api/v3/work_packages/${id}` },
+          workPackage: { href: `/api/v3/work_packages/${id}` },
           ...(activityHref ? { activity: { href: activityHref } } : {}),
         },
       };

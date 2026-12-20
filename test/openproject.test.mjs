@@ -294,7 +294,7 @@ describe("OpenProject API v3 ledger adapter", () => {
       hours: "PT15M",
       comment: { format: "plain", raw: "Implemented slice and ran npm test" },
       _links: {
-        entity: { href: "/api/v3/work_packages/102" },
+        workPackage: { href: "/api/v3/work_packages/102" },
         activity: { href: "/api/v3/time_entries/activities/2" },
       },
     });

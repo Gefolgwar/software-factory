@@ -10,6 +10,7 @@ import { runFindingsEngine } from "./findings.mjs";
 import { runQualityLoop } from "./quality.mjs";
 import { runFinalize } from "./finalize.mjs";
 import { slugify } from "./worktree.mjs";
+import { discoverSkills, formatSkillInstructions, selectRelevantSkills } from "./skills.mjs";
 import {
   defaultExec,
   extractOpenProjectKey,
@@ -673,6 +674,7 @@ async function synthesizePlanInHerdr({
   cwd,
   workspaceId,
   reuseIdle,
+  poolOnly = false,
   timeoutMs,
   exec,
   env,
@@ -681,6 +683,9 @@ async function synthesizePlanInHerdr({
 }) {
   const contributionDoc = await readOptionalText(path.join(cwd, "docs", "contribution.md"));
   const claudeDoc = await readOptionalText(path.join(cwd, "CLAUDE.md"));
+  const skillsCatalog = await discoverSkills({ cwd }).catch(() => ({ all: [] }));
+  const synthSkills = selectRelevantSkills(skillsCatalog, { defaults: ["to-spec", "to-tickets"] });
+  const synthSkillHint = formatSkillInstructions(synthSkills);
   const coordinator = createHerdrCoordinator({ exec, env, tempDir, pollIntervalMs });
 
   const synthPrompt = [
@@ -690,6 +695,7 @@ async function synthesizePlanInHerdr({
     "",
     `Mode: ${mode}`,
     `User Prompt: ${prompt}`,
+    synthSkillHint,
     grillSummary ? `Grilling Summary:\n${grillSummary}` : "",
     contributionDoc ? `docs/contribution.md:\n${contributionDoc}` : "",
     claudeDoc ? `CLAUDE.md:\n${claudeDoc}` : "",
@@ -703,6 +709,8 @@ async function synthesizePlanInHerdr({
       cwd,
       workspaceId,
       reuseIdle,
+      poolOnly,
+      waitForIdleMs: poolOnly ? timeoutMs : 0,
       direction: "right",
     });
     await coordinator.sendPrompt(pane.paneId, synthPrompt, { wait: true, timeoutMs });
@@ -765,6 +773,7 @@ async function runExecuteQualityFinalize({
   maxConcurrency,
   workspaceId,
   reuseIdle,
+  poolOnly,
   timeoutMs,
   tempBase,
   pollIntervalMs,
@@ -789,6 +798,7 @@ async function runExecuteQualityFinalize({
       maxConcurrency,
       workspaceId,
       reuseIdle,
+      poolOnly,
       timeoutMs,
       tempBase,
       pollIntervalMs,
@@ -899,6 +909,7 @@ async function handleResumeFlow({
   maxConcurrency,
   workspaceId,
   reuseIdle,
+  poolOnly,
   timeoutMs,
   tempBase,
   pollIntervalMs,
@@ -1020,6 +1031,7 @@ async function handleResumeFlow({
       maxConcurrency,
       workspaceId,
       reuseIdle,
+      poolOnly,
       timeoutMs,
       tempBase,
       pollIntervalMs,
@@ -1112,6 +1124,7 @@ async function handleResumeFlow({
       maxConcurrency,
       workspaceId,
       reuseIdle,
+      poolOnly,
       timeoutMs,
       tempBase,
       pollIntervalMs,
@@ -1154,6 +1167,7 @@ export async function runFactoryPipeline({
   repo,
   workspaceId,
   reuseIdle = false,
+  poolOnly,
   maxConcurrency,
   timeoutMs = 120_000,
   tempBase = path.join(tmpdir(), "sf-worktrees"),
@@ -1183,6 +1197,9 @@ export async function runFactoryPipeline({
   }
 
   const gh = createGitHubClient({ repo, cwd, env, ...(exec ? { exec } : {}) });
+  const config = await loadConfig(cwd).catch(() => null);
+  const resolvedPoolOnly = poolOnly ?? config?.herdr?.poolOnly ?? false;
+  const resolvedWorkspaceId = workspaceId || (resolvedPoolOnly || reuseIdle ? env.HERDR_WORKSPACE_ID : undefined);
 
   if (resumeSpecNumber) {
     return handleResumeFlow({
@@ -1196,8 +1213,9 @@ export async function runFactoryPipeline({
       cwd,
       repo,
       maxConcurrency,
-      workspaceId,
+      workspaceId: resolvedWorkspaceId,
       reuseIdle,
+      poolOnly: resolvedPoolOnly,
       timeoutMs,
       tempBase,
       pollIntervalMs,
@@ -1229,8 +1247,9 @@ export async function runFactoryPipeline({
     prompt,
     cwd,
     timeoutMs,
-    workspaceId,
+    workspaceId: resolvedWorkspaceId,
     reuseIdle,
+    poolOnly: resolvedPoolOnly,
     initialAnswers,
     exec,
     env,
@@ -1262,8 +1281,9 @@ export async function runFactoryPipeline({
       mode,
       grillSummary: grillResult.summary,
       cwd,
-      workspaceId,
+      workspaceId: resolvedWorkspaceId,
       reuseIdle,
+      poolOnly: resolvedPoolOnly,
       timeoutMs,
       exec,
       env,
@@ -1316,8 +1336,9 @@ export async function runFactoryPipeline({
     slug: resolvedSlug,
     tickets: published.tickets,
     maxConcurrency,
-    workspaceId,
+    workspaceId: resolvedWorkspaceId,
     reuseIdle,
+    poolOnly: resolvedPoolOnly,
     timeoutMs,
     tempBase,
     pollIntervalMs,

@@ -3,6 +3,7 @@ import path from "node:path";
 import { createGitHubClient } from "./github.mjs";
 import { createOpenProjectClient } from "./openproject.mjs";
 import { createHerdrCoordinator } from "./herdr.mjs";
+import { discoverSkills, formatSkillInstructions, selectRelevantSkills } from "./skills.mjs";
 import {
   defaultExec,
   extractOpenProjectKey,
@@ -16,12 +17,14 @@ import {
   resolveTargetBranch,
 } from "./worktree.mjs";
 
-function buildImplementerPrompt(issue, targetBranch, worktreePath, checks) {
+function buildImplementerPrompt(issue, targetBranch, worktreePath, checks, selectedSkills = []) {
+  const skillBlock = formatSkillInstructions(selectedSkills);
   return [
     `Implement Ticket #${issue.number}: ${issue.title}`,
     "",
     "Instructions:",
     "- Follow /tdd (red -> green vertical slices) and docs/contribution.md.",
+    ...(skillBlock ? ["", skillBlock, ""] : []),
     `- Worktree Path: \`${worktreePath}\`. Work strictly inside this isolated worktree directory.`,
     `- Target branch is \`${targetBranch}\`. Before running final checks, merge the latest \`${targetBranch}\` tip into your worktree branch (\`git merge ${targetBranch}\`) so integrated changes are verified.`,
     "- Do NOT write factory Markdown, HTML reports, or scan directories inside the repo.",
@@ -40,6 +43,7 @@ export async function runFrontierExecutor({
   maxConcurrency,
   workspaceId,
   reuseIdle = false,
+  poolOnly,
   timeoutMs = 120_000,
   tempBase = path.join(tmpdir(), "sf-worktrees"),
   pollIntervalMs = 500,
@@ -53,6 +57,12 @@ export async function runFrontierExecutor({
   }
 
   const config = await loadConfig(cwd);
+  const resolvedPoolOnly = poolOnly ?? config.herdr?.poolOnly ?? false;
+  const resolvedWorkspaceId = workspaceId || (resolvedPoolOnly || reuseIdle ? env.HERDR_WORKSPACE_ID : undefined);
+  const skillsCatalog = await discoverSkills({
+    projectName: config.openproject.project,
+    cwd,
+  }).catch(() => ({ all: [] }));
   const concurrencyCap = maxConcurrency ?? config.maxConcurrency ?? 3;
   const resolvedGitExec = gitExec || defaultExec;
 
@@ -112,15 +122,22 @@ export async function runFrontierExecutor({
       pane = await coordinator.acquireClaudePane({
         name: `sf-ticket-${issue.number}`,
         cwd: wt.worktreePath,
-        workspaceId,
+        workspaceId: resolvedWorkspaceId,
         reuseIdle,
-        excludePaneIds: [...inFlight.values()].map((entry) => entry.paneId).filter(Boolean),
+        poolOnly: resolvedPoolOnly,
+        waitForIdleMs: resolvedPoolOnly ? timeoutMs : 0,
+        excludePaneIds: () => [...inFlight.values()].map((entry) => entry.paneId).filter(Boolean),
       });
       if (inFlight.has(issue.number)) {
         inFlight.get(issue.number).paneId = pane.paneId;
       }
 
-      const prompt = buildImplementerPrompt(fullIssue, targetBranch, wt.worktreePath, config.checks);
+      const selectedSkills = selectRelevantSkills(skillsCatalog, {
+        text: `${fullIssue.title}\n${fullIssue.body || ""}`,
+        defaults: ["tdd"],
+        explicit: config.skills || [],
+      });
+      const prompt = buildImplementerPrompt(fullIssue, targetBranch, wt.worktreePath, config.checks, selectedSkills);
       await coordinator.sendPrompt(pane.paneId, prompt, { wait: true, timeoutMs });
       const waitRes = await coordinator.waitForCompletion(pane.paneId, { timeoutMs });
       if (!waitRes.ok) {

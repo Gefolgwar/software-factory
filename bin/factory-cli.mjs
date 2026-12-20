@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 
+import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { createGitHubClient } from "../src/github.mjs";
 import { createOpenProjectClient } from "../src/openproject.mjs";
@@ -20,6 +21,7 @@ import { runFindingsEngine } from "../src/findings.mjs";
 import { runQualityLoop } from "../src/quality.mjs";
 import { runFinalize } from "../src/finalize.mjs";
 import { loadConfig } from "../src/shared.mjs";
+import { discoverSkills, formatSkillCatalog, selectRelevantSkills } from "../src/skills.mjs";
 import {
   checkSpecConsistency,
   classifyPrompt,
@@ -259,6 +261,7 @@ async function handleHerdrSpawn(rest, deps) {
       direction: { type: "string" },
       workspace: { type: "string" },
       "reuse-idle": { type: "boolean" },
+      "pool-only": { type: "boolean" },
     },
     strict: true,
   });
@@ -269,6 +272,7 @@ async function handleHerdrSpawn(rest, deps) {
     direction: values.direction || "right",
     workspaceId: values.workspace,
     reuseIdle: Boolean(values["reuse-idle"]),
+    poolOnly: Boolean(values["pool-only"]),
   });
   return { exitCode: 0, payload: { ok: true, ...pane } };
 }
@@ -362,6 +366,7 @@ async function handleGrill(rest, deps) {
       timeout: { type: "string" },
       workspace: { type: "string" },
       "reuse-idle": { type: "boolean" },
+      "pool-only": { type: "boolean" },
     },
     strict: true,
   });
@@ -374,6 +379,7 @@ async function handleGrill(rest, deps) {
     timeoutMs: parseIntOpt(values.timeout),
     workspaceId: values.workspace,
     reuseIdle: Boolean(values["reuse-idle"]),
+    ...(values["pool-only"] !== undefined ? { poolOnly: Boolean(values["pool-only"]) } : {}),
     ...(initialAnswers ? { initialAnswers } : {}),
     ...deps,
   });
@@ -486,6 +492,7 @@ async function handleExecute(rest, deps) {
       "max-concurrency": { type: "string" },
       workspace: { type: "string" },
       "reuse-idle": { type: "boolean" },
+      "pool-only": { type: "boolean" },
       timeout: { type: "string" },
       "temp-base": { type: "string" },
     },
@@ -500,6 +507,7 @@ async function handleExecute(rest, deps) {
     maxConcurrency: parseIntOpt(values["max-concurrency"]),
     workspaceId: values.workspace,
     reuseIdle: Boolean(values["reuse-idle"]),
+    ...(values["pool-only"] !== undefined ? { poolOnly: Boolean(values["pool-only"]) } : {}),
     timeoutMs: parseIntOpt(values.timeout),
     ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
     ...deps,
@@ -523,6 +531,7 @@ async function handleFindingRun(rest, deps) {
       findings: { type: "string" },
       workspace: { type: "string" },
       "reuse-idle": { type: "boolean" },
+      "pool-only": { type: "boolean" },
       timeout: { type: "string" },
       "temp-base": { type: "string" },
     },
@@ -543,6 +552,7 @@ async function handleFindingRun(rest, deps) {
     totalPasses: parseIntOpt(values["total-passes"]) ?? 1,
     workspaceId: values.workspace,
     reuseIdle: Boolean(values["reuse-idle"]),
+    ...(values["pool-only"] !== undefined ? { poolOnly: Boolean(values["pool-only"]) } : {}),
     timeoutMs: parseIntOpt(values.timeout),
     ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
     ...deps,
@@ -565,6 +575,7 @@ async function handleQualityLoop(rest, deps) {
       "max-total-passes": { type: "string" },
       workspace: { type: "string" },
       "reuse-idle": { type: "boolean" },
+      "pool-only": { type: "boolean" },
       timeout: { type: "string" },
       "temp-base": { type: "string" },
     },
@@ -582,6 +593,7 @@ async function handleQualityLoop(rest, deps) {
     maxTotalPasses: parseIntOpt(values["max-total-passes"]) ?? 3,
     workspaceId: values.workspace,
     reuseIdle: Boolean(values["reuse-idle"]),
+    ...(values["pool-only"] !== undefined ? { poolOnly: Boolean(values["pool-only"]) } : {}),
     timeoutMs: parseIntOpt(values.timeout),
     ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
     ...deps,
@@ -701,6 +713,59 @@ async function handleResumeState(rest, deps) {
   return { exitCode: result.ok ? 0 : 1, payload: result };
 }
 
+async function handleHerdrPool(rest, deps) {
+  const { values } = parseArgs({
+    args: rest,
+    options: { workspace: { type: "string" } },
+    strict: true,
+  });
+  const coordinator = createHerdrCoordinator(deps);
+  const panes = await coordinator.listAvailableSpacePanes(values.workspace);
+  return {
+    exitCode: 0,
+    payload: {
+      ok: true,
+      workspaceId: values.workspace || deps.env?.HERDR_WORKSPACE_ID || process.env.HERDR_WORKSPACE_ID || null,
+      panes,
+    },
+  };
+}
+
+async function handleSkillsList(rest) {
+  const { values } = parseArgs({
+    args: rest,
+    options: {
+      cwd: { type: "string" },
+      project: { type: "string" },
+      query: { type: "string" },
+    },
+    strict: true,
+  });
+  const cwd = values.cwd || process.cwd();
+  let projectName = values.project;
+  if (!projectName) {
+    try {
+      const cfg = await loadConfig(cwd);
+      projectName = cfg.openproject.project;
+    } catch {
+      projectName = path.basename(path.resolve(cwd));
+    }
+  }
+  const catalog = await discoverSkills({ cwd, projectName });
+  const matched = values.query ? selectRelevantSkills(catalog, { text: values.query }) : [];
+  return {
+    exitCode: 0,
+    payload: {
+      ok: true,
+      projectName: catalog.projectName,
+      total: catalog.all.length,
+      skills: catalog.all,
+      ...(values.query ? { matched } : {}),
+      catalogText: formatSkillCatalog(catalog),
+    },
+  };
+}
+
 async function handleRun(rest, deps) {
   const { values } = parseArgs({
     args: rest,
@@ -719,6 +784,7 @@ async function handleRun(rest, deps) {
       resume: { type: "string" },
       workspace: { type: "string" },
       "reuse-idle": { type: "boolean" },
+      "pool-only": { type: "boolean" },
       "max-concurrency": { type: "string" },
       timeout: { type: "string" },
       "temp-base": { type: "string" },
@@ -751,6 +817,7 @@ async function handleRun(rest, deps) {
     resumeSpecNumber,
     workspaceId: values.workspace,
     reuseIdle: Boolean(values["reuse-idle"]),
+    ...(values["pool-only"] !== undefined ? { poolOnly: Boolean(values["pool-only"]) } : {}),
     maxConcurrency: parseIntOpt(values["max-concurrency"]),
     timeoutMs: parseIntOpt(values.timeout),
     ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
@@ -768,6 +835,8 @@ const COMMAND_HANDLERS = {
   "herdr-prompt": handleHerdrPrompt,
   "herdr-read": handleHerdrRead,
   "herdr-cleanup": handleHerdrCleanup,
+  "herdr-pool": handleHerdrPool,
+  "skills-list": handleSkillsList,
   grill: handleGrill,
   "worktree-branch": handleWorktreeBranch,
   "worktree-create": handleWorktreeCreate,
@@ -801,8 +870,16 @@ export async function runCliCommand(argv, deps = {}) {
   };
 }
 
-const isEntrypoint =
-  process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+const isEntrypoint = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    const resolvedArg = realpathSync(path.resolve(process.argv[1]));
+    const resolvedMeta = realpathSync(fileURLToPath(import.meta.url));
+    return resolvedArg === resolvedMeta;
+  } catch {
+    return import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+  }
+})();
 
 if (isEntrypoint) {
   runCliCommand(process.argv.slice(2))

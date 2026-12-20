@@ -170,6 +170,37 @@ describe("factory-cli entrypoint", () => {
     }
   });
 
+  it("exposes herdr-pool and skills-list returning structured JSON", async () => {
+    const mockExec = async (cmd, args) => {
+      if (cmd === "herdr" && args[0] === "pane" && args[1] === "list") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            result: {
+              panes: [
+                { pane_id: "w1:p2", workspace_id: "w1", agent: "codex", agent_status: "idle", focused: false, cwd: rootDir },
+              ],
+            },
+          }),
+          stderr: "",
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd} ${args.join(" ")}`);
+    };
+
+    const poolRes = await runCliCommand(["herdr-pool", "--workspace", "w1"], { exec: mockExec });
+    assert.equal(poolRes.exitCode, 0);
+    assert.equal(poolRes.payload.ok, true);
+    assert.equal(poolRes.payload.panes.length, 1);
+    assert.equal(poolRes.payload.panes[0].agent, "codex");
+
+    const skillsRes = await runCliCommand(["skills-list", "--cwd", rootDir, "--query", "tdd"]);
+    assert.equal(skillsRes.exitCode, 0);
+    assert.equal(skillsRes.payload.ok, true);
+    assert.ok(skillsRes.payload.skills.some((s) => s.name === "tdd"));
+    assert.ok(skillsRes.payload.matched.some((s) => s.name === "tdd"));
+  });
+
   it("exposes worktree-branch, worktree-create, worktree-merge, worktree-cleanup, and execute returning structured JSON", async () => {
     const repoDir = mkdtempSync(path.join(tmpdir(), "sf-cli-wt-"));
     const tempBase = mkdtempSync(path.join(tmpdir(), "sf-cli-wt-base-"));

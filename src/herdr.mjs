@@ -10,6 +10,13 @@ function normalizeFsPath(value) {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
+const DEFAULT_CLEAR_COMMAND_BY_AGENT = {
+  claude: "/clear",
+  codex: "/new",
+  opencode: "/new",
+  gemini: "/clear",
+};
+
 function parseJsonResponse(res, context) {
   if (res.exitCode !== 0) {
     const errText = (res.stderr || res.stdout || `${context} failed`).trim();
@@ -133,42 +140,86 @@ export function createHerdrCoordinator({
     workspaceId,
     direction = "right",
     reuseIdle = false,
+    poolOnly = false,
+    matchCwd = true,
     excludePaneIds = [],
+    waitForIdleMs = 0,
   } = {}) {
-    if (reuseIdle && workspaceId) {
-      const excluded = new Set(excludePaneIds);
-      const panes = await listPanes(workspaceId);
-      const expectedCwd = normalizeFsPath(cwd);
-      const idlePane = panes.find((p) => {
-        if (
-          p.workspace_id !== workspaceId ||
-          p.agent !== "claude" ||
-          (p.agent_status !== "idle" && p.agent_status !== "done") ||
-          p.focused ||
-          excluded.has(p.pane_id)
-        ) {
-          return false;
+    const usePool = Boolean(poolOnly || (reuseIdle && workspaceId));
+    if (usePool) {
+      const targetWorkspace = workspaceId || env.HERDR_WORKSPACE_ID;
+      if (!targetWorkspace) {
+        if (poolOnly) {
+          throw new Error("poolOnly mode requires workspaceId or HERDR_WORKSPACE_ID.");
         }
-        if (p.cwd) {
-          return normalizeFsPath(p.cwd) === expectedCwd;
-        }
-        return true;
-      });
-      if (idlePane) {
-        try {
-          const { json: clearJson } = await runHerdr(
-            ["agent", "prompt", idlePane.pane_id, "/clear", "--wait"],
-            `herdr agent prompt ${idlePane.pane_id} /clear`
-          );
-          if (clearJson?.result?.status === "blocked") {
-            throw new Error(`Pane ${idlePane.pane_id} entered blocked state on /clear`);
+      } else {
+        const deadline = Date.now() + Math.max(0, waitForIdleMs);
+        while (true) {
+          const excludedList = typeof excludePaneIds === "function" ? excludePaneIds() : excludePaneIds;
+          const excluded = new Set(excludedList);
+          const panes = await listPanes(targetWorkspace);
+          const expectedCwd = normalizeFsPath(cwd);
+          const candidates = panes.filter((p) => {
+            if (
+              p.workspace_id !== targetWorkspace ||
+              !p.agent ||
+              (p.agent_status !== "idle" && p.agent_status !== "done") ||
+              p.focused ||
+              excluded.has(p.pane_id)
+            ) {
+              return false;
+            }
+            if (!poolOnly && matchCwd && p.cwd) {
+              return normalizeFsPath(p.cwd) === expectedCwd;
+            }
+            return true;
+          });
+
+          // Prefer matching cwd first if available
+          candidates.sort((a, b) => {
+            const aMatch = a.cwd && normalizeFsPath(a.cwd) === expectedCwd ? 0 : 1;
+            const bMatch = b.cwd && normalizeFsPath(b.cwd) === expectedCwd ? 0 : 1;
+            return aMatch - bMatch;
+          });
+
+          for (const idlePane of candidates) {
+            const clearCmd = DEFAULT_CLEAR_COMMAND_BY_AGENT[String(idlePane.agent).toLowerCase()];
+            try {
+              if (clearCmd) {
+                const { json: clearJson } = await runHerdr(
+                  ["agent", "prompt", idlePane.pane_id, clearCmd, "--wait"],
+                  `herdr agent prompt ${idlePane.pane_id} ${clearCmd}`
+                );
+                if (clearJson?.result?.status === "blocked") {
+                  throw new Error(`Pane ${idlePane.pane_id} entered blocked state on ${clearCmd}`);
+                }
+              }
+              reusedPaneLocks.set(idlePane.pane_id, cwd);
+              return {
+                paneId: idlePane.pane_id,
+                name: name || idlePane.pane_id,
+                agent: idlePane.agent,
+                reused: true,
+              };
+            } catch {
+              // Try next candidate pane
+            }
           }
-          reusedPaneLocks.set(idlePane.pane_id, cwd);
-          return { paneId: idlePane.pane_id, name: name || idlePane.pane_id, reused: true };
-        } catch {
-          // Fall back to spawning an isolated pane if /clear fails or blocks
+
+          if (!poolOnly) {
+            break;
+          }
+          if (Date.now() >= deadline) {
+            throw new Error(
+              `No idle/done agent panes available in Herdr workspace ${targetWorkspace} (poolOnly mode does not spawn new panes).`
+            );
+          }
+          await delay(pollIntervalMs);
         }
       }
+    }
+    if (poolOnly) {
+      throw new Error("No idle/done agent panes available in poolOnly mode.");
     }
     return spawnClaudePane({ name, cwd, direction });
   }
@@ -295,13 +346,36 @@ export function createHerdrCoordinator({
     return { ok: errors.length === 0, errors };
   }
 
+  async function listAvailableSpacePanes(workspaceId = env.HERDR_WORKSPACE_ID, { excludePaneIds = [] } = {}) {
+    if (!workspaceId) return [];
+    const excluded = new Set(excludePaneIds);
+    const panes = await listPanes(workspaceId);
+    return panes
+      .filter(
+        (p) =>
+          p.workspace_id === workspaceId &&
+          Boolean(p.agent) &&
+          !p.focused &&
+          !excluded.has(p.pane_id)
+      )
+      .map((p) => ({
+        paneId: p.pane_id,
+        agent: p.agent,
+        status: p.agent_status ?? "unknown",
+        cwd: p.cwd ?? null,
+        available: p.agent_status === "idle" || p.agent_status === "done",
+      }));
+  }
+
   return {
     listAgents,
     listPanes,
+    listAvailableSpacePanes,
     getAgent,
     getAgentStatus,
     spawnClaudePane,
     acquireClaudePane,
+    acquirePane: acquireClaudePane,
     sendPrompt,
     readOutput,
     waitForCompletion,

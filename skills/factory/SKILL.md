@@ -21,6 +21,11 @@ Orchestrate the end-to-end spec-driven engineering lifecycle inside Herdr using 
 
 ## Orchestration Workflow
 
+### 0. Discover Space Panes & Skill Catalog (No Context Bloat)
+Before starting work, inspect the current Herdr space pool and centralized skill store:
+- `factory-cli herdr-pool --workspace "$HERDR_WORKSPACE_ID"` — lists available non-focused agent panes (`claude`, `codex`, `gemini`, `opencode`, etc.) in the current Herdr space. The orchestrator stays in its own pane and dispatches work only across existing space panes (`--pool-only --workspace "$HERDR_WORKSPACE_ID"`), waiting when all panes are busy rather than spawning new panes.
+- `factory-cli skills-list --cwd <repo>` — returns a compact index of global skills (`skills/`) and project-specific skills (`project-skills/<project>/` and `<repo>/.agents/skills/`). Only pass the relevant `SKILL.md` paths into worker prompts (`execute`, `finding-run`, `quality-loop`, or manual `herdr-prompt`) instead of preloading all skills into every harness.
+
 ### 1. Preflight Gate (Fail Fast)
 Run `factory-cli preflight --cwd <repo>` and inspect JSON on stdout. Halt immediately if any gate fails (`HERDR_ENV=1`, `gh auth status`, OpenProject project lookup, `.claude/factory.json`, `docs/contribution.md`, clean git tree).
 
@@ -37,7 +42,7 @@ Run `factory-cli preflight --cwd <repo>` and inspect JSON on stdout. Halt immedi
   If `ambiguous: true`, ask the user to choose `feat` or `fix` before continuing; do not guess silently.
 
 ### 3. Autonomous Grilling in Herdr
-Run `factory-cli grill --cwd <repo> --prompt "<prompt>"` (pass `--reuse-idle` and `--workspace <id>` when reusing idle non-focused Claude panes in the current Herdr workspace; otherwise Herdr splits a sibling pane via `--no-focus`).
+Run `factory-cli grill --cwd <repo> --prompt "<prompt>" --pool-only --workspace "$HERDR_WORKSPACE_ID"` (uses idle non-focused agent panes of any harness in the current Herdr space; pass `--reuse-idle` without `--pool-only` only when fallback pane spawning is explicitly desired).
 - If `status === "needs_user_input"`, present the batched `[USER ACTION NEEDED]` items with recommended defaults to the user, collect answers, and continue until `FRONTIER_EMPTY`.
 
 ### 4. In-Memory Spec-Kit Synthesis, Consistency Check & Publishing
@@ -54,12 +59,12 @@ Run `factory-cli grill --cwd <repo> --prompt "<prompt>"` (pass `--reuse-idle` an
 - When approved (or when `--auto` is set), label the Spec issue `approved` and proceed.
 
 ### 6. Parallel Frontier Execution
-Launch the frontier executor (which reuses idle workspace panes via `/clear` when `--reuse-idle` is enabled or spawns isolated sibling Herdr panes per ticket in temporary Git worktrees):
-`factory-cli execute --cwd <repo> --parent <spec-issue> --mode <feat|fix> --slug <slug> [--reuse-idle --workspace <id>]`
+Launch the frontier executor across the available panes in the current Herdr space (reusing idle workspace panes of any harness, resetting context, isolating each ticket in a temporary Git worktree, and attaching only the relevant `SKILL.md` paths for each ticket):
+`factory-cli execute --cwd <repo> --parent <spec-issue> --mode <feat|fix> --slug <slug> --pool-only --workspace "$HERDR_WORKSPACE_ID"`
 
 ### 7. 3-Stage Headless Quality Loop
-After all implementation tickets close, run the sequential headless quality loop (reusing idle panes via `/clear` or spawning fresh sibling Herdr panes per stage):
-`factory-cli quality-loop --cwd <repo> --parent <spec-issue> --op-parent <OP#ID> --target-branch <branch> [--reuse-idle --workspace <id>]`
+After all implementation tickets close, run the sequential headless quality loop across the available panes in the current Herdr space:
+`factory-cli quality-loop --cwd <repo> --parent <spec-issue> --op-parent <OP#ID> --target-branch <branch> --pool-only --workspace "$HERDR_WORKSPACE_ID"`
 
 1. **Stage 1 — Code Review**: Dual-axis Standards (`docs/contribution.md` + Fowler smell baseline) and Spec compliance against the GitHub Spec, emitting structured JSON findings.
 2. **Stage 2 — Architecture & Code Quality**: Scoped strictly to touched files/modules using `codebase-design` vocabulary (module, interface, depth, seam, adapter, leverage, locality, deletion test), emitting structured JSON findings without opening a browser or writing HTML files.
