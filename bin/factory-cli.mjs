@@ -10,6 +10,13 @@ import { createJiraClient } from "../src/jira.mjs";
 import { runPreflight } from "../src/preflight.mjs";
 import { createHerdrCoordinator } from "../src/herdr.mjs";
 import { runGrillingLoop } from "../src/grilling.mjs";
+import {
+  cleanupTicketWorktree,
+  createTicketWorktree,
+  mergeTicketWorktree,
+  resolveTargetBranch,
+} from "../src/worktree.mjs";
+import { runFrontierExecutor } from "../src/executor.mjs";
 
 function writeJson(payload, exitCode = 0) {
   process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
@@ -342,13 +349,140 @@ export async function runCliCommand(argv, deps = {}) {
     return { exitCode: result.ok ? 0 : 1, payload: result };
   }
 
+  if (command === "worktree-branch") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        cwd: { type: "string" },
+        mode: { type: "string" },
+        slug: { type: "string" },
+        "default-branch": { type: "string" },
+        "branch-pattern": { type: "string" },
+      },
+      strict: true,
+    });
+    const result = await resolveTargetBranch({
+      cwd: values.cwd || process.cwd(),
+      mode: values.mode || "feat",
+      slug: values.slug,
+      defaultBranch: values["default-branch"] || "main",
+      branchPattern: values["branch-pattern"] || "feat/<slug>",
+      ...(deps.exec ? { exec: deps.exec } : {}),
+      ...(deps.env ? { env: deps.env } : {}),
+    });
+    return { exitCode: 0, payload: { ok: true, ...result } };
+  }
+
+  if (command === "worktree-create") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        cwd: { type: "string" },
+        "target-branch": { type: "string" },
+        issue: { type: "string" },
+        "temp-base": { type: "string" },
+      },
+      strict: true,
+    });
+    const result = await createTicketWorktree({
+      cwd: values.cwd || process.cwd(),
+      targetBranch: values["target-branch"],
+      issueNumber: Number(values.issue),
+      ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
+      ...(deps.exec ? { exec: deps.exec } : {}),
+      ...(deps.env ? { env: deps.env } : {}),
+    });
+    return { exitCode: 0, payload: { ok: true, ...result } };
+  }
+
+  if (command === "worktree-merge") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        cwd: { type: "string" },
+        "target-branch": { type: "string" },
+        worktree: { type: "string" },
+        branch: { type: "string" },
+        title: { type: "string" },
+        issue: { type: "string" },
+        "jira-key": { type: "string" },
+      },
+      strict: true,
+    });
+    const result = await mergeTicketWorktree({
+      cwd: values.cwd || process.cwd(),
+      targetBranch: values["target-branch"],
+      worktreePath: values.worktree,
+      worktreeBranch: values.branch,
+      title: values.title,
+      issueNumber: values.issue ? Number(values.issue) : undefined,
+      jiraKey: values["jira-key"],
+      ...(deps.exec ? { exec: deps.exec } : {}),
+      ...(deps.env ? { env: deps.env } : {}),
+    });
+    return { exitCode: result.ok ? 0 : 1, payload: result };
+  }
+
+  if (command === "worktree-cleanup") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        cwd: { type: "string" },
+        worktree: { type: "string" },
+        branch: { type: "string" },
+      },
+      strict: true,
+    });
+    const result = await cleanupTicketWorktree({
+      cwd: values.cwd || process.cwd(),
+      worktreePath: values.worktree,
+      worktreeBranch: values.branch,
+      ...(deps.exec ? { exec: deps.exec } : {}),
+      ...(deps.env ? { env: deps.env } : {}),
+    });
+    return { exitCode: 0, payload: result };
+  }
+
+  if (command === "execute") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        cwd: { type: "string" },
+        parent: { type: "string" },
+        repo: { type: "string" },
+        mode: { type: "string" },
+        slug: { type: "string" },
+        "max-concurrency": { type: "string" },
+        workspace: { type: "string" },
+        "reuse-idle": { type: "boolean" },
+        timeout: { type: "string" },
+        "temp-base": { type: "string" },
+      },
+      strict: true,
+    });
+    const result = await runFrontierExecutor({
+      cwd: values.cwd || process.cwd(),
+      parentIssueNumber: Number(values.parent),
+      repo: values.repo,
+      mode: values.mode || "feat",
+      slug: values.slug,
+      maxConcurrency: values["max-concurrency"] ? Number.parseInt(values["max-concurrency"], 10) : undefined,
+      workspaceId: values.workspace,
+      reuseIdle: Boolean(values["reuse-idle"]),
+      timeoutMs: values.timeout ? Number.parseInt(values.timeout, 10) : undefined,
+      ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
+      ...deps,
+    });
+    return { exitCode: result.ok ? 0 : 1, payload: result };
+  }
+
   return {
     exitCode: 1,
     payload: {
       ok: false,
       error: command
         ? `Unknown command: ${command}`
-        : "Missing command. Expected: preflight | jira | github | herdr-spawn | herdr-status | herdr-prompt | herdr-read | herdr-cleanup | grill",
+        : "Missing command. Expected: preflight | jira | github | herdr-spawn | herdr-status | herdr-prompt | herdr-read | herdr-cleanup | grill | worktree-branch | worktree-create | worktree-merge | worktree-cleanup | execute",
     },
   };
 }

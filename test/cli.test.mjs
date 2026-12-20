@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readdirSync } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readdirSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -167,6 +167,143 @@ describe("factory-cli entrypoint", () => {
       assert.equal(grillRes.payload.ok, true);
       assert.equal(grillRes.payload.status, "completed");
     } finally {
+      rmSync(tempBase, { recursive: true, force: true });
+    }
+  });
+
+  it("exposes worktree-branch, worktree-create, worktree-merge, worktree-cleanup, and execute returning structured JSON", async () => {
+    const repoDir = mkdtempSync(path.join(tmpdir(), "sf-cli-wt-"));
+    const tempBase = mkdtempSync(path.join(tmpdir(), "sf-cli-wt-base-"));
+    const git = (cwd, args) => execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true }).trim();
+
+    git(repoDir, ["init", "-b", "main"]);
+    git(repoDir, ["config", "user.name", "Factory Test"]);
+    git(repoDir, ["config", "user.email", "factory@example.com"]);
+    git(repoDir, ["config", "core.autocrlf", "false"]);
+    mkdirSync(path.join(repoDir, ".claude"), { recursive: true });
+    writeFileSync(
+      path.join(repoDir, ".claude", "factory.json"),
+      JSON.stringify({
+        jira: {
+          projectKey: "SF",
+          issueTypes: { parent: "Story", subTask: "Sub-task" },
+          statuses: { todo: "To Do", inProgress: "In Progress", inReview: "In Review", done: "Done", blocked: "Blocked" },
+        },
+        git: { defaultBranch: "main", branchPattern: "feat/<slug>" },
+        checks: { test: "node -e \"process.exit(0)\"", lint: "node -e \"process.exit(0)\"" },
+        maxConcurrency: 3,
+        maxReworkPasses: 2,
+      }),
+      "utf8"
+    );
+    writeFileSync(path.join(repoDir, "README.md"), "# Init\n", "utf8");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "chore: init"]);
+
+    try {
+      const branchRes = await runCliCommand([
+        "worktree-branch",
+        "--cwd",
+        repoDir,
+        "--mode",
+        "feat",
+        "--slug",
+        "cli-slice",
+        "--default-branch",
+        "main",
+      ]);
+      assert.equal(branchRes.exitCode, 0);
+      assert.equal(branchRes.payload.ok, true);
+      assert.equal(branchRes.payload.branch, "feat/cli-slice");
+
+      const createRes = await runCliCommand([
+        "worktree-create",
+        "--cwd",
+        repoDir,
+        "--target-branch",
+        "feat/cli-slice",
+        "--issue",
+        "55",
+        "--temp-base",
+        tempBase,
+      ]);
+      assert.equal(createRes.exitCode, 0);
+      assert.equal(createRes.payload.ok, true);
+      assert.equal(existsSync(createRes.payload.worktreePath), true);
+
+      writeFileSync(path.join(createRes.payload.worktreePath, "added.txt"), "ok\n", "utf8");
+
+      const mergeRes = await runCliCommand([
+        "worktree-merge",
+        "--cwd",
+        repoDir,
+        "--target-branch",
+        "feat/cli-slice",
+        "--worktree",
+        createRes.payload.worktreePath,
+        "--branch",
+        createRes.payload.branch,
+        "--title",
+        "feat: cli worktree",
+        "--issue",
+        "55",
+        "--jira-key",
+        "SF-55",
+      ]);
+      assert.equal(mergeRes.exitCode, 0);
+      assert.equal(mergeRes.payload.ok, true);
+      assert.match(mergeRes.payload.commitSha, /^[0-9a-f]{7,40}$/);
+
+      const cleanupRes = await runCliCommand([
+        "worktree-cleanup",
+        "--cwd",
+        repoDir,
+        "--worktree",
+        createRes.payload.worktreePath,
+        "--branch",
+        createRes.payload.branch,
+      ]);
+      assert.equal(cleanupRes.exitCode, 0);
+      assert.equal(cleanupRes.payload.ok, true);
+      assert.equal(existsSync(createRes.payload.worktreePath), false);
+
+      const execRes = await runCliCommand(
+        [
+          "execute",
+          "--cwd",
+          repoDir,
+          "--parent",
+          "1",
+          "--repo",
+          "Gefolgwar/software-factory",
+          "--mode",
+          "fix",
+          "--temp-base",
+          tempBase,
+        ],
+        {
+          env: {
+            ...process.env,
+            JIRA_BASE_URL: "https://jira.example.com",
+            JIRA_EMAIL: "bot@example.com",
+            JIRA_API_TOKEN: "secret",
+          },
+          exec: async (cmd, args) => {
+            if (cmd === "gh" && args[1] === "repos/Gefolgwar/software-factory/issues/1") {
+              return { exitCode: 0, stdout: JSON.stringify({ id: 1, number: 1, title: "Spec", state: "open", labels: [] }), stderr: "" };
+            }
+            if (cmd === "gh" && args[1] === "repos/Gefolgwar/software-factory/issues/1/sub_issues?per_page=100") {
+              return { exitCode: 0, stdout: JSON.stringify([]), stderr: "" };
+            }
+            throw new Error(`Unexpected exec: ${cmd} ${args.join(" ")}`);
+          },
+        }
+      );
+      assert.equal(execRes.exitCode, 0);
+      assert.equal(execRes.payload.ok, true);
+      assert.equal(execRes.payload.targetBranch, "feat/cli-slice");
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
       rmSync(tempBase, { recursive: true, force: true });
     }
   });
