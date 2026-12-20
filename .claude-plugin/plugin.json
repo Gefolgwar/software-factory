@@ -15,6 +15,14 @@
     "tdd"
   ],
   "skills": [
-    "./skills/factory"
+    "./skills/factory",
+    "./skills/grilling",
+    "./skills/to-spec",
+    "./skills/to-tickets",
+    "./skills/tdd",
+    "./skills/code-review",
+    "./skills/architecture",
+    "./skills/security",
+    "./skills/pr"
   ]
 }

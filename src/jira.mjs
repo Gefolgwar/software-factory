@@ -13,11 +13,10 @@ function requireEnv(env) {
 
 export function toAdfDocument(text) {
   const lines = String(text ?? "").split(/\r?\n/);
-  const paragraphs = lines.length > 0 ? lines : [""];
   return {
     type: "doc",
     version: 1,
-    content: paragraphs.map((line) => ({
+    content: lines.map((line) => ({
       type: "paragraph",
       content: line.length > 0 ? [{ type: "text", text: line }] : [],
     })),

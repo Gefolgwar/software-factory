@@ -1,31 +1,8 @@
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-
-function defaultExec(cmd, args, options = {}) {
-  return new Promise((resolve) => {
-    execFile(
-      cmd,
-      args,
-      {
-        cwd: options.cwd,
-        env: options.env,
-        windowsHide: true,
-        maxBuffer: 10 * 1024 * 1024,
-      },
-      (error, stdout, stderr) => {
-        if (error) {
-          const exitCode = typeof error.code === "number" ? error.code : 1;
-          resolve({ exitCode, stdout: stdout ?? "", stderr: stderr || error.message });
-          return;
-        }
-        resolve({ exitCode: 0, stdout: stdout ?? "", stderr: stderr ?? "" });
-      }
-    );
-  });
-}
+import { defaultExec } from "./shared.mjs";
 
 async function runGit(exec, cwd, args, env) {
   const res = await exec("git", args, { cwd, env });
@@ -119,10 +96,10 @@ export async function createTicketWorktree({
 
   const existing = await exec("git", ["rev-parse", "--verify", `refs/heads/${branch}`], { cwd, env });
   if (existing.exitCode === 0) {
-    await runGit(exec, cwd, ["worktree", "add", worktreePath, branch], env);
-  } else {
-    await runGit(exec, cwd, ["worktree", "add", "-b", branch, worktreePath, targetBranch], env);
+    await exec("git", ["worktree", "prune"], { cwd, env });
+    await runGit(exec, cwd, ["branch", "-D", branch], env);
   }
+  await runGit(exec, cwd, ["worktree", "add", "-b", branch, worktreePath, targetBranch], env);
 
   return {
     issueNumber: Number(issueNumber),

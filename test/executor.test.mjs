@@ -93,7 +93,7 @@ describe("parallel frontier executor", () => {
           stderr: "",
         };
       }
-      const blockerMatch = endpoint.match(/issues\/(\d+)\/dependencies\/blocked_by$/);
+      const blockerMatch = endpoint.match(/issues\/(\d+)\/dependencies\/blocked_by(?:\?|$)/);
       if (args[0] === "api" && blockerMatch) {
         const num = Number(blockerMatch[1]);
         const list = (blockedBy.get(num) || []).map((b) => ({ number: b, state: issues.get(b).state }));
@@ -261,7 +261,7 @@ describe("parallel frontier executor", () => {
       if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/2/sub_issues?per_page=100") {
         return { exitCode: 0, stdout: JSON.stringify([issues.get(20), issues.get(21)]), stderr: "" };
       }
-      if (args[0] === "api" && /dependencies\/blocked_by$/.test(endpoint)) {
+      if (args[0] === "api" && /dependencies\/blocked_by(?:\?|$)/.test(endpoint)) {
         return { exitCode: 0, stdout: JSON.stringify([]), stderr: "" };
       }
       const issueMatch = endpoint.match(/issues\/(\d+)$/);
@@ -337,15 +337,42 @@ describe("parallel frontier executor", () => {
       throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
     };
 
+    const deletedLabels = [];
+    const trackingGhExec = async (cmd, args, opts) => {
+      const endpoint = args[1] || "";
+      if (args[0] === "api" && /issues\/\d+\/labels\/in-progress$/.test(endpoint) && args.includes("DELETE")) {
+        const num = Number(endpoint.match(/issues\/(\d+)\/labels/)[1]);
+        deletedLabels.push(num);
+        const entry = issues.get(num);
+        if (entry) {
+          entry.labels = entry.labels.filter((l) => (typeof l === "string" ? l : l.name) !== "in-progress");
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ removed: "in-progress" }), stderr: "" };
+      }
+      return mockGhExec(cmd, args, opts);
+    };
+
+    const jiraBlockedTransitions = [];
     const mockFetch = async (url, init = {}) => {
       if (url.endsWith("/transitions") && (!init.method || init.method === "GET")) {
         return {
           ok: true,
           status: 200,
-          text: async () => JSON.stringify({ transitions: [{ id: "31", name: "Done", to: { name: "Done" } }] }),
+          text: async () => JSON.stringify({
+            transitions: [
+              { id: "21", name: "In Progress", to: { name: "In Progress" } },
+              { id: "31", name: "Done", to: { name: "Done" } },
+              { id: "41", name: "Blocked", to: { name: "Blocked" } },
+            ],
+          }),
         };
       }
       if (url.endsWith("/transitions") && init.method === "POST") {
+        const key = url.match(/\/issue\/([^/]+)\/transitions/)[1];
+        const transitionId = JSON.parse(init.body).transition.id;
+        if (transitionId === "41") {
+          jiraBlockedTransitions.push(key);
+        }
         return { ok: true, status: 204, text: async () => "" };
       }
       if (url.endsWith("/worklog") && init.method === "POST") {
@@ -372,7 +399,7 @@ describe("parallel frontier executor", () => {
         },
         fetch: mockFetch,
         exec: async (cmd, args, opts) => {
-          if (cmd === "gh") return mockGhExec(cmd, args, opts);
+          if (cmd === "gh") return trackingGhExec(cmd, args, opts);
           if (cmd === "herdr") return mockHerdrExec(cmd, args, opts);
           throw new Error(`Unexpected exec cmd: ${cmd}`);
         },
@@ -387,7 +414,148 @@ describe("parallel frontier executor", () => {
       assert.equal(result.failed[0].issueNumber, 21);
       assert.equal(issues.get(20).state, "closed");
       assert.equal(issues.get(21).state, "open");
+      assert.ok(deletedLabels.includes(20), "expected in-progress removed on closed ticket 20");
+      assert.ok(deletedLabels.includes(21), "expected in-progress removed on failed ticket 21");
+      assert.ok(jiraBlockedTransitions.includes("SF-21"), "expected Jira SF-21 transitioned to blocked on failure");
       assert.ok(promptCalls.some((c) => c.pane === "w9:p2" && c.arg === "/clear"));
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+      rmSync(tempBase, { recursive: true, force: true });
+    }
+  });
+
+  it("instructs implementers with worktree path + merge latest targetBranch tip, prefers explicit Jira: KEY, and runs checks on targetBranch after merge-back", async () => {
+    const repoDir = createTempProject({ defaultBranch: "main", maxConcurrency: 1 });
+    const tempBase = mkdtempSync(path.join(tmpdir(), "sf-exec-postmerge-"));
+    const capturedPrompts = [];
+    const checkCalls = [];
+
+    const issues = new Map([
+      [1, { id: 1001, number: 1, title: "Spec: Post-merge check", state: "open", labels: [{ name: "spec" }] }],
+      [10, { id: 1010, number: 10, title: "Replace UTF-8 parser", state: "open", labels: [{ name: "ready-for-agent" }], body: "Context mentions UTF-8\nJira: SF-99" }],
+    ]);
+
+    const mockGhExec = async (_cmd, args) => {
+      const endpoint = args[1] || "";
+      if (endpoint === "repos/Gefolgwar/software-factory/issues/1") {
+        return { exitCode: 0, stdout: JSON.stringify(issues.get(1)), stderr: "" };
+      }
+      if (endpoint === "repos/Gefolgwar/software-factory/issues/1/sub_issues?per_page=100") {
+        return { exitCode: 0, stdout: JSON.stringify([issues.get(10)]), stderr: "" };
+      }
+      if (/dependencies\/blocked_by/.test(endpoint)) {
+        return { exitCode: 0, stdout: JSON.stringify([]), stderr: "" };
+      }
+      if (/issues\/10$/.test(endpoint) && !args.includes("PATCH")) {
+        return { exitCode: 0, stdout: JSON.stringify(issues.get(10)), stderr: "" };
+      }
+      if (/issues\/10$/.test(endpoint) && args.includes("PATCH")) {
+        issues.get(10).state = "closed";
+        return { exitCode: 0, stdout: JSON.stringify({ number: 10, state: "closed", html_url: "https://example.com/10" }), stderr: "" };
+      }
+      if (/labels/.test(endpoint)) {
+        return { exitCode: 0, stdout: JSON.stringify([]), stderr: "" };
+      }
+      if (/comments/.test(endpoint)) {
+        return { exitCode: 0, stdout: JSON.stringify({ id: 1, html_url: "https://example.com/c" }), stderr: "" };
+      }
+      throw new Error(`Unexpected gh: ${args.join(" ")}`);
+    };
+
+    const paneWorktrees = new Map();
+    const mockHerdrExec = async (_cmd, args) => {
+      if (args[0] === "pane" && args[1] === "split") {
+        const cwdArg = args[args.indexOf("--cwd") + 1];
+        paneWorktrees.set("w1:p1", cwdArg);
+        return { exitCode: 0, stdout: JSON.stringify({ result: { pane: { pane_id: "w1:p1" } } }), stderr: "" };
+      }
+      if (args[0] === "agent" && args[1] === "start") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: "w1:p1" } } }), stderr: "" };
+      }
+      if (args[0] === "agent" && args[1] === "prompt") {
+        const match = args[3].match(/at ([^\s"]+)/);
+        if (match) capturedPrompts.push(readFileSync(match[1], "utf8"));
+        writeFileSync(path.join(paneWorktrees.get("w1:p1"), "parser.mjs"), "export const utf = 8;\n", "utf8");
+        return { exitCode: 0, stdout: JSON.stringify({ result: { status: "idle" } }), stderr: "" };
+      }
+      if (args[0] === "agent" && args[1] === "list") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { agents: [{ pane_id: "w1:p1", agent: "claude", agent_status: "idle" }] } }), stderr: "" };
+      }
+      if (args[0] === "agent" && args[1] === "get") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: "w1:p1", agent: "claude", agent_status: "idle" } } }), stderr: "" };
+      }
+      if (args[0] === "pane" && args[1] === "close") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { closed: true } }), stderr: "" };
+      }
+      throw new Error(`Unexpected herdr: ${args.join(" ")}`);
+    };
+
+    const mockFetch = async (url, init = {}) => {
+      if (url.includes("/issue/SF-99/transitions") && (!init.method || init.method === "GET")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ transitions: [{ id: "21", name: "In Progress", to: { name: "In Progress" } }, { id: "31", name: "Done", to: { name: "Done" } }] }) };
+      }
+      if (url.includes("/issue/SF-99/")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ id: "wl-1" }) };
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    // Update factory.json to run a check script that appends process.cwd() to a log file in tempBase
+    const cwdLogFile = path.join(tempBase, "check-cwds.log");
+    const checkScript = path.join(tempBase, "log-cwd.mjs");
+    writeFileSync(
+      checkScript,
+      `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(cwdLogFile)}, process.cwd() + "\\n");\n`,
+      "utf8"
+    );
+    const markerCmd = `node "${checkScript}"`;
+    writeFileSync(
+      path.join(repoDir, ".claude", "factory.json"),
+      JSON.stringify({
+        jira: {
+          projectKey: "SF",
+          issueTypes: { parent: "Story", subTask: "Sub-task" },
+          statuses: { todo: "To Do", inProgress: "In Progress", inReview: "In Review", done: "Done", blocked: "Blocked" },
+        },
+        git: { defaultBranch: "main", branchPattern: "feat/<slug>" },
+        checks: { test: markerCmd, lint: markerCmd },
+        maxConcurrency: 1,
+        maxReworkPasses: 2,
+      }),
+      "utf8"
+    );
+    git(repoDir, ["add", ".claude/factory.json"]);
+    git(repoDir, ["commit", "-m", "chore: update checks"]);
+
+    try {
+      const result = await runFrontierExecutor({
+        cwd: repoDir,
+        parentIssueNumber: 1,
+        repo: "Gefolgwar/software-factory",
+        mode: "feat",
+        slug: "post-merge",
+        tempBase,
+        pollIntervalMs: 1,
+        env: {
+          ...process.env,
+          JIRA_BASE_URL: "https://jira.example.com",
+          JIRA_EMAIL: "bot@example.com",
+          JIRA_API_TOKEN: "secret",
+        },
+        fetch: mockFetch,
+        exec: async (cmd, args, opts) => {
+          if (cmd === "gh") return mockGhExec(cmd, args, opts);
+          if (cmd === "herdr") return mockHerdrExec(cmd, args, opts);
+          throw new Error(`Unexpected exec: ${cmd}`);
+        },
+      });
+
+      assert.equal(result.ok, true, `Expected ok, failed: ${JSON.stringify(result.failed)}`);
+      const loggedCwds = readFileSync(cwdLogFile, "utf8").trim().split(/\r?\n/);
+      assert.equal(result.completed[0].jiraKey, "SF-99");
+      assert.match(capturedPrompts[0], /git merge feat\/post-merge/);
+      assert.match(capturedPrompts[0], /sf-exec-postmerge/);
+      assert.ok(loggedCwds.some((c) => path.resolve(c) === path.resolve(repoDir)), "expected post-merge checks on targetBranch repoDir");
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
       rmSync(tempBase, { recursive: true, force: true });

@@ -1,11 +1,14 @@
-import { exec as shellExec } from "node:child_process";
-import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { validateFactoryConfig } from "./config.mjs";
 import { createGitHubClient } from "./github.mjs";
 import { createJiraClient } from "./jira.mjs";
 import { createHerdrCoordinator } from "./herdr.mjs";
+import {
+  defaultExec,
+  extractJiraKey,
+  loadConfig,
+  runConfiguredChecks,
+} from "./shared.mjs";
 import {
   cleanupTicketWorktree,
   createTicketWorktree,
@@ -13,64 +16,19 @@ import {
   resolveTargetBranch,
 } from "./worktree.mjs";
 
-function runShellCheck(command, cwd, env) {
-  return new Promise((resolve) => {
-    shellExec(command, { cwd, env, windowsHide: true, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) {
-        resolve({
-          ok: false,
-          command,
-          exitCode: typeof err.code === "number" ? err.code : 1,
-          output: (stderr || stdout || err.message).trim(),
-        });
-        return;
-      }
-      resolve({ ok: true, command, exitCode: 0, output: (stdout || "").trim() });
-    });
-  });
-}
-
-async function runConfiguredChecks(checks, cwd, env) {
-  const commands = [checks.test, checks.lint, checks.typecheck].filter(Boolean);
-  const results = [];
-  for (const command of commands) {
-    const res = await runShellCheck(command, cwd, env);
-    results.push(res);
-    if (!res.ok) {
-      return { ok: false, results };
-    }
-  }
-  return { ok: true, results };
-}
-
-function extractJiraKey(issue) {
-  const text = `${issue.title || ""}\n${issue.body || ""}`;
-  const match = text.match(/\b([A-Z][A-Z0-9_]+-\d+)\b/);
-  return match ? match[1] : null;
-}
-
-function buildImplementerPrompt(issue, targetBranch, checks) {
+function buildImplementerPrompt(issue, targetBranch, worktreePath, checks) {
   return [
     `Implement Ticket #${issue.number}: ${issue.title}`,
     "",
     "Instructions:",
     "- Follow /tdd (red -> green vertical slices) and docs/contribution.md.",
-    `- Target branch is \`${targetBranch}\`. Work only inside this isolated worktree.`,
+    `- Worktree Path: \`${worktreePath}\`. Work strictly inside this isolated worktree directory.`,
+    `- Target branch is \`${targetBranch}\`. Before running final checks, merge the latest \`${targetBranch}\` tip into your worktree branch (\`git merge ${targetBranch}\`) so integrated changes are verified.`,
     "- Do NOT write factory Markdown, HTML reports, or scan directories inside the repo.",
     `- Before finishing, ensure checks pass: test (\`${checks.test}\`), lint (\`${checks.lint}\`).`,
     "",
     issue.body || "",
   ].join("\n");
-}
-
-async function loadConfig(cwd) {
-  const raw = JSON.parse(await readFile(path.join(cwd, ".claude", "factory.json"), "utf8"));
-  const validation = validateFactoryConfig(raw);
-  if (!validation.valid) {
-    const msg = validation.errors.map((e) => `${e.field}: ${e.message}`).join("; ");
-    throw new Error(`Invalid .claude/factory.json: ${msg}`);
-  }
-  return validation.config;
 }
 
 export async function runFrontierExecutor({
@@ -79,7 +37,6 @@ export async function runFrontierExecutor({
   repo,
   mode = "feat",
   slug,
-  jiraKeyMap = {},
   maxConcurrency,
   workspaceId,
   reuseIdle = false,
@@ -97,6 +54,7 @@ export async function runFrontierExecutor({
 
   const config = await loadConfig(cwd);
   const concurrencyCap = maxConcurrency ?? config.maxConcurrency ?? 3;
+  const resolvedGitExec = gitExec || defaultExec;
 
   const gh = createGitHubClient({ repo, cwd, env, ...(exec ? { exec } : {}) });
   const jira = createJiraClient({ env, config, fetch: fetchFn });
@@ -132,7 +90,7 @@ export async function runFrontierExecutor({
 
   async function processTicket(issue) {
     const fullIssue = await gh.getIssue(issue.number);
-    const jiraKey = jiraKeyMap[issue.number] || extractJiraKey(fullIssue);
+    const jiraKey = extractJiraKey(fullIssue);
     let wt = null;
     let pane = null;
 
@@ -162,7 +120,7 @@ export async function runFrontierExecutor({
         inFlight.get(issue.number).paneId = pane.paneId;
       }
 
-      const prompt = buildImplementerPrompt(fullIssue, targetBranch, config.checks);
+      const prompt = buildImplementerPrompt(fullIssue, targetBranch, wt.worktreePath, config.checks);
       await coordinator.sendPrompt(pane.paneId, prompt, { wait: true, timeoutMs });
       const waitRes = await coordinator.waitForCompletion(pane.paneId, { timeoutMs });
       if (!waitRes.ok) {
@@ -175,8 +133,11 @@ export async function runFrontierExecutor({
         throw new Error(`Verification failed (${failedCheck.command}): ${failedCheck.output}`);
       }
 
-      const merged = await enqueueMerge(() =>
-        mergeTicketWorktree({
+      const merged = await enqueueMerge(async () => {
+        const preMergeRes = await resolvedGitExec("git", ["rev-parse", targetBranch], { cwd, env });
+        const preMergeSha = preMergeRes.exitCode === 0 ? preMergeRes.stdout.trim() : null;
+
+        const mergeRes = await mergeTicketWorktree({
           cwd,
           targetBranch,
           worktreePath: wt.worktreePath,
@@ -186,8 +147,26 @@ export async function runFrontierExecutor({
           jiraKey,
           ...(gitExec ? { exec: gitExec } : {}),
           env,
-        })
-      );
+        });
+        if (!mergeRes.ok) {
+          return mergeRes;
+        }
+
+        const postMergeChecks = await runConfiguredChecks(config.checks, cwd, env);
+        if (!postMergeChecks.ok) {
+          if (preMergeSha) {
+            await resolvedGitExec("git", ["reset", "--hard", preMergeSha], { cwd, env });
+          }
+          const failedCheck = postMergeChecks.results.find((r) => !r.ok);
+          return {
+            ok: false,
+            conflict: false,
+            error: `Post-merge verification failed (${failedCheck.command}): ${failedCheck.output}`,
+          };
+        }
+
+        return { ...mergeRes, postMergeChecks };
+      });
 
       if (!merged.ok) {
         throw new Error(
@@ -197,7 +176,9 @@ export async function runFrontierExecutor({
         );
       }
 
-      const checkSummary = checkRes.results.map((r) => `\`${r.command}\` (exit 0)`).join(", ");
+      const checkSummary = merged.postMergeChecks.results
+        .map((r) => `\`${r.command}\` (exit 0)`)
+        .join(", ");
       const commentBody = [
         `Integrated commit ${merged.commitSha} into \`${targetBranch}\`.`,
         `Verification: ${checkSummary}`,
@@ -206,6 +187,7 @@ export async function runFrontierExecutor({
         .filter(Boolean)
         .join("\n");
 
+      await gh.removeLabel(issue.number, "in-progress").catch(() => {});
       await gh.closeIssue(issue.number, { comment: commentBody });
 
       if (jiraKey) {
@@ -221,8 +203,15 @@ export async function runFrontierExecutor({
         jiraKey,
         commitSha: merged.commitSha,
         targetBranch,
+        verification: checkSummary,
       });
     } catch (err) {
+      await gh.removeLabel(issue.number, "in-progress").catch(() => {});
+      await gh.addLabels(issue.number, ["ready-for-human"]).catch(() => {});
+      await gh.addComment(issue.number, `Execution failed: ${err.message}`).catch(() => {});
+      if (jiraKey) {
+        await jira.transitionIssue(jiraKey, "blocked").catch(() => {});
+      }
       failed.push({
         issueNumber: issue.number,
         jiraKey,

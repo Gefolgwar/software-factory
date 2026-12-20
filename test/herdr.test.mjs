@@ -219,6 +219,84 @@ describe("herdr coordinator", () => {
     }
   });
 
+  it("creates tempDir lazily when missing, matches cwd on reuseIdle (or locks worktree path), and ignores idle panes with mismatched cwd", async () => {
+    const tempParent = mkdtempSync(path.join(tmpdir(), "sf-herdr-mkdir-"));
+    const nestedTemp = path.join(tempParent, "nested", "prompts");
+    const calls = [];
+    const mockExec = async (cmd, args) => {
+      calls.push({ cmd, args });
+      if (cmd === "herdr" && args[0] === "pane" && args[1] === "list") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            result: {
+              panes: [
+                { pane_id: "w3:wrong", workspace_id: "w3", agent: "claude", agent_status: "idle", focused: false, cwd: "/other/repo" },
+                { pane_id: "w3:match", workspace_id: "w3", agent: "claude", agent_status: "idle", focused: false, cwd: "/target/wt" },
+              ],
+            },
+          }),
+          stderr: "",
+        };
+      }
+      if (cmd === "herdr" && args[0] === "pane" && args[1] === "split") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { pane: { pane_id: "w3:fresh" } } }), stderr: "" };
+      }
+      if (cmd === "herdr" && args[0] === "agent" && args[1] === "start") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: "w3:fresh" } } }), stderr: "" };
+      }
+      if (cmd === "herdr" && args[0] === "agent" && args[1] === "prompt") {
+        if (args[3].includes("Write your complete response")) {
+          const match = args[3].match(/to ([^\s"]+)/i);
+          writeFileSync(match[1], "FALLBACK_OK", "utf8");
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ result: { status: "idle" } }), stderr: "" };
+      }
+      if (cmd === "herdr" && args[0] === "agent" && args[1] === "read") {
+        return { exitCode: 0, stdout: "no marker here", stderr: "" };
+      }
+      if (cmd === "herdr" && args[0] === "pane" && args[1] === "close") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { closed: true } }), stderr: "" };
+      }
+      throw new Error(`Unexpected command: ${cmd} ${args.join(" ")}`);
+    };
+
+    try {
+      const coordinator = createHerdrCoordinator({ exec: mockExec, tempDir: nestedTemp });
+      // sendPrompt into non-existent nestedTemp must succeed without ENOENT
+      await coordinator.sendPrompt("w3:match", "hello world");
+      assert.equal(existsSync(nestedTemp), true);
+
+      // readOutput fallback into non-existent nestedTemp subdirectory must succeed
+      const nestedFallback = path.join(tempParent, "nested2", "out");
+      const fallbackCoord = createHerdrCoordinator({ exec: mockExec, tempDir: nestedFallback });
+      const readRes = await fallbackCoord.readOutput("w3:match", { fallbackIfMissing: "FALLBACK_OK" });
+      assert.equal(readRes.source, "temp-file");
+      assert.equal(existsSync(nestedFallback), true);
+
+      // reuseIdle with matching cwd reuses w3:match
+      const reused = await coordinator.acquireClaudePane({
+        cwd: "/target/wt",
+        workspaceId: "w3",
+        reuseIdle: true,
+      });
+      assert.equal(reused.paneId, "w3:match");
+      assert.equal(reused.reused, true);
+
+      // reuseIdle with unmatched cwd does NOT reuse w3:wrong; spawns fresh pane instead
+      const spawned = await coordinator.acquireClaudePane({
+        cwd: "/brand/new/wt",
+        workspaceId: "w3",
+        reuseIdle: true,
+      });
+      assert.equal(spawned.paneId, "w3:fresh");
+      assert.equal(spawned.reused, false);
+      await coordinator.cleanup();
+    } finally {
+      rmSync(tempParent, { recursive: true, force: true });
+    }
+  });
+
   it("handles blocked UI state and timeout during waitForCompletion without falsely declaring done", async () => {
     let pollCount = 0;
     const mockExec = async (cmd, args) => {

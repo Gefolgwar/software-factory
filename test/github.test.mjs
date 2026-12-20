@@ -166,7 +166,7 @@ describe("GitHub Issues & native sub-issue/dependency adapter", () => {
         };
       }
 
-      if (args[0] === "api" && args[1] === "repos/Gefolgwar/software-factory/issues/3/dependencies/blocked_by") {
+      if (args[0] === "api" && args[1] === "repos/Gefolgwar/software-factory/issues/3/dependencies/blocked_by?per_page=100") {
         return {
           exitCode: 0,
           stdout: JSON.stringify([{ number: 2, state: "closed" }]),
@@ -174,7 +174,7 @@ describe("GitHub Issues & native sub-issue/dependency adapter", () => {
         };
       }
 
-      if (args[0] === "api" && args[1] === "repos/Gefolgwar/software-factory/issues/4/dependencies/blocked_by") {
+      if (args[0] === "api" && args[1] === "repos/Gefolgwar/software-factory/issues/4/dependencies/blocked_by?per_page=100") {
         return {
           exitCode: 0,
           stdout: JSON.stringify([{ number: 3, state: "open" }]),
@@ -182,7 +182,7 @@ describe("GitHub Issues & native sub-issue/dependency adapter", () => {
         };
       }
 
-      if (args[0] === "api" && args[1] === "repos/Gefolgwar/software-factory/issues/5/dependencies/blocked_by") {
+      if (args[0] === "api" && args[1] === "repos/Gefolgwar/software-factory/issues/5/dependencies/blocked_by?per_page=100") {
         return {
           exitCode: 0,
           stdout: JSON.stringify([{ number: 2, state: "closed" }]),
@@ -242,5 +242,54 @@ describe("GitHub Issues & native sub-issue/dependency adapter", () => {
     const closed = await gh.closeIssue(3, { comment: "Closing verified slice" });
     assert.equal(closed.state, "closed");
     assert.equal(closed.number, 3);
+  });
+
+  it("paginates listSubIssues, listBlockedBy, and listComments with per_page=100 and supports updateIssue", async () => {
+    const page1Subs = Array.from({ length: 100 }, (_, i) => ({
+      id: 1000 + i,
+      number: 10 + i,
+      title: `Sub ${i}`,
+      state: "closed",
+      labels: [],
+    }));
+    const page2Subs = [{ id: 1100, number: 110, title: "Sub 100", state: "open", labels: [] }];
+    const patchedBodies = [];
+
+    const mockExec = async (_cmd, args, opts) => {
+      const endpoint = args[1] || "";
+      if (endpoint === "repos/Gefolgwar/software-factory/issues/1/sub_issues?per_page=100") {
+        return { exitCode: 0, stdout: JSON.stringify(page1Subs), stderr: "" };
+      }
+      if (endpoint === "repos/Gefolgwar/software-factory/issues/1/sub_issues?per_page=100&page=2") {
+        return { exitCode: 0, stdout: JSON.stringify(page2Subs), stderr: "" };
+      }
+      if (endpoint === "repos/Gefolgwar/software-factory/issues/10/dependencies/blocked_by?per_page=100") {
+        return { exitCode: 0, stdout: JSON.stringify([{ number: 2, state: "open" }]), stderr: "" };
+      }
+      if (endpoint === "repos/Gefolgwar/software-factory/issues/10/comments?per_page=100") {
+        return { exitCode: 0, stdout: JSON.stringify([{ id: 1, body: "Jira: SF-10" }]), stderr: "" };
+      }
+      if (endpoint === "repos/Gefolgwar/software-factory/issues/10" && args.includes("PATCH")) {
+        const body = JSON.parse(opts.input);
+        patchedBodies.push(body);
+        return { exitCode: 0, stdout: JSON.stringify({ number: 10, body: body.body, html_url: "https://example.com/10" }), stderr: "" };
+      }
+      throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+    };
+
+    const gh = createGitHubClient({ repo: "Gefolgwar/software-factory", exec: mockExec });
+    const subs = await gh.listSubIssues(1);
+    assert.equal(subs.length, 101);
+    assert.equal(subs[100].number, 110);
+
+    const blockers = await gh.listBlockedBy(10);
+    assert.equal(blockers.length, 1);
+
+    const comments = await gh.listComments(10);
+    assert.equal(comments.length, 1);
+
+    const updated = await gh.updateIssue(10, { body: "Updated\nJira: SF-10" });
+    assert.equal(updated.number, 10);
+    assert.equal(patchedBodies[0].body, "Updated\nJira: SF-10");
   });
 });

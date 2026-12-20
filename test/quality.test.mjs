@@ -415,4 +415,111 @@ describe("3-stage headless quality loop", () => {
       rmSync(tempBase, { recursive: true, force: true });
     }
   });
+
+  it("handles fix-mode multi-commit ranges, avoids silent diff truncation loss, matches JSON markers accurately, and respects initialTotalPasses", async () => {
+    const repoDir = createQualityRepo({ defaultBranch: "main", maxReworkPasses: 2 });
+    const tempBase = mkdtempSync(path.join(tmpdir(), "sf-qual-multi-"));
+    // Switch to main and create 2 commits directly on main (fix mode on defaultBranch)
+    git(repoDir, ["checkout", "main"]);
+    writeFileSync(path.join(repoDir, "src", "fix1.mjs"), "export const fix1 = 1;\n", "utf8");
+    git(repoDir, ["add", "src/fix1.mjs"]);
+    git(repoDir, ["commit", "-m", "fix: slice 1 (#10, SF-10)"]);
+    const largeContent = "// " + "x".repeat(26_000) + "\nexport const fix2 = 2;\n";
+    writeFileSync(path.join(repoDir, "src", "fix2.mjs"), largeContent, "utf8");
+    git(repoDir, ["add", "src/fix2.mjs"]);
+    git(repoDir, ["commit", "-m", "fix: slice 2 (#11, SF-11)"]);
+
+    const capturedPrompts = [];
+    let fallbackTriggered = false;
+    let paneSeq = 1;
+
+    const mockExec = async (cmd, args) => {
+      if (cmd === "gh") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ id: 1, number: 1, title: "Spec: Fix mode multi", body: "Fix two bugs", state: "open", labels: [] }),
+          stderr: "",
+        };
+      }
+      if (cmd === "herdr") {
+        if (args[0] === "pane" && args[1] === "split") {
+          return { exitCode: 0, stdout: JSON.stringify({ result: { pane: { pane_id: `w1:m${paneSeq++}` } } }), stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "start") {
+          return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: args[args.indexOf("--pane") + 1] } } }), stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "prompt") {
+          const instr = args[3] || "";
+          if (instr.includes("Write your complete response")) {
+            fallbackTriggered = true;
+            const match = instr.match(/to ([^\s"]+)/i);
+            writeFileSync(match[1], JSON.stringify({ standards: [], spec: [], summary: "Fallback clean" }), "utf8");
+          } else {
+            const match = instr.match(/at ([^\s"]+)/);
+            if (match) capturedPrompts.push(readFileSync(match[1], "utf8"));
+          }
+          return { exitCode: 0, stdout: JSON.stringify({ result: { status: "idle" } }), stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "list") {
+          const agents = [1, 2, 3].map((i) => ({ pane_id: `w1:m${i}`, agent: "claude", agent_status: "idle" }));
+          return { exitCode: 0, stdout: JSON.stringify({ result: { agents } }), stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "get") {
+          return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: args[2], agent: "claude", agent_status: "idle" } } }), stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "read") {
+          if (args[2] === "w1:m1") {
+            // Contains '{' in prose/code, but NO JSON payload marker -> must trigger fallback!
+            return { exitCode: 0, stdout: "Checking function foo() { return 1; } ...", stderr: "" };
+          }
+          return { exitCode: 0, stdout: JSON.stringify({ findings: [{ title: "Need check", severity: "low", description: "detail" }], summary: "1 finding" }), stderr: "" };
+        }
+        if (args[0] === "pane" && args[1] === "close") {
+          return { exitCode: 0, stdout: JSON.stringify({ result: { closed: true } }), stderr: "" };
+        }
+      }
+      throw new Error(`Unexpected exec: ${cmd} ${args.join(" ")}`);
+    };
+
+    try {
+      const res = await runQualityLoop({
+        cwd: repoDir,
+        parentIssueNumber: 1,
+        jiraParentKey: "SF-1",
+        repo: "Gefolgwar/software-factory",
+        targetBranch: "main",
+        baseBranch: "main",
+        initialTotalPasses: 3,
+        maxTotalPasses: 3,
+        ticketNumbers: [10, 11],
+        tempBase,
+        pollIntervalMs: 1,
+        exec: mockExec,
+        findingsRunner: async (opts) => {
+          // initialTotalPasses=3 + 1 => totalPasses=4 > maxTotalPasses=3 -> escalated immediately
+          assert.equal(opts.totalPasses, 4);
+          return {
+            ok: false,
+            escalated: true,
+            stage: opts.stage,
+            stageLabel: `factory:${opts.stage}`,
+            resolved: [],
+            escalatedFindings: [{ issueNumber: 99, reason: "Rework cap exceeded" }],
+          };
+        },
+      });
+
+      assert.equal(res.ok, false);
+      assert.equal(res.escalated, true);
+      assert.equal(fallbackTriggered, true, "stray '{' must not suppress temp-file fallback");
+      // Fix-mode multi-commit range must include BOTH fix1.mjs and fix2.mjs
+      assert.match(capturedPrompts[0], /src\/fix1\.mjs/);
+      assert.match(capturedPrompts[0], /src\/fix2\.mjs/);
+      // Must NOT silently truncate past 24KB without notice
+      assert.match(capturedPrompts[0], /export const fix2 = 2;|DIFF TRUNCATED/i);
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+      rmSync(tempBase, { recursive: true, force: true });
+    }
+  });
 });

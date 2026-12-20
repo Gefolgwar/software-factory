@@ -1,20 +1,7 @@
 import { readFile } from "node:fs/promises";
-import { execFile } from "node:child_process";
 import path from "node:path";
 import { validateFactoryConfig } from "./config.mjs";
-
-function defaultExec(cmd, args, options = {}) {
-  return new Promise((resolve) => {
-    execFile(cmd, args, { cwd: options.cwd, env: options.env, windowsHide: true }, (error, stdout, stderr) => {
-      if (error) {
-        const exitCode = typeof error.code === "number" ? error.code : 1;
-        resolve({ exitCode, stdout: stdout ?? "", stderr: stderr || error.message });
-        return;
-      }
-      resolve({ exitCode: 0, stdout: stdout ?? "", stderr: stderr ?? "" });
-    });
-  });
-}
+import { defaultExec } from "./shared.mjs";
 
 function checkHerdr(env) {
   if (env.HERDR_ENV === "1") {

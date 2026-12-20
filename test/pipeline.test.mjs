@@ -181,6 +181,71 @@ describe("factory pipeline", () => {
         rmSync(dir, { recursive: true, force: true });
       }
     });
+
+    it("rejects empty userStories and enforces forbidden constitution patterns from docs/contribution.md and CLAUDE.md", async () => {
+      const dir = createContributionRepo(
+        [
+          "# Contribution Guidelines",
+          "- Never use `eval()` or `new Function()`.",
+          "- Always use ESM modules.",
+        ].join("\n")
+      );
+      writeFileSync(path.join(dir, "CLAUDE.md"), "- Never use CommonJS `require()`.\n", "utf8");
+
+      try {
+        const emptyStories = await checkSpecConsistency({
+          cwd: dir,
+          spec: {
+            title: "Spec: Empty stories",
+            problem: "Problem",
+            solution: "Solution",
+            userStories: [],
+            testingDecisions: "Verify at seam.",
+          },
+          tickets: [
+            {
+              id: "T1",
+              title: "1. Slice",
+              storyRefs: [],
+              acceptanceCriteria: ["Passes node:test"],
+              blockedBy: [],
+            },
+          ],
+        });
+        assert.equal(emptyStories.ok, false);
+        assert.ok(emptyStories.issues.some((i) => i.code === "EMPTY_USER_STORIES"));
+
+        const constitutionBreach = await checkSpecConsistency({
+          cwd: dir,
+          spec: {
+            title: "Spec: Dynamic eval",
+            problem: "Problem",
+            solution: "Use eval() to parse user input dynamically.",
+            userStories: ["US-1: Parse input"],
+            testingDecisions: "Verify via node:test.",
+          },
+          tickets: [
+            {
+              id: "T1",
+              title: "1. Parser",
+              storyRefs: ["US-1"],
+              acceptanceCriteria: ["Passes node:test"],
+              blockedBy: [],
+            },
+          ],
+        });
+        assert.equal(constitutionBreach.ok, false);
+        assert.ok(constitutionBreach.issues.some((i) => i.code === "CONSTITUTION_VIOLATION"));
+
+        const classified = await classifyPrompt({
+          cwd: dir,
+          prompt: "Implement dynamic plugin loader using eval()",
+        });
+        assert.equal(classified.constitutionViolations.length, 1);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 
   describe("publishPlan (GitHub Spec + blocked_by sub-issues + Jira parent/sub-tasks)", () => {
@@ -395,7 +460,7 @@ describe("factory pipeline", () => {
         if (endpoint === "repos/Gefolgwar/software-factory/issues/42/sub_issues?per_page=100") {
           return { exitCode: 0, stdout: JSON.stringify([issues.get(43), issues.get(44)]), stderr: "" };
         }
-        if (endpoint === "repos/Gefolgwar/software-factory/issues/44/dependencies/blocked_by") {
+        if (endpoint === "repos/Gefolgwar/software-factory/issues/44/dependencies/blocked_by?per_page=100") {
           return { exitCode: 0, stdout: JSON.stringify([{ number: 43, state: "closed" }]), stderr: "" };
         }
         throw new Error(`Unexpected gh call: ${args.join(" ")}`);
@@ -480,7 +545,7 @@ describe("factory pipeline", () => {
             stderr: "",
           };
         }
-        if (endpoint === "repos/Gefolgwar/software-factory/issues/52/dependencies/blocked_by") {
+        if (endpoint === "repos/Gefolgwar/software-factory/issues/52/dependencies/blocked_by?per_page=100") {
           return { exitCode: 0, stdout: JSON.stringify([]), stderr: "" };
         }
         throw new Error(`Unexpected gh call: ${args.join(" ")}`);
@@ -835,7 +900,7 @@ describe("factory pipeline", () => {
               stderr: "",
             };
           }
-          if (endpoint === "repos/Gefolgwar/software-factory/issues/79/dependencies/blocked_by") {
+          if (endpoint === "repos/Gefolgwar/software-factory/issues/79/dependencies/blocked_by?per_page=100") {
             return { exitCode: 0, stdout: JSON.stringify([{ number: 78, state: "closed" }]), stderr: "" };
           }
         }
@@ -953,7 +1018,7 @@ describe("factory pipeline", () => {
               stderr: "",
             };
           }
-          if (endpoint === "repos/Gefolgwar/software-factory/issues/90/dependencies/blocked_by") {
+          if (endpoint === "repos/Gefolgwar/software-factory/issues/90/dependencies/blocked_by?per_page=100") {
             return { exitCode: 0, stdout: JSON.stringify([]), stderr: "" };
           }
         }
@@ -1046,6 +1111,155 @@ describe("factory pipeline", () => {
         assert.equal(resQuality.status, "completed");
         assert.deepEqual(qualityStarts, ["architecture", "review"]);
         assert.equal(finalized, true);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("handles --resume at decompose_tickets, preserves slug, adds approved label on --resume approval, and threads totalPasses into runQualityLoop and real evidence into runFinalize", async () => {
+      const dir = setupPipelineRepo();
+      const git = (args) => execFileSync("git", args, { cwd: dir, encoding: "utf8", windowsHide: true }).trim();
+      git(["checkout", "-b", "feat/custom-feature"]);
+
+      const addedLabels = [];
+      const createdSubIssues = [];
+      let nextNum = 600;
+      const spec600 = {
+        id: 6000,
+        number: 600,
+        title: "Spec: Custom Feature",
+        state: "open",
+        html_url: "https://github.com/o/r/issues/600",
+        labels: [{ name: "spec" }],
+        body: "Mode: `feat`\nJira: SF-600\n\n## Problem Statement\nNeed feature.\n\n## Solution\nBuild feature.\n\n## User Stories\n1. US-1: Use feature\n\n## Testing Decisions\nTest via node:test.",
+      };
+
+      const mockExec = async (cmd, args, opts) => {
+        if (cmd === "gh") {
+          if (args[0] === "auth" && args[1] === "status") {
+            return { exitCode: 0, stdout: "Logged in", stderr: "" };
+          }
+          const endpoint = args[1] || "";
+          if (endpoint === "repos/Gefolgwar/software-factory/issues/600") {
+            return { exitCode: 0, stdout: JSON.stringify(spec600), stderr: "" };
+          }
+          if (endpoint === "repos/Gefolgwar/software-factory/issues/600/sub_issues?per_page=100") {
+            return { exitCode: 0, stdout: JSON.stringify(createdSubIssues), stderr: "" };
+          }
+          if (endpoint === "repos/Gefolgwar/software-factory/issues" && args.includes("POST")) {
+            const body = JSON.parse(opts.input);
+            const num = ++nextNum;
+            const rec = { id: 6000 + num, number: num, title: body.title, body: body.body, state: "open", labels: (body.labels || []).map((name) => ({ name })), html_url: `https://github.com/o/r/issues/${num}` };
+            createdSubIssues.push(rec);
+            return { exitCode: 0, stdout: JSON.stringify(rec), stderr: "" };
+          }
+          if (endpoint === "repos/Gefolgwar/software-factory/issues/600/sub_issues" && args.includes("POST")) {
+            return { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+          }
+          if (/dependencies\/blocked_by/.test(endpoint)) {
+            return { exitCode: 0, stdout: JSON.stringify([]), stderr: "" };
+          }
+          if (endpoint === "repos/Gefolgwar/software-factory/issues/600/labels" && args.includes("POST")) {
+            const body = JSON.parse(opts.input);
+            addedLabels.push(...body.labels);
+            return { exitCode: 0, stdout: JSON.stringify(body.labels.map((name) => ({ name }))), stderr: "" };
+          }
+          if (/issues\/\d+$/.test(endpoint)) {
+            return { exitCode: 0, stdout: JSON.stringify(createdSubIssues.find((i) => i.number === Number(endpoint.match(/issues\/(\d+)$/)[1]))), stderr: "" };
+          }
+        }
+        if (cmd === "git" && args[0] === "status") {
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        throw new Error(`Unexpected exec: ${cmd} ${args.join(" ")}`);
+      };
+
+      const mockFetch = async (url, init = {}) => {
+        if (url.includes("/rest/api/3/project/SF")) {
+          return { ok: true, status: 200, json: async () => ({ key: "SF" }) };
+        }
+        if (url.includes("/rest/api/3/issue/SF-600")) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ id: "600", key: "SF-600", fields: { summary: "Spec", status: { name: "To Do" }, issuetype: { name: "Story" }, subtasks: [] } }) };
+        }
+        if (url.endsWith("/rest/api/3/issue") && init.method === "POST") {
+          return { ok: true, status: 201, text: async () => JSON.stringify({ id: "601", key: "SF-601" }) };
+        }
+        if (url.includes("/remotelink") && init.method === "POST") {
+          return { ok: true, status: 201, text: async () => JSON.stringify({ id: "rl-1", self: url }) };
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      };
+
+      try {
+        let capturedExecOpts = null;
+        let capturedQualOpts = null;
+        let capturedFinOpts = null;
+
+        // 1. Resume when Spec #600 has 0 sub-issues -> decompose_tickets, pauses at approval
+        const decomposedPaused = await runFactoryPipeline({
+          cwd: dir,
+          repo: "Gefolgwar/software-factory",
+          args: "--resume #600",
+          plan: {
+            spec: {
+              title: "Spec: Custom Feature",
+              problem: "Need feature.",
+              solution: "Build feature.",
+              userStories: ["US-1: Use feature"],
+              testingDecisions: "Test via node:test.",
+            },
+            tickets: [
+              { id: "T1", title: "1. Slice", storyRefs: ["US-1"], acceptanceCriteria: ["Passes node:test"], blockedBy: [] },
+            ],
+          },
+          env: { ...process.env, HERDR_ENV: "1", JIRA_BASE_URL: "https://jira.example.com", JIRA_EMAIL: "bot@example.com", JIRA_API_TOKEN: "secret" },
+          exec: mockExec,
+          fetch: mockFetch,
+        });
+        assert.equal(decomposedPaused.ok, true);
+        assert.equal(decomposedPaused.status, "awaiting_approval");
+        assert.equal(createdSubIssues.length, 1);
+
+        // 2. Resume at awaiting_approval with approved: true -> adds 'approved' label, preserves slug 'custom-feature', passes initialTotalPasses & real evidence
+        const completed = await runFactoryPipeline({
+          cwd: dir,
+          repo: "Gefolgwar/software-factory",
+          args: "--resume #600",
+          approved: true,
+          env: { ...process.env, HERDR_ENV: "1", JIRA_BASE_URL: "https://jira.example.com", JIRA_EMAIL: "bot@example.com", JIRA_API_TOKEN: "secret" },
+          exec: mockExec,
+          fetch: mockFetch,
+          runExecutor: async (opts) => {
+            capturedExecOpts = opts;
+            return {
+              ok: true,
+              targetBranch: "feat/custom-feature",
+              completed: [{ issueNumber: 601, commitSha: "deadbee", verification: "`node --test` (exit 0)" }],
+              failed: [],
+            };
+          },
+          runQuality: async (opts) => {
+            capturedQualOpts = opts;
+            return {
+              ok: true,
+              escalated: false,
+              totalPasses: 1,
+              stages: [{ stage: "review", passes: 1, resolved: [{ issueNumber: 602, commitSha: "cafebabe" }], summary: "Clean" }],
+            };
+          },
+          runFinalizer: async (opts) => {
+            capturedFinOpts = opts;
+            return { ok: true, mode: opts.mode, pr: { number: 99 } };
+          },
+        });
+
+        assert.equal(completed.ok, true);
+        assert.ok(addedLabels.includes("approved"), "expected approved label applied on --resume approval");
+        assert.equal(capturedExecOpts.slug, "custom-feature");
+        assert.equal(capturedQualOpts.initialTotalPasses, 0);
+        assert.match(capturedFinOpts.beforeEvidence, /Spec #600|Custom Feature/);
+        assert.match(capturedFinOpts.afterEvidence, /deadbee|node --test|review/);
+        assert.equal(capturedFinOpts.mergeDanger.door, "two-way");
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

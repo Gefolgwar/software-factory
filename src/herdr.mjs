@@ -1,31 +1,13 @@
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFile, writeFile, unlink } from "node:fs/promises";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { defaultExec } from "./shared.mjs";
 
-export function defaultExec(cmd, args, options = {}) {
-  return new Promise((resolve) => {
-    execFile(
-      cmd,
-      args,
-      {
-        cwd: options.cwd,
-        env: options.env,
-        windowsHide: true,
-        maxBuffer: 10 * 1024 * 1024,
-      },
-      (error, stdout, stderr) => {
-        if (error) {
-          const exitCode = typeof error.code === "number" ? error.code : 1;
-          resolve({ exitCode, stdout: stdout ?? "", stderr: stderr || error.message });
-          return;
-        }
-        resolve({ exitCode: 0, stdout: stdout ?? "", stderr: stderr ?? "" });
-      }
-    );
-  });
+function normalizeFsPath(value) {
+  const resolved = path.resolve(String(value || ""));
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
 function parseJsonResponse(res, context) {
@@ -59,6 +41,7 @@ export function createHerdrCoordinator({
   const execEnv = { ...env, MSYS_NO_PATHCONV: "1" };
   const ownedPanes = new Set();
   const tempFiles = new Set();
+  const reusedPaneLocks = new Map();
 
   async function runHerdr(args, context) {
     const res = await exec("herdr", args, { env: execEnv });
@@ -121,7 +104,6 @@ export function createHerdrCoordinator({
     cwd = process.cwd(),
     direction = "right",
     sourcePane = "--current",
-    agentArgs = [],
   } = {}) {
     const splitArgs = ["pane", "split"];
     if (sourcePane === "--current") {
@@ -140,9 +122,6 @@ export function createHerdrCoordinator({
 
     const agentName = name || `sf-${randomUUID().slice(0, 8)}`;
     const startArgs = ["agent", "start", agentName, "--kind", "claude", "--pane", paneId];
-    if (agentArgs.length > 0) {
-      startArgs.push("--", ...agentArgs);
-    }
     await runHerdr(startArgs, `herdr agent start ${agentName}`);
 
     return { paneId, name: agentName, reused: false };
@@ -155,30 +134,53 @@ export function createHerdrCoordinator({
     direction = "right",
     reuseIdle = false,
     excludePaneIds = [],
-    agentArgs = [],
   } = {}) {
     if (reuseIdle && workspaceId) {
       const excluded = new Set(excludePaneIds);
       const panes = await listPanes(workspaceId);
-      const idlePane = panes.find(
-        (p) =>
-          p.workspace_id === workspaceId &&
-          p.agent === "claude" &&
-          (p.agent_status === "idle" || p.agent_status === "done") &&
-          !p.focused &&
-          !excluded.has(p.pane_id)
-      );
+      const expectedCwd = normalizeFsPath(cwd);
+      const idlePane = panes.find((p) => {
+        if (
+          p.workspace_id !== workspaceId ||
+          p.agent !== "claude" ||
+          (p.agent_status !== "idle" && p.agent_status !== "done") ||
+          p.focused ||
+          excluded.has(p.pane_id)
+        ) {
+          return false;
+        }
+        if (p.cwd) {
+          return normalizeFsPath(p.cwd) === expectedCwd;
+        }
+        return true;
+      });
       if (idlePane) {
-        await runHerdr(["agent", "prompt", idlePane.pane_id, "/clear", "--wait"], `herdr agent prompt ${idlePane.pane_id} /clear`);
-        return { paneId: idlePane.pane_id, name: name || idlePane.pane_id, reused: true };
+        try {
+          const { json: clearJson } = await runHerdr(
+            ["agent", "prompt", idlePane.pane_id, "/clear", "--wait"],
+            `herdr agent prompt ${idlePane.pane_id} /clear`
+          );
+          if (clearJson?.result?.status === "blocked") {
+            throw new Error(`Pane ${idlePane.pane_id} entered blocked state on /clear`);
+          }
+          reusedPaneLocks.set(idlePane.pane_id, cwd);
+          return { paneId: idlePane.pane_id, name: name || idlePane.pane_id, reused: true };
+        } catch {
+          // Fall back to spawning an isolated pane if /clear fails or blocks
+        }
       }
     }
-    return spawnClaudePane({ name, cwd, direction, agentArgs });
+    return spawnClaudePane({ name, cwd, direction });
   }
 
   async function sendPrompt(target, promptText, { wait = true, timeoutMs } = {}) {
+    await mkdir(tempDir, { recursive: true });
     const promptPath = path.join(tempDir, `sf-prompt-${randomUUID()}.txt`);
-    await writeFile(promptPath, promptText, "utf8");
+    const lockedCwd = reusedPaneLocks.get(target);
+    const fullPrompt = lockedCwd
+      ? `Worktree Isolation Lock: Operate strictly inside \`${lockedCwd}\`. Do not read, edit, or run commands outside this directory.\n\n${promptText}`
+      : promptText;
+    await writeFile(promptPath, fullPrompt, "utf8");
     tempFiles.add(promptPath);
 
     try {
@@ -223,6 +225,7 @@ export function createHerdrCoordinator({
       return { source, text };
     }
 
+    await mkdir(tempDir, { recursive: true });
     const outputPath = path.join(tempDir, `sf-output-${randomUUID()}.md`);
     tempFiles.add(outputPath);
     try {
@@ -272,6 +275,7 @@ export function createHerdrCoordinator({
   async function closePane(paneId) {
     await runHerdr(["pane", "close", paneId], `herdr pane close ${paneId}`);
     ownedPanes.delete(paneId);
+    reusedPaneLocks.delete(paneId);
   }
 
   async function cleanup() {
@@ -287,6 +291,7 @@ export function createHerdrCoordinator({
       await unlink(filePath).catch(() => {});
       tempFiles.delete(filePath);
     }
+    reusedPaneLocks.clear();
     return { ok: errors.length === 0, errors };
   }
 

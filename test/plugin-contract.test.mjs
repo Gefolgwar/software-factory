@@ -1,13 +1,24 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+const EXPECTED_SUBSKILLS = [
+  "grilling",
+  "to-spec",
+  "to-tickets",
+  "tdd",
+  "code-review",
+  "architecture",
+  "security",
+  "pr",
+];
+
 describe("plugin manifest & package contract", () => {
-  it("provides a valid .claude-plugin/plugin.json with zero external dependencies", () => {
+  it("provides a valid .claude-plugin/plugin.json with zero external dependencies and registers all factory skills", () => {
     const manifestPath = path.join(rootDir, ".claude-plugin", "plugin.json");
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
 
@@ -18,6 +29,20 @@ describe("plugin manifest & package contract", () => {
     assert.ok(manifest.description.length > 0);
     assert.ok(Array.isArray(manifest.skills));
     assert.ok(manifest.skills.includes("./skills/factory"));
+    for (const sub of EXPECTED_SUBSKILLS) {
+      assert.ok(manifest.skills.includes(`./skills/${sub}`), `expected ./skills/${sub} in plugin.json`);
+      const skillMd = path.join(rootDir, "skills", sub, "SKILL.md");
+      assert.equal(existsSync(skillMd), true, `expected skills/${sub}/SKILL.md to exist`);
+      const text = readFileSync(skillMd, "utf8");
+      assert.match(text, new RegExp(`^---\\r?\\n[\\s\\S]*name:\\s*${sub}[\\s\\S]*---`));
+      assert.match(text, /os\.tmpdir|Zero.*Repo|target repository|\.scratch|HTML|CLAUDE-SECURITY-/i);
+    }
+
+    const readmePath = path.join(rootDir, "README.md");
+    assert.equal(existsSync(readmePath), true, "expected root README.md for plugin validation");
+    const readmeText = readFileSync(readmePath, "utf8");
+    const wordCount = readmeText.trim().split(/\s+/).filter(Boolean).length;
+    assert.ok(wordCount >= 40, `expected README.md >= 40 words, got ${wordCount}`);
 
     const pkgPath = path.join(rootDir, "package.json");
     const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
