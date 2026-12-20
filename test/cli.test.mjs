@@ -307,4 +307,190 @@ describe("factory-cli entrypoint", () => {
       rmSync(tempBase, { recursive: true, force: true });
     }
   });
+
+  it("exposes classify, spec-check, publish-plan, resume-state, and run subcommands returning structured JSON", async () => {
+    const repoDir = mkdtempSync(path.join(tmpdir(), "sf-cli-pipe-"));
+    const git = (args) => execFileSync("git", args, { cwd: repoDir, encoding: "utf8", windowsHide: true }).trim();
+    git(["init", "-b", "main"]);
+    git(["config", "user.name", "Factory Test"]);
+    git(["config", "user.email", "factory@example.com"]);
+    mkdirSync(path.join(repoDir, ".claude"), { recursive: true });
+    mkdirSync(path.join(repoDir, "docs"), { recursive: true });
+    writeFileSync(
+      path.join(repoDir, ".claude", "factory.json"),
+      JSON.stringify({
+        jira: {
+          projectKey: "SF",
+          issueTypes: { parent: "Story", subTask: "Sub-task" },
+          statuses: {
+            todo: "To Do",
+            inProgress: "In Progress",
+            inReview: "In Review",
+            done: "Done",
+            blocked: "Blocked",
+          },
+        },
+        git: { defaultBranch: "main", branchPattern: "feat/<slug>" },
+        checks: { test: "node -e \"process.exit(0)\"", lint: "node -e \"process.exit(0)\"" },
+      }),
+      "utf8"
+    );
+    writeFileSync(path.join(repoDir, "docs", "contribution.md"), "# Guide\nUse ESM.\n", "utf8");
+    const planFile = path.join(tmpdir(), `sf-cli-plan-${Date.now()}.json`);
+    const validPlan = {
+      spec: {
+        title: "Spec: CLI Pipeline",
+        problem: "Missing CLI pipeline command.",
+        solution: "Expose pipeline subcommands.",
+        userStories: ["US-1: Run pipeline from CLI"],
+        testingDecisions: "Verify CLI JSON outputs.",
+      },
+      tickets: [
+        {
+          id: "T1",
+          title: "1. CLI subcommand",
+          storyRefs: ["US-1"],
+          acceptanceCriteria: ["Emits JSON"],
+          blockedBy: [],
+        },
+      ],
+    };
+    writeFileSync(planFile, JSON.stringify(validPlan), "utf8");
+    git(["add", "."]);
+    git(["commit", "-m", "chore: init"]);
+
+    let nextGh = 300;
+    const ghStore = new Map();
+
+    const mockExec = async (cmd, args, opts) => {
+      if (cmd === "gh") {
+        if (args[0] === "auth" && args[1] === "status") {
+          return { exitCode: 0, stdout: "Logged in", stderr: "" };
+        }
+        const endpoint = args[1] || "";
+        if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues" && args.includes("POST")) {
+          const body = JSON.parse(opts.input);
+          const num = nextGh++;
+          const rec = {
+            id: 6000 + num,
+            number: num,
+            title: body.title,
+            body: body.body,
+            state: "open",
+            labels: (body.labels || []).map((name) => ({ name })),
+            html_url: `https://github.com/Gefolgwar/software-factory/issues/${num}`,
+          };
+          ghStore.set(num, rec);
+          return { exitCode: 0, stdout: JSON.stringify(rec), stderr: "" };
+        }
+        const subPostMatch = endpoint.match(/issues\/(\d+)\/sub_issues$/);
+        if (args[0] === "api" && subPostMatch && args.includes("POST")) {
+          return { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+        }
+        if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/300/sub_issues?per_page=100") {
+          return { exitCode: 0, stdout: JSON.stringify([ghStore.get(301)]), stderr: "" };
+        }
+        if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues/301/dependencies/blocked_by") {
+          return { exitCode: 0, stdout: JSON.stringify([]), stderr: "" };
+        }
+        const getMatch = endpoint.match(/issues\/(\d+)$/);
+        if (args[0] === "api" && getMatch) {
+          return { exitCode: 0, stdout: JSON.stringify(ghStore.get(Number(getMatch[1]))), stderr: "" };
+        }
+      }
+      if (cmd === "herdr") {
+        if (args[0] === "pane" && args[1] === "split") {
+          return { exitCode: 0, stdout: JSON.stringify({ result: { pane: { pane_id: "w1:p5" } } }), stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "start") {
+          return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: args[args.indexOf("--pane") + 1] } } }), stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "prompt") {
+          return { exitCode: 0, stdout: JSON.stringify({ result: { status: "idle" } }), stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "list") {
+          return { exitCode: 0, stdout: JSON.stringify({ result: { agents: [{ pane_id: "w1:p5", agent: "claude", agent_status: "idle" }] } }), stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "get") {
+          return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: args[2], agent: "claude", agent_status: "idle" } } }), stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "read") {
+          return { exitCode: 0, stdout: "FRONTIER_EMPTY\nSummary.", stderr: "" };
+        }
+        if (args[0] === "pane" && args[1] === "close") {
+          return { exitCode: 0, stdout: JSON.stringify({ result: { closed: true } }), stderr: "" };
+        }
+      }
+      if (cmd === "git" && args[0] === "status") {
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      throw new Error(`Unexpected exec: ${cmd} ${args.join(" ")}`);
+    };
+
+    const mockFetch = async (url, init = {}) => {
+      if (url.includes("/rest/api/3/project/SF")) {
+        return { ok: true, status: 200, json: async () => ({ key: "SF" }) };
+      }
+      if (url.endsWith("/rest/api/3/issue") && init.method === "POST") {
+        return { ok: true, status: 201, text: async () => JSON.stringify({ id: "j-1", key: "SF-300" }) };
+      }
+      if (url.includes("/remotelink") && init.method === "POST") {
+        return { ok: true, status: 201, text: async () => JSON.stringify({ id: "rl-1", self: url }) };
+      }
+      if (url.includes("/rest/api/3/issue/SF-300")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ id: "j-1", key: "SF-300", fields: { summary: "Spec", status: { name: "To Do" }, issuetype: { name: "Story" }, subtasks: [] } }),
+        };
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    const env = {
+      ...process.env,
+      HERDR_ENV: "1",
+      JIRA_BASE_URL: "https://jira.example.com",
+      JIRA_EMAIL: "bot@example.com",
+      JIRA_API_TOKEN: "secret",
+    };
+
+    try {
+      const classifyRes = await runCliCommand(["classify", "--cwd", repoDir, "--prompt", "Implement audit command"]);
+      assert.equal(classifyRes.exitCode, 0);
+      assert.equal(classifyRes.payload.ok, true);
+      assert.equal(classifyRes.payload.mode, "feat");
+
+      const checkRes = await runCliCommand(["spec-check", "--cwd", repoDir, "--plan-file", planFile]);
+      assert.equal(checkRes.exitCode, 0);
+      assert.equal(checkRes.payload.ok, true);
+
+      const pubRes = await runCliCommand(
+        ["publish-plan", "--cwd", repoDir, "--repo", "Gefolgwar/software-factory", "--mode", "feat", "--plan-file", planFile],
+        { env, exec: mockExec, fetch: mockFetch }
+      );
+      assert.equal(pubRes.exitCode, 0);
+      assert.equal(pubRes.payload.ok, true);
+      assert.equal(pubRes.payload.specIssue.number, 300);
+
+      const resumeRes = await runCliCommand(
+        ["resume-state", "--cwd", repoDir, "--repo", "Gefolgwar/software-factory", "--spec", "300"],
+        { env, exec: mockExec, fetch: mockFetch }
+      );
+      assert.equal(resumeRes.exitCode, 0);
+      assert.equal(resumeRes.payload.ok, true);
+      assert.equal(resumeRes.payload.resumePhase, "awaiting_approval");
+
+      const runRes = await runCliCommand(
+        ["run", "--cwd", repoDir, "--repo", "Gefolgwar/software-factory", "--prompt", "Implement audit", "--plan-file", planFile],
+        { env, exec: mockExec, fetch: mockFetch, pollIntervalMs: 1 }
+      );
+      assert.equal(runRes.exitCode, 0);
+      assert.equal(runRes.payload.ok, true);
+      assert.equal(runRes.payload.status, "awaiting_approval");
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+      rmSync(planFile, { force: true });
+    }
+  });
 });

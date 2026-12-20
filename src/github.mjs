@@ -224,6 +224,16 @@ export function createGitHubClient({
       };
     },
 
+    async removeLabel(issueNumber, label) {
+      if (!issueNumber) throw new Error("issueNumber is required.");
+      if (!label) throw new Error("label is required.");
+      const slug = await resolveRepo();
+      await apiJson(`repos/${slug}/issues/${Number(issueNumber)}/labels/${encodeURIComponent(label)}`, {
+        method: "DELETE",
+      });
+      return { issueNumber: Number(issueNumber), removed: label };
+    },
+
     async addComment(issueNumber, body) {
       if (!issueNumber) throw new Error("issueNumber is required.");
       const slug = await resolveRepo();

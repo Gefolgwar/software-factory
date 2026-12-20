@@ -17,6 +17,13 @@ import {
   resolveTargetBranch,
 } from "../src/worktree.mjs";
 import { runFrontierExecutor } from "../src/executor.mjs";
+import {
+  checkSpecConsistency,
+  classifyPrompt,
+  publishPlan,
+  reconstructResumeState,
+  runFactoryPipeline,
+} from "../src/pipeline.mjs";
 
 function writeJson(payload, exitCode = 0) {
   process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
@@ -476,13 +483,153 @@ export async function runCliCommand(argv, deps = {}) {
     return { exitCode: result.ok ? 0 : 1, payload: result };
   }
 
+  if (command === "classify") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        cwd: { type: "string" },
+        prompt: { type: "string" },
+        "prompt-file": { type: "string" },
+      },
+      strict: true,
+    });
+    const promptText = await resolvePromptText(values.prompt, values["prompt-file"]);
+    const result = await classifyPrompt({
+      cwd: values.cwd || process.cwd(),
+      prompt: promptText,
+    });
+    return { exitCode: 0, payload: { ok: true, ...result } };
+  }
+
+  if (command === "spec-check") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        cwd: { type: "string" },
+        "plan-file": { type: "string" },
+      },
+      strict: true,
+    });
+    if (!values["plan-file"]) {
+      return { exitCode: 1, payload: { ok: false, error: "Missing required --plan-file option." } };
+    }
+    const plan = JSON.parse(await readFile(values["plan-file"], "utf8"));
+    const result = await checkSpecConsistency({
+      cwd: values.cwd || process.cwd(),
+      spec: plan.spec,
+      tickets: plan.tickets,
+    });
+    return { exitCode: result.ok ? 0 : 1, payload: result };
+  }
+
+  if (command === "publish-plan") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        cwd: { type: "string" },
+        repo: { type: "string" },
+        mode: { type: "string" },
+        "plan-file": { type: "string" },
+      },
+      strict: true,
+    });
+    if (!values["plan-file"]) {
+      return { exitCode: 1, payload: { ok: false, error: "Missing required --plan-file option." } };
+    }
+    const plan = JSON.parse(await readFile(values["plan-file"], "utf8"));
+    const result = await publishPlan({
+      cwd: values.cwd || process.cwd(),
+      repo: values.repo,
+      mode: values.mode || "feat",
+      spec: plan.spec,
+      tickets: plan.tickets,
+      ...deps,
+    });
+    return { exitCode: result.ok ? 0 : 1, payload: result };
+  }
+
+  if (command === "resume-state") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        cwd: { type: "string" },
+        repo: { type: "string" },
+        spec: { type: "string" },
+      },
+      strict: true,
+    });
+    if (!values.spec) {
+      return { exitCode: 1, payload: { ok: false, error: "Missing required --spec option." } };
+    }
+    const specNum = Number(String(values.spec).replace(/^#/, ""));
+    const result = await reconstructResumeState({
+      cwd: values.cwd || process.cwd(),
+      repo: values.repo,
+      specIssueNumber: specNum,
+      ...deps,
+    });
+    return { exitCode: result.ok ? 0 : 1, payload: result };
+  }
+
+  if (command === "run") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        cwd: { type: "string" },
+        repo: { type: "string" },
+        prompt: { type: "string" },
+        "prompt-file": { type: "string" },
+        "plan-file": { type: "string" },
+        mode: { type: "string" },
+        slug: { type: "string" },
+        auto: { type: "boolean" },
+        approved: { type: "boolean" },
+        resume: { type: "string" },
+        workspace: { type: "string" },
+        "reuse-idle": { type: "boolean" },
+        "max-concurrency": { type: "string" },
+        timeout: { type: "string" },
+        "temp-base": { type: "string" },
+      },
+      strict: true,
+    });
+    const promptText = values.prompt || values["prompt-file"]
+      ? await resolvePromptText(values.prompt, values["prompt-file"])
+      : undefined;
+    const plan = values["plan-file"]
+      ? JSON.parse(await readFile(values["plan-file"], "utf8"))
+      : undefined;
+    const resumeSpecNumber = values.resume
+      ? Number(String(values.resume).replace(/^#/, ""))
+      : undefined;
+
+    const result = await runFactoryPipeline({
+      cwd: values.cwd || process.cwd(),
+      repo: values.repo,
+      prompt: promptText,
+      plan,
+      mode: values.mode,
+      slug: values.slug,
+      auto: values.auto,
+      approved: Boolean(values.approved),
+      resumeSpecNumber,
+      workspaceId: values.workspace,
+      reuseIdle: Boolean(values["reuse-idle"]),
+      maxConcurrency: values["max-concurrency"] ? Number.parseInt(values["max-concurrency"], 10) : undefined,
+      timeoutMs: values.timeout ? Number.parseInt(values.timeout, 10) : undefined,
+      ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
+      ...deps,
+    });
+    return { exitCode: result.ok ? 0 : 1, payload: result };
+  }
+
   return {
     exitCode: 1,
     payload: {
       ok: false,
       error: command
         ? `Unknown command: ${command}`
-        : "Missing command. Expected: preflight | jira | github | herdr-spawn | herdr-status | herdr-prompt | herdr-read | herdr-cleanup | grill | worktree-branch | worktree-create | worktree-merge | worktree-cleanup | execute",
+        : "Missing command. Expected: preflight | jira | github | herdr-spawn | herdr-status | herdr-prompt | herdr-read | herdr-cleanup | grill | worktree-branch | worktree-create | worktree-merge | worktree-cleanup | execute | classify | spec-check | publish-plan | resume-state | run",
     },
   };
 }
