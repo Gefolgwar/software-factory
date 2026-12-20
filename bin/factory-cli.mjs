@@ -1,0 +1,790 @@
+#!/usr/bin/env node
+
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+import { createGitHubClient } from "../src/github.mjs";
+import { createJiraClient } from "../src/jira.mjs";
+import { runPreflight } from "../src/preflight.mjs";
+import { createHerdrCoordinator } from "../src/herdr.mjs";
+import { runGrillingLoop } from "../src/grilling.mjs";
+import {
+  cleanupTicketWorktree,
+  createTicketWorktree,
+  mergeTicketWorktree,
+  resolveTargetBranch,
+} from "../src/worktree.mjs";
+import { runFrontierExecutor } from "../src/executor.mjs";
+import { runFindingsEngine } from "../src/findings.mjs";
+import { runQualityLoop } from "../src/quality.mjs";
+import { runFinalize } from "../src/finalize.mjs";
+import { loadConfig } from "../src/shared.mjs";
+import {
+  checkSpecConsistency,
+  classifyPrompt,
+  publishPlan,
+  reconstructResumeState,
+  runFactoryPipeline,
+} from "../src/pipeline.mjs";
+
+function writeJson(payload, exitCode = 0) {
+  process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
+  process.exitCode = exitCode;
+}
+
+function splitCsv(value) {
+  if (!value) return [];
+  return value
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+async function resolveOptionalFileText(inlineArg, fileArg) {
+  if (fileArg) {
+    return readFile(fileArg, "utf8");
+  }
+  return inlineArg ?? "";
+}
+
+function parseIntOpt(value) {
+  return value ? Number.parseInt(value, 10) : undefined;
+}
+
+async function handlePreflight(rest, deps) {
+  const { values } = parseArgs({
+    args: rest,
+    options: { cwd: { type: "string" } },
+    strict: true,
+  });
+  const result = await runPreflight({
+    cwd: values.cwd || process.cwd(),
+    ...(deps.env ? { env: deps.env } : {}),
+    ...(deps.fetch ? { fetch: deps.fetch } : {}),
+    ...(deps.exec ? { exec: deps.exec } : {}),
+  });
+  return { exitCode: result.ok ? 0 : 1, payload: result };
+}
+
+async function handleJira(rest, deps = {}) {
+  const [action, ...flagArgs] = rest;
+  const { values } = parseArgs({
+    args: flagArgs,
+    options: {
+      cwd: { type: "string" },
+      key: { type: "string" },
+      "parent-key": { type: "string" },
+      summary: { type: "string" },
+      description: { type: "string" },
+      status: { type: "string" },
+      body: { type: "string" },
+      "time-spent": { type: "string" },
+      url: { type: "string" },
+      title: { type: "string" },
+      labels: { type: "string" },
+    },
+    strict: true,
+  });
+
+  const supported = new Set([
+    "create-parent",
+    "create-subtask",
+    "transition",
+    "comment",
+    "worklog",
+    "link-github",
+    "get",
+  ]);
+  if (!supported.has(action)) {
+    throw new Error(`Unknown jira action: ${action || "(missing)"}`);
+  }
+
+  const cwd = values.cwd || process.cwd();
+  const config = await loadConfig(cwd);
+  const jira = createJiraClient({
+    config,
+    ...(deps.env ? { env: deps.env } : {}),
+    ...(deps.fetch ? { fetch: deps.fetch } : {}),
+  });
+
+  if (action === "create-parent") {
+    return {
+      exitCode: 0,
+      payload: {
+        ok: true,
+        data: await jira.createParentIssue({
+          summary: values.summary,
+          description: values.description || "",
+          labels: splitCsv(values.labels),
+        }),
+      },
+    };
+  }
+  if (action === "create-subtask") {
+    return {
+      exitCode: 0,
+      payload: {
+        ok: true,
+        data: await jira.createSubTask({
+          parentKey: values["parent-key"],
+          summary: values.summary,
+          description: values.description || "",
+          labels: splitCsv(values.labels),
+        }),
+      },
+    };
+  }
+  if (action === "transition") {
+    return { exitCode: 0, payload: { ok: true, data: await jira.transitionIssue(values.key, values.status) } };
+  }
+  if (action === "comment") {
+    return { exitCode: 0, payload: { ok: true, data: await jira.addComment(values.key, values.body ?? "") } };
+  }
+  if (action === "worklog") {
+    return {
+      exitCode: 0,
+      payload: {
+        ok: true,
+        data: await jira.addWorklog(values.key, {
+          timeSpent: values["time-spent"] || "1m",
+          comment: values.body || "",
+        }),
+      },
+    };
+  }
+  if (action === "link-github") {
+    return {
+      exitCode: 0,
+      payload: { ok: true, data: await jira.linkGitHubUrl(values.key, { url: values.url, title: values.title }) },
+    };
+  }
+  return { exitCode: 0, payload: { ok: true, data: await jira.getIssue(values.key) } };
+}
+
+async function handleGitHub(rest, deps = {}) {
+  const [action, ...flagArgs] = rest;
+  const { values } = parseArgs({
+    args: flagArgs,
+    options: {
+      cwd: { type: "string" },
+      repo: { type: "string" },
+      title: { type: "string" },
+      body: { type: "string" },
+      labels: { type: "string" },
+      parent: { type: "string" },
+      issue: { type: "string" },
+      "blocked-by": { type: "string" },
+      "exclude-labels": { type: "string" },
+      comment: { type: "string" },
+    },
+    strict: true,
+  });
+
+  const supported = new Set([
+    "create-issue",
+    "create-subissue",
+    "add-blocker",
+    "frontier",
+    "tree",
+    "add-labels",
+    "comment",
+    "close",
+  ]);
+  if (!supported.has(action)) {
+    throw new Error(`Unknown github action: ${action || "(missing)"}`);
+  }
+
+  const gh = createGitHubClient({
+    cwd: values.cwd || process.cwd(),
+    ...(values.repo ? { repo: values.repo } : {}),
+    ...(deps.env ? { env: deps.env } : {}),
+    ...(deps.exec ? { exec: deps.exec } : {}),
+  });
+
+  let data;
+  if (action === "create-issue") {
+    data = await gh.createIssue({ title: values.title, body: values.body || "", labels: splitCsv(values.labels) });
+  } else if (action === "create-subissue") {
+    data = await gh.createSubIssue({
+      parentNumber: Number(values.parent),
+      title: values.title,
+      body: values.body || "",
+      labels: splitCsv(values.labels),
+    });
+  } else if (action === "add-blocker") {
+    data = await gh.addBlockedBy(Number(values.issue), Number(values["blocked-by"]));
+  } else if (action === "frontier") {
+    const frontier = await gh.getFrontier(Number(values.parent), { excludeLabels: splitCsv(values["exclude-labels"]) });
+    data = { parentNumber: Number(values.parent), frontier };
+  } else if (action === "tree") {
+    data = await gh.getSpecTree(Number(values.parent));
+  } else if (action === "add-labels") {
+    data = await gh.addLabels(Number(values.issue), splitCsv(values.labels));
+  } else if (action === "comment") {
+    data = await gh.addComment(Number(values.issue), values.body ?? "");
+  } else {
+    data = await gh.closeIssue(Number(values.issue), { comment: values.comment });
+  }
+  return { exitCode: 0, payload: { ok: true, data } };
+}
+
+async function handleHerdrSpawn(rest, deps) {
+  const { values } = parseArgs({
+    args: rest,
+    options: {
+      cwd: { type: "string" },
+      name: { type: "string" },
+      direction: { type: "string" },
+      workspace: { type: "string" },
+      "reuse-idle": { type: "boolean" },
+    },
+    strict: true,
+  });
+  const coordinator = createHerdrCoordinator(deps);
+  const pane = await coordinator.acquireClaudePane({
+    cwd: values.cwd || process.cwd(),
+    name: values.name,
+    direction: values.direction || "right",
+    workspaceId: values.workspace,
+    reuseIdle: Boolean(values["reuse-idle"]),
+  });
+  return { exitCode: 0, payload: { ok: true, ...pane } };
+}
+
+async function handleHerdrStatus(rest, deps) {
+  const { values } = parseArgs({
+    args: rest,
+    options: { pane: { type: "string" } },
+    strict: true,
+  });
+  if (!values.pane) {
+    return { exitCode: 1, payload: { ok: false, error: "Missing required --pane option." } };
+  }
+  const coordinator = createHerdrCoordinator(deps);
+  const status = await coordinator.getAgentStatus(values.pane);
+  return { exitCode: status.ok ? 0 : 1, payload: status };
+}
+
+async function handleHerdrPrompt(rest, deps) {
+  const { values } = parseArgs({
+    args: rest,
+    options: {
+      pane: { type: "string" },
+      prompt: { type: "string" },
+      "prompt-file": { type: "string" },
+      wait: { type: "boolean" },
+      timeout: { type: "string" },
+    },
+    strict: true,
+  });
+  if (!values.pane) {
+    return { exitCode: 1, payload: { ok: false, error: "Missing required --pane option." } };
+  }
+  const promptText = await resolveOptionalFileText(values.prompt, values["prompt-file"]);
+  if (!promptText) {
+    return { exitCode: 1, payload: { ok: false, error: "Missing required --prompt or --prompt-file option." } };
+  }
+  const coordinator = createHerdrCoordinator(deps);
+  const result = await coordinator.sendPrompt(values.pane, promptText, {
+    wait: values.wait ?? true,
+    timeoutMs: parseIntOpt(values.timeout),
+  });
+  return { exitCode: 0, payload: result };
+}
+
+async function handleHerdrRead(rest, deps) {
+  const { values } = parseArgs({
+    args: rest,
+    options: {
+      pane: { type: "string" },
+      lines: { type: "string" },
+      source: { type: "string" },
+    },
+    strict: true,
+  });
+  if (!values.pane) {
+    return { exitCode: 1, payload: { ok: false, error: "Missing required --pane option." } };
+  }
+  const coordinator = createHerdrCoordinator(deps);
+  const result = await coordinator.readOutput(values.pane, {
+    lines: parseIntOpt(values.lines) ?? 120,
+    source: values.source || "recent-unwrapped",
+  });
+  return { exitCode: 0, payload: { ok: true, ...result } };
+}
+
+async function handleHerdrCleanup(rest, deps) {
+  const { values } = parseArgs({
+    args: rest,
+    options: { pane: { type: "string" } },
+    strict: true,
+  });
+  if (!values.pane) {
+    return { exitCode: 1, payload: { ok: false, error: "Missing required --pane option." } };
+  }
+  const coordinator = createHerdrCoordinator(deps);
+  await coordinator.closePane(values.pane);
+  return { exitCode: 0, payload: { ok: true, closed: values.pane } };
+}
+
+async function handleGrill(rest, deps) {
+  const { values } = parseArgs({
+    args: rest,
+    options: {
+      cwd: { type: "string" },
+      prompt: { type: "string" },
+      "prompt-file": { type: "string" },
+      answers: { type: "string" },
+      "answers-file": { type: "string" },
+      "max-rounds": { type: "string" },
+      timeout: { type: "string" },
+      workspace: { type: "string" },
+      "reuse-idle": { type: "boolean" },
+    },
+    strict: true,
+  });
+  const promptText = await resolveOptionalFileText(values.prompt, values["prompt-file"]);
+  const initialAnswers = await resolveOptionalFileText(values.answers, values["answers-file"]);
+  const result = await runGrillingLoop({
+    prompt: promptText,
+    cwd: values.cwd || process.cwd(),
+    maxRounds: parseIntOpt(values["max-rounds"]),
+    timeoutMs: parseIntOpt(values.timeout),
+    workspaceId: values.workspace,
+    reuseIdle: Boolean(values["reuse-idle"]),
+    ...(initialAnswers ? { initialAnswers } : {}),
+    ...deps,
+  });
+  return { exitCode: result.ok ? 0 : 1, payload: result };
+}
+
+async function handleWorktreeBranch(rest, deps) {
+  const { values } = parseArgs({
+    args: rest,
+    options: {
+      cwd: { type: "string" },
+      mode: { type: "string" },
+      slug: { type: "string" },
+      "default-branch": { type: "string" },
+      "branch-pattern": { type: "string" },
+    },
+    strict: true,
+  });
+  const result = await resolveTargetBranch({
+    cwd: values.cwd || process.cwd(),
+    mode: values.mode || "feat",
+    slug: values.slug,
+    defaultBranch: values["default-branch"] || "main",
+    branchPattern: values["branch-pattern"] || "feat/<slug>",
+    ...(deps.exec ? { exec: deps.exec } : {}),
+    ...(deps.env ? { env: deps.env } : {}),
+  });
+  return { exitCode: 0, payload: { ok: true, ...result } };
+}
+
+async function handleWorktreeCreate(rest, deps) {
+  const { values } = parseArgs({
+    args: rest,
+    options: {
+      cwd: { type: "string" },
+      "target-branch": { type: "string" },
+      issue: { type: "string" },
+      "temp-base": { type: "string" },
+    },
+    strict: true,
+  });
+  const result = await createTicketWorktree({
+    cwd: values.cwd || process.cwd(),
+    targetBranch: values["target-branch"],
+    issueNumber: Number(values.issue),
+    ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
+    ...(deps.exec ? { exec: deps.exec } : {}),
+    ...(deps.env ? { env: deps.env } : {}),
+  });
+  return { exitCode: 0, payload: { ok: true, ...result } };
+}
+
+async function handleWorktreeMerge(rest, deps) {
+  const { values } = parseArgs({
+    args: rest,
+    options: {
+      cwd: { type: "string" },
+      "target-branch": { type: "string" },
+      worktree: { type: "string" },
+      branch: { type: "string" },
+      title: { type: "string" },
+      issue: { type: "string" },
+      "jira-key": { type: "string" },
+    },
+    strict: true,
+  });
+  const result = await mergeTicketWorktree({
+    cwd: values.cwd || process.cwd(),
+    targetBranch: values["target-branch"],
+    worktreePath: values.worktree,
+    worktreeBranch: values.branch,
+    title: values.title,
+    issueNumber: values.issue ? Number(values.issue) : undefined,
+    jiraKey: values["jira-key"],
+    ...(deps.exec ? { exec: deps.exec } : {}),
+    ...(deps.env ? { env: deps.env } : {}),
+  });
+  return { exitCode: result.ok ? 0 : 1, payload: result };
+}
+
+async function handleWorktreeCleanup(rest, deps) {
+  const { values } = parseArgs({
+    args: rest,
+    options: {
+      cwd: { type: "string" },
+      worktree: { type: "string" },
+      branch: { type: "string" },
+    },
+    strict: true,
+  });
+  const result = await cleanupTicketWorktree({
+    cwd: values.cwd || process.cwd(),
+    worktreePath: values.worktree,
+    worktreeBranch: values.branch,
+    ...(deps.exec ? { exec: deps.exec } : {}),
+    ...(deps.env ? { env: deps.env } : {}),
+  });
+  return { exitCode: 0, payload: result };
+}
+
+async function handleExecute(rest, deps) {
+  const { values } = parseArgs({
+    args: rest,
+    options: {
+      cwd: { type: "string" },
+      parent: { type: "string" },
+      repo: { type: "string" },
+      mode: { type: "string" },
+      slug: { type: "string" },
+      "max-concurrency": { type: "string" },
+      workspace: { type: "string" },
+      "reuse-idle": { type: "boolean" },
+      timeout: { type: "string" },
+      "temp-base": { type: "string" },
+    },
+    strict: true,
+  });
+  const result = await runFrontierExecutor({
+    cwd: values.cwd || process.cwd(),
+    parentIssueNumber: Number(values.parent),
+    repo: values.repo,
+    mode: values.mode || "feat",
+    slug: values.slug,
+    maxConcurrency: parseIntOpt(values["max-concurrency"]),
+    workspaceId: values.workspace,
+    reuseIdle: Boolean(values["reuse-idle"]),
+    timeoutMs: parseIntOpt(values.timeout),
+    ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
+    ...deps,
+  });
+  return { exitCode: result.ok ? 0 : 1, payload: result };
+}
+
+async function handleFindingRun(rest, deps) {
+  const { values } = parseArgs({
+    args: rest,
+    options: {
+      cwd: { type: "string" },
+      parent: { type: "string" },
+      "jira-parent": { type: "string" },
+      repo: { type: "string" },
+      "target-branch": { type: "string" },
+      stage: { type: "string" },
+      "stage-pass": { type: "string" },
+      "total-passes": { type: "string" },
+      "findings-file": { type: "string" },
+      findings: { type: "string" },
+      workspace: { type: "string" },
+      "reuse-idle": { type: "boolean" },
+      timeout: { type: "string" },
+      "temp-base": { type: "string" },
+    },
+    strict: true,
+  });
+  const rawFindings = values["findings-file"]
+    ? await readFile(values["findings-file"], "utf8")
+    : values.findings || "[]";
+  const result = await runFindingsEngine({
+    cwd: values.cwd || process.cwd(),
+    parentIssueNumber: Number(values.parent),
+    jiraParentKey: values["jira-parent"],
+    repo: values.repo,
+    targetBranch: values["target-branch"],
+    stage: values.stage,
+    findings: JSON.parse(rawFindings),
+    stagePass: parseIntOpt(values["stage-pass"]) ?? 1,
+    totalPasses: parseIntOpt(values["total-passes"]) ?? 1,
+    workspaceId: values.workspace,
+    reuseIdle: Boolean(values["reuse-idle"]),
+    timeoutMs: parseIntOpt(values.timeout),
+    ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
+    ...deps,
+  });
+  return { exitCode: result.ok ? 0 : 1, payload: result };
+}
+
+async function handleQualityLoop(rest, deps) {
+  const { values } = parseArgs({
+    args: rest,
+    options: {
+      cwd: { type: "string" },
+      parent: { type: "string" },
+      "jira-parent": { type: "string" },
+      repo: { type: "string" },
+      "target-branch": { type: "string" },
+      "base-branch": { type: "string" },
+      "start-stage": { type: "string" },
+      "initial-passes": { type: "string" },
+      "max-total-passes": { type: "string" },
+      workspace: { type: "string" },
+      "reuse-idle": { type: "boolean" },
+      timeout: { type: "string" },
+      "temp-base": { type: "string" },
+    },
+    strict: true,
+  });
+  const result = await runQualityLoop({
+    cwd: values.cwd || process.cwd(),
+    parentIssueNumber: Number(values.parent),
+    jiraParentKey: values["jira-parent"],
+    repo: values.repo,
+    targetBranch: values["target-branch"],
+    baseBranch: values["base-branch"],
+    startStage: values["start-stage"] || "review",
+    initialTotalPasses: parseIntOpt(values["initial-passes"]) ?? 0,
+    maxTotalPasses: parseIntOpt(values["max-total-passes"]) ?? 3,
+    workspaceId: values.workspace,
+    reuseIdle: Boolean(values["reuse-idle"]),
+    timeoutMs: parseIntOpt(values.timeout),
+    ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
+    ...deps,
+  });
+  return { exitCode: result.ok ? 0 : 1, payload: result };
+}
+
+async function handleFinalize(rest, deps) {
+  const { values } = parseArgs({
+    args: rest,
+    options: {
+      cwd: { type: "string" },
+      mode: { type: "string" },
+      parent: { type: "string" },
+      "jira-parent": { type: "string" },
+      repo: { type: "string" },
+      "target-branch": { type: "string" },
+      "base-branch": { type: "string" },
+      "pr-title": { type: "string" },
+      before: { type: "string" },
+      after: { type: "string" },
+      door: { type: "string" },
+      "blast-radius": { type: "string" },
+    },
+    strict: true,
+  });
+  const result = await runFinalize({
+    cwd: values.cwd || process.cwd(),
+    mode: values.mode,
+    parentIssueNumber: Number(values.parent),
+    jiraParentKey: values["jira-parent"],
+    repo: values.repo,
+    targetBranch: values["target-branch"],
+    baseBranch: values["base-branch"],
+    prTitle: values["pr-title"],
+    beforeEvidence: values.before,
+    afterEvidence: values.after,
+    mergeDanger: {
+      ...(values.door ? { door: values.door } : {}),
+      ...(values["blast-radius"] ? { blastRadius: values["blast-radius"] } : {}),
+    },
+    ...deps,
+  });
+  return { exitCode: result.ok ? 0 : 1, payload: result };
+}
+
+async function handleClassify(rest) {
+  const { values } = parseArgs({
+    args: rest,
+    options: {
+      cwd: { type: "string" },
+      prompt: { type: "string" },
+      "prompt-file": { type: "string" },
+    },
+    strict: true,
+  });
+  const promptText = await resolveOptionalFileText(values.prompt, values["prompt-file"]);
+  const result = await classifyPrompt({ cwd: values.cwd || process.cwd(), prompt: promptText });
+  return { exitCode: 0, payload: { ok: true, ...result } };
+}
+
+async function handleSpecCheck(rest) {
+  const { values } = parseArgs({
+    args: rest,
+    options: { cwd: { type: "string" }, "plan-file": { type: "string" } },
+    strict: true,
+  });
+  if (!values["plan-file"]) {
+    return { exitCode: 1, payload: { ok: false, error: "Missing required --plan-file option." } };
+  }
+  const plan = JSON.parse(await readFile(values["plan-file"], "utf8"));
+  const result = await checkSpecConsistency({ cwd: values.cwd || process.cwd(), spec: plan.spec, tickets: plan.tickets });
+  return { exitCode: result.ok ? 0 : 1, payload: result };
+}
+
+async function handlePublishPlan(rest, deps) {
+  const { values } = parseArgs({
+    args: rest,
+    options: {
+      cwd: { type: "string" },
+      repo: { type: "string" },
+      mode: { type: "string" },
+      "plan-file": { type: "string" },
+    },
+    strict: true,
+  });
+  if (!values["plan-file"]) {
+    return { exitCode: 1, payload: { ok: false, error: "Missing required --plan-file option." } };
+  }
+  const plan = JSON.parse(await readFile(values["plan-file"], "utf8"));
+  const result = await publishPlan({
+    cwd: values.cwd || process.cwd(),
+    repo: values.repo,
+    mode: values.mode || "feat",
+    spec: plan.spec,
+    tickets: plan.tickets,
+    ...deps,
+  });
+  return { exitCode: result.ok ? 0 : 1, payload: result };
+}
+
+async function handleResumeState(rest, deps) {
+  const { values } = parseArgs({
+    args: rest,
+    options: { cwd: { type: "string" }, repo: { type: "string" }, spec: { type: "string" } },
+    strict: true,
+  });
+  if (!values.spec) {
+    return { exitCode: 1, payload: { ok: false, error: "Missing required --spec option." } };
+  }
+  const result = await reconstructResumeState({
+    cwd: values.cwd || process.cwd(),
+    repo: values.repo,
+    specIssueNumber: Number(String(values.spec).replace(/^#/, "")),
+    ...deps,
+  });
+  return { exitCode: result.ok ? 0 : 1, payload: result };
+}
+
+async function handleRun(rest, deps) {
+  const { values } = parseArgs({
+    args: rest,
+    options: {
+      cwd: { type: "string" },
+      repo: { type: "string" },
+      prompt: { type: "string" },
+      "prompt-file": { type: "string" },
+      answers: { type: "string" },
+      "answers-file": { type: "string" },
+      "plan-file": { type: "string" },
+      mode: { type: "string" },
+      slug: { type: "string" },
+      auto: { type: "boolean" },
+      approved: { type: "boolean" },
+      resume: { type: "string" },
+      workspace: { type: "string" },
+      "reuse-idle": { type: "boolean" },
+      "max-concurrency": { type: "string" },
+      timeout: { type: "string" },
+      "temp-base": { type: "string" },
+    },
+    strict: true,
+  });
+  const promptText = values.prompt || values["prompt-file"]
+    ? await resolveOptionalFileText(values.prompt, values["prompt-file"])
+    : undefined;
+  const initialAnswers = values.answers || values["answers-file"]
+    ? await resolveOptionalFileText(values.answers, values["answers-file"])
+    : undefined;
+  const plan = values["plan-file"]
+    ? JSON.parse(await readFile(values["plan-file"], "utf8"))
+    : undefined;
+  const resumeSpecNumber = values.resume
+    ? Number(String(values.resume).replace(/^#/, ""))
+    : undefined;
+
+  const result = await runFactoryPipeline({
+    cwd: values.cwd || process.cwd(),
+    repo: values.repo,
+    prompt: promptText,
+    ...(initialAnswers ? { initialAnswers } : {}),
+    plan,
+    mode: values.mode,
+    slug: values.slug,
+    auto: values.auto,
+    approved: Boolean(values.approved),
+    resumeSpecNumber,
+    workspaceId: values.workspace,
+    reuseIdle: Boolean(values["reuse-idle"]),
+    maxConcurrency: parseIntOpt(values["max-concurrency"]),
+    timeoutMs: parseIntOpt(values.timeout),
+    ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
+    ...deps,
+  });
+  return { exitCode: result.ok ? 0 : 1, payload: result };
+}
+
+const COMMAND_HANDLERS = {
+  preflight: handlePreflight,
+  jira: handleJira,
+  github: handleGitHub,
+  "herdr-spawn": handleHerdrSpawn,
+  "herdr-status": handleHerdrStatus,
+  "herdr-prompt": handleHerdrPrompt,
+  "herdr-read": handleHerdrRead,
+  "herdr-cleanup": handleHerdrCleanup,
+  grill: handleGrill,
+  "worktree-branch": handleWorktreeBranch,
+  "worktree-create": handleWorktreeCreate,
+  "worktree-merge": handleWorktreeMerge,
+  "worktree-cleanup": handleWorktreeCleanup,
+  execute: handleExecute,
+  "finding-run": handleFindingRun,
+  "quality-loop": handleQualityLoop,
+  finalize: handleFinalize,
+  classify: handleClassify,
+  "spec-check": handleSpecCheck,
+  "publish-plan": handlePublishPlan,
+  "resume-state": handleResumeState,
+  run: handleRun,
+};
+
+export async function runCliCommand(argv, deps = {}) {
+  const [command, ...rest] = argv;
+  const handler = COMMAND_HANDLERS[command];
+  if (handler) {
+    return handler(rest, deps);
+  }
+  return {
+    exitCode: 1,
+    payload: {
+      ok: false,
+      error: command
+        ? `Unknown command: ${command}`
+        : `Missing command. Expected: ${Object.keys(COMMAND_HANDLERS).join(" | ")}`,
+    },
+  };
+}
+
+const isEntrypoint =
+  process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isEntrypoint) {
+  runCliCommand(process.argv.slice(2))
+    .then(({ exitCode, payload }) => writeJson(payload, exitCode))
+    .catch((err) => writeJson({ ok: false, error: err?.message ?? String(err) }, 1));
+}
