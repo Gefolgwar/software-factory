@@ -1,5 +1,5 @@
 import { createGitHubClient } from "./github.mjs";
-import { createJiraClient } from "./jira.mjs";
+import { createOpenProjectClient } from "./openproject.mjs";
 import { defaultExec, loadConfig } from "./shared.mjs";
 
 function extractFixReports(comments) {
@@ -10,7 +10,7 @@ function extractFixReports(comments) {
 
 export function buildPrBody({
   spec,
-  jiraParentKey,
+  opParentKey,
   targetBranch,
   closedTickets = [],
   fixReports = [],
@@ -46,7 +46,7 @@ export function buildPrBody({
     summaryVisual,
     "",
     `Closes #${spec.number}`,
-    jiraParentKey ? `Jira: ${jiraParentKey}` : null,
+    opParentKey ? `OpenProject: ${opParentKey}` : null,
     "",
     "### Closed Tickets",
     "",
@@ -73,7 +73,7 @@ export function buildPrBody({
 
 export function buildFixSummary({
   spec,
-  jiraParentKey,
+  opParentKey,
   targetBranch,
   closedTickets = [],
   fixReports = [],
@@ -94,7 +94,7 @@ export function buildFixSummary({
     "",
     `- **Spec:** #${spec.number} (${spec.title})`,
     `- **Branch:** \`${targetBranch}\``,
-    jiraParentKey ? `- **Jira:** ${jiraParentKey}` : null,
+    opParentKey ? `- **OpenProject:** ${opParentKey}` : null,
     `- **Verification:** ${afterEvidence}`,
     "",
     "### Closed Tickets",
@@ -125,7 +125,7 @@ export async function runFinalize({
   cwd = process.cwd(),
   mode,
   parentIssueNumber,
-  jiraParentKey,
+  opParentKey,
   repo,
   targetBranch,
   baseBranch,
@@ -147,7 +147,7 @@ export async function runFinalize({
 
   const config = await loadConfig(cwd);
   const gh = createGitHubClient({ repo, cwd, env, ...(exec ? { exec } : {}) });
-  const jira = jiraParentKey ? createJiraClient({ env, config, fetch: fetchFn }) : null;
+  const op = opParentKey ? createOpenProjectClient({ env, config, fetch: fetchFn }) : null;
 
   const spec = await gh.getIssue(parentIssueNumber);
   const subIssues = await gh.listSubIssues(parentIssueNumber);
@@ -171,7 +171,7 @@ export async function runFinalize({
     const title = prTitle || spec.title.replace(/^Spec:\s*/i, "");
     const body = buildPrBody({
       spec,
-      jiraParentKey,
+      opParentKey,
       targetBranch: branch,
       closedTickets,
       fixReports,
@@ -187,10 +187,10 @@ export async function runFinalize({
       body,
     });
 
-    let jiraStatus = null;
-    if (jira && jiraParentKey) {
-      const transitioned = await jira.transitionIssue(jiraParentKey, "inReview");
-      jiraStatus = transitioned.status;
+    let openProjectStatus = null;
+    if (op && opParentKey) {
+      const transitioned = await op.transitionWorkPackage(opParentKey, "inReview");
+      openProjectStatus = transitioned.status;
     }
 
     return {
@@ -198,8 +198,8 @@ export async function runFinalize({
       mode: "feat",
       pushed,
       parentIssueNumber: Number(parentIssueNumber),
-      jiraParentKey: jiraParentKey || null,
-      jiraStatus,
+      opParentKey: opParentKey || null,
+      openProjectStatus,
       pr,
       closedTickets,
       fixReportCount: fixReports.length,
@@ -208,7 +208,7 @@ export async function runFinalize({
 
   const summaryBody = buildFixSummary({
     spec,
-    jiraParentKey,
+    opParentKey,
     targetBranch: branch,
     closedTickets,
     fixReports,
@@ -217,18 +217,18 @@ export async function runFinalize({
 
   await gh.closeIssue(parentIssueNumber, { comment: summaryBody });
 
-  let jiraStatus = null;
-  if (jira && jiraParentKey) {
-    const transitioned = await jira.transitionIssue(jiraParentKey, "done");
-    jiraStatus = transitioned.status;
+  let openProjectStatus = null;
+  if (op && opParentKey) {
+    const transitioned = await op.transitionWorkPackage(opParentKey, "done");
+    openProjectStatus = transitioned.status;
   }
 
   return {
     ok: true,
     mode: "fix",
     parentIssueNumber: Number(parentIssueNumber),
-    jiraParentKey: jiraParentKey || null,
-    jiraStatus,
+    opParentKey: opParentKey || null,
+    openProjectStatus,
     specClosed: true,
     summaryComment: summaryBody,
     closedTickets,

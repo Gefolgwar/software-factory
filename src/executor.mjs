@@ -1,11 +1,11 @@
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createGitHubClient } from "./github.mjs";
-import { createJiraClient } from "./jira.mjs";
+import { createOpenProjectClient } from "./openproject.mjs";
 import { createHerdrCoordinator } from "./herdr.mjs";
 import {
   defaultExec,
-  extractJiraKey,
+  extractOpenProjectKey,
   loadConfig,
   runConfiguredChecks,
 } from "./shared.mjs";
@@ -57,7 +57,7 @@ export async function runFrontierExecutor({
   const resolvedGitExec = gitExec || defaultExec;
 
   const gh = createGitHubClient({ repo, cwd, env, ...(exec ? { exec } : {}) });
-  const jira = createJiraClient({ env, config, fetch: fetchFn });
+  const op = createOpenProjectClient({ env, config, fetch: fetchFn });
   const coordinator = createHerdrCoordinator({
     ...(exec ? { exec } : {}),
     env,
@@ -90,14 +90,14 @@ export async function runFrontierExecutor({
 
   async function processTicket(issue) {
     const fullIssue = await gh.getIssue(issue.number);
-    const jiraKey = extractJiraKey(fullIssue);
+    const openProjectKey = extractOpenProjectKey(fullIssue);
     let wt = null;
     let pane = null;
 
     try {
       await gh.addLabels(issue.number, ["in-progress"]);
-      if (jiraKey) {
-        await jira.transitionIssue(jiraKey, "inProgress").catch(() => {});
+      if (openProjectKey) {
+        await op.transitionWorkPackage(openProjectKey, "inProgress").catch(() => {});
       }
 
       wt = await createTicketWorktree({
@@ -144,7 +144,7 @@ export async function runFrontierExecutor({
           worktreeBranch: wt.branch,
           title: fullIssue.title,
           issueNumber: issue.number,
-          jiraKey,
+          openProjectKey,
           ...(gitExec ? { exec: gitExec } : {}),
           env,
         });
@@ -182,7 +182,7 @@ export async function runFrontierExecutor({
       const commentBody = [
         `Integrated commit ${merged.commitSha} into \`${targetBranch}\`.`,
         `Verification: ${checkSummary}`,
-        jiraKey ? `Jira: ${jiraKey}` : null,
+        openProjectKey ? `OpenProject: ${openProjectKey}` : null,
       ]
         .filter(Boolean)
         .join("\n");
@@ -190,17 +190,17 @@ export async function runFrontierExecutor({
       await gh.removeLabel(issue.number, "in-progress").catch(() => {});
       await gh.closeIssue(issue.number, { comment: commentBody });
 
-      if (jiraKey) {
-        await jira.addWorklog(jiraKey, {
+      if (openProjectKey) {
+        await op.addWorklog(openProjectKey, {
           timeSpent: "5m",
           comment: `Pane ${pane.paneId} merged commit ${merged.commitSha} into ${targetBranch}. Checks: ${checkSummary}`,
         });
-        await jira.transitionIssue(jiraKey, "done");
+        await op.transitionWorkPackage(openProjectKey, "done");
       }
 
       completed.push({
         issueNumber: issue.number,
-        jiraKey,
+        openProjectKey,
         commitSha: merged.commitSha,
         targetBranch,
         verification: checkSummary,
@@ -209,12 +209,12 @@ export async function runFrontierExecutor({
       await gh.removeLabel(issue.number, "in-progress").catch(() => {});
       await gh.addLabels(issue.number, ["ready-for-human"]).catch(() => {});
       await gh.addComment(issue.number, `Execution failed: ${err.message}`).catch(() => {});
-      if (jiraKey) {
-        await jira.transitionIssue(jiraKey, "blocked").catch(() => {});
+      if (openProjectKey) {
+        await op.transitionWorkPackage(openProjectKey, "blocked").catch(() => {});
       }
       failed.push({
         issueNumber: issue.number,
-        jiraKey,
+        openProjectKey,
         error: err.message,
       });
     } finally {

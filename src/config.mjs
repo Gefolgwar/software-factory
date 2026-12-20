@@ -4,6 +4,10 @@ function isNonEmptyString(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+function isNonEmptyProjectRef(value) {
+  return isNonEmptyString(value) || isPositiveInteger(value);
+}
+
 function isPositiveInteger(value) {
   return Number.isInteger(value) && value >= 1;
 }
@@ -18,33 +22,59 @@ export function validateFactoryConfig(raw) {
     };
   }
 
-  if (!raw.jira || typeof raw.jira !== "object" || Array.isArray(raw.jira)) {
-    errors.push({ field: "jira", message: "jira must be an object." });
+  if (!raw.openproject || typeof raw.openproject !== "object" || Array.isArray(raw.openproject)) {
+    errors.push({ field: "openproject", message: "openproject must be an object." });
   } else {
-    if (!isNonEmptyString(raw.jira.projectKey)) {
-      errors.push({ field: "jira.projectKey", message: "jira.projectKey must be a non-empty string." });
+    if (!isNonEmptyProjectRef(raw.openproject.project)) {
+      errors.push({
+        field: "openproject.project",
+        message: "openproject.project must be a non-empty string or positive integer.",
+      });
     }
-    if (!raw.jira.issueTypes || typeof raw.jira.issueTypes !== "object" || Array.isArray(raw.jira.issueTypes)) {
-      errors.push({ field: "jira.issueTypes", message: "jira.issueTypes must be an object." });
+    if (
+      !raw.openproject.types ||
+      typeof raw.openproject.types !== "object" ||
+      Array.isArray(raw.openproject.types)
+    ) {
+      errors.push({ field: "openproject.types", message: "openproject.types must be an object." });
     } else {
-      if (!isNonEmptyString(raw.jira.issueTypes.parent)) {
-        errors.push({ field: "jira.issueTypes.parent", message: "jira.issueTypes.parent must be a non-empty string." });
+      if (!isNonEmptyProjectRef(raw.openproject.types.parent)) {
+        errors.push({
+          field: "openproject.types.parent",
+          message: "openproject.types.parent must be a non-empty string or positive integer.",
+        });
       }
-      if (!isNonEmptyString(raw.jira.issueTypes.subTask)) {
-        errors.push({ field: "jira.issueTypes.subTask", message: "jira.issueTypes.subTask must be a non-empty string." });
+      if (!isNonEmptyProjectRef(raw.openproject.types.subTask)) {
+        errors.push({
+          field: "openproject.types.subTask",
+          message: "openproject.types.subTask must be a non-empty string or positive integer.",
+        });
       }
     }
-    if (!raw.jira.statuses || typeof raw.jira.statuses !== "object" || Array.isArray(raw.jira.statuses)) {
-      errors.push({ field: "jira.statuses", message: "jira.statuses must be an object." });
+    if (
+      !raw.openproject.statuses ||
+      typeof raw.openproject.statuses !== "object" ||
+      Array.isArray(raw.openproject.statuses)
+    ) {
+      errors.push({ field: "openproject.statuses", message: "openproject.statuses must be an object." });
     } else {
       for (const statusKey of REQUIRED_STATUSES) {
-        if (!isNonEmptyString(raw.jira.statuses[statusKey])) {
+        if (!isNonEmptyProjectRef(raw.openproject.statuses[statusKey])) {
           errors.push({
-            field: `jira.statuses.${statusKey}`,
-            message: `jira.statuses.${statusKey} must be a non-empty string.`,
+            field: `openproject.statuses.${statusKey}`,
+            message: `openproject.statuses.${statusKey} must be a non-empty string or positive integer.`,
           });
         }
       }
+    }
+    if (
+      raw.openproject.timeEntryActivity !== undefined &&
+      !isNonEmptyProjectRef(raw.openproject.timeEntryActivity)
+    ) {
+      errors.push({
+        field: "openproject.timeEntryActivity",
+        message: "openproject.timeEntryActivity must be a non-empty string or positive integer when provided.",
+      });
     }
   }
 
@@ -91,15 +121,18 @@ export function validateFactoryConfig(raw) {
     valid: true,
     errors: [],
     config: {
-      jira: {
-        projectKey: raw.jira.projectKey.trim(),
-        issueTypes: {
-          parent: raw.jira.issueTypes.parent.trim(),
-          subTask: raw.jira.issueTypes.subTask.trim(),
+      openproject: {
+        project: String(raw.openproject.project).trim(),
+        types: {
+          parent: String(raw.openproject.types.parent).trim(),
+          subTask: String(raw.openproject.types.subTask).trim(),
         },
         statuses: Object.fromEntries(
-          REQUIRED_STATUSES.map((k) => [k, raw.jira.statuses[k].trim()])
+          REQUIRED_STATUSES.map((k) => [k, String(raw.openproject.statuses[k]).trim()])
         ),
+        ...(raw.openproject.timeEntryActivity !== undefined
+          ? { timeEntryActivity: String(raw.openproject.timeEntryActivity).trim() }
+          : {}),
       },
       git: {
         defaultBranch: raw.git.defaultBranch.trim(),

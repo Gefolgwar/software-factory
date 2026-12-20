@@ -284,7 +284,7 @@ async function runAuditStageInPane({
 export async function runQualityLoop({
   cwd = process.cwd(),
   parentIssueNumber,
-  jiraParentKey,
+  opParentKey,
   repo,
   targetBranch,
   baseBranch,
@@ -376,7 +376,7 @@ export async function runQualityLoop({
         const engineRes = await findingsRunner({
           cwd,
           parentIssueNumber,
-          jiraParentKey,
+          opParentKey,
           repo,
           targetBranch,
           stage,

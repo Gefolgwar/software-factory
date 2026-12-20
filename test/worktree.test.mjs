@@ -64,18 +64,18 @@ describe("worktree & git branch manager", () => {
     }
   });
 
-  it("formats commit messages with dual-tracker references (#gh-issue, JIRA-KEY)", () => {
+  it("formats commit messages with dual-tracker references (#gh-issue, OP#<id>)", () => {
     assert.equal(
-      formatCommitMessage({ title: "feat: add scheduler", issueNumber: 5, jiraKey: "SF-12" }),
-      "feat: add scheduler (#5, SF-12)"
+      formatCommitMessage({ title: "feat: add scheduler", issueNumber: 5, openProjectKey: "OP#12" }),
+      "feat: add scheduler (#5, OP#12)"
     );
     assert.equal(
       formatCommitMessage({ title: "fix: handle conflict", issueNumber: "#7" }),
       "fix: handle conflict (#7)"
     );
     assert.equal(
-      formatCommitMessage({ title: "chore: update config", jiraKey: "SF-9" }),
-      "chore: update config (SF-9)"
+      formatCommitMessage({ title: "chore: update config", openProjectKey: "OP#9" }),
+      "chore: update config (OP#9)"
     );
   });
 
@@ -113,14 +113,14 @@ describe("worktree & git branch manager", () => {
         worktreeBranch: wt.branch,
         title: "feat: implement feature",
         issueNumber: 5,
-        jiraKey: "SF-5",
+        openProjectKey: "OP#5",
       });
 
       assert.equal(merged.ok, true);
       assert.match(merged.commitSha, /^[0-9a-f]{7,40}$/);
       assert.equal(
         git(repoDir, ["log", "-1", "--pretty=%s", target.branch]),
-        "feat: implement feature (#5, SF-5)"
+        "feat: implement feature (#5, OP#5)"
       );
       assert.equal(readFileSync(path.join(repoDir, "feature.txt"), "utf8"), "hello world\n");
 
@@ -177,7 +177,7 @@ describe("worktree & git branch manager", () => {
         worktreeBranch: wt1.branch,
         title: "fix: version A",
         issueNumber: 11,
-        jiraKey: "SF-11",
+        openProjectKey: "OP#11",
       });
       assert.equal(merge1.ok, true);
 
@@ -188,7 +188,7 @@ describe("worktree & git branch manager", () => {
         worktreeBranch: wt2.branch,
         title: "fix: version B",
         issueNumber: 12,
-        jiraKey: "SF-12",
+        openProjectKey: "OP#12",
       });
       assert.equal(merge2.ok, false);
       assert.equal(merge2.conflict, true);

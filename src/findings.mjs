@@ -1,7 +1,7 @@
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createGitHubClient } from "./github.mjs";
-import { createJiraClient } from "./jira.mjs";
+import { createOpenProjectClient } from "./openproject.mjs";
 import { createHerdrCoordinator } from "./herdr.mjs";
 import {
   defaultExec,
@@ -74,12 +74,12 @@ function buildFixerPrompt(finding, issueNumber, stageLabel, targetBranch, worktr
     .join("\n");
 }
 
-function buildFindingIssueBody(finding, stageLabel, jiraKey) {
+function buildFindingIssueBody(finding, stageLabel, openProjectKey) {
   return [
     `Stage: \`${stageLabel}\``,
     finding.severity ? `Severity: \`${finding.severity}\`` : null,
     finding.file ? `File: \`${finding.file}\`` : null,
-    jiraKey ? `Jira: ${jiraKey}` : null,
+    openProjectKey ? `OpenProject: ${openProjectKey}` : null,
     "",
     finding.description || finding.title,
   ]
@@ -90,7 +90,7 @@ function buildFindingIssueBody(finding, stageLabel, jiraKey) {
 export async function runFindingsEngine({
   cwd = process.cwd(),
   parentIssueNumber,
-  jiraParentKey,
+  opParentKey,
   repo,
   targetBranch,
   stage,
@@ -117,7 +117,7 @@ export async function runFindingsEngine({
   const resolvedGitExec = gitExec || defaultExec;
 
   const gh = createGitHubClient({ repo, cwd, env, ...(exec ? { exec } : {}) });
-  const jira = jiraParentKey ? createJiraClient({ env, config, fetch: fetchFn }) : null;
+  const op = opParentKey ? createOpenProjectClient({ env, config, fetch: fetchFn }) : null;
   const coordinator = createHerdrCoordinator({
     ...(exec ? { exec } : {}),
     env,
@@ -133,7 +133,7 @@ export async function runFindingsEngine({
     const title = finding.title || `Finding (${stageLabel})`;
     let issueNumber = finding.issueNumber;
     let issueUrl = finding.issueUrl || null;
-    let jiraKey = finding.jiraKey || null;
+    let openProjectKey = finding.openProjectKey || null;
     let createdNewIssue = false;
 
     if (!issueNumber) {
@@ -148,27 +148,26 @@ export async function runFindingsEngine({
       createdNewIssue = true;
     }
 
-    if (jira && !jiraKey) {
-      const subTask = await jira.createSubTask({
-        parentKey: jiraParentKey,
+    if (op && !openProjectKey) {
+      const subTask = await op.createSubTask({
+        parentKey: opParentKey,
         summary: `[${stageLabel}] ${title}`,
         description: [finding.description || title, issueUrl ? `GitHub: ${issueUrl}` : null].filter(Boolean).join("\n"),
-        labels: [stageLabel.replace(":", "-")],
       });
-      jiraKey = subTask.key;
+      openProjectKey = subTask.key;
       if (issueUrl) {
-        await jira.linkGitHubUrl(jiraKey, { url: issueUrl, title: `GH #${issueNumber}: ${title}` }).catch(() => {});
+        await op.linkGitHubUrl(openProjectKey, { url: issueUrl, title: `GH #${issueNumber}: ${title}` }).catch(() => {});
       }
       if (createdNewIssue) {
         await gh.updateIssue(issueNumber, {
-          body: buildFindingIssueBody(finding, stageLabel, jiraKey),
+          body: buildFindingIssueBody(finding, stageLabel, openProjectKey),
         }).catch(() => {});
       } else {
-        await gh.addComment(issueNumber, `Jira: ${jiraKey}`).catch(() => {});
+        await gh.addComment(issueNumber, `OpenProject: ${openProjectKey}`).catch(() => {});
       }
     }
 
-    createdRecords.push({ finding, issueNumber, issueUrl, jiraKey });
+    createdRecords.push({ finding, issueNumber, issueUrl, openProjectKey });
   }
 
   const capExceeded = stagePass > maxStagePasses || totalPasses > maxTotalPasses;
@@ -179,12 +178,12 @@ export async function runFindingsEngine({
         rec.issueNumber,
         `Escalated to \`ready-for-human\`: rework cap exceeded (stage pass ${stagePass}/${maxStagePasses}, pipeline pass ${totalPasses}/${maxTotalPasses}).`
       );
-      if (jira && rec.jiraKey) {
-        await jira.transitionIssue(rec.jiraKey, "blocked");
+      if (op && rec.openProjectKey) {
+        await op.transitionWorkPackage(rec.openProjectKey, "blocked");
       }
       escalatedFindings.push({
         issueNumber: rec.issueNumber,
-        jiraKey: rec.jiraKey,
+        openProjectKey: rec.openProjectKey,
         stageLabel,
         reason: `Rework cap exceeded (stage ${stagePass}/${maxStagePasses}, total ${totalPasses}/${maxTotalPasses})`,
       });
@@ -205,8 +204,8 @@ export async function runFindingsEngine({
       let pane = null;
       try {
         await gh.addLabels(rec.issueNumber, ["in-progress"]);
-        if (jira && rec.jiraKey) {
-          await jira.transitionIssue(rec.jiraKey, "inProgress").catch(() => {});
+        if (op && rec.openProjectKey) {
+          await op.transitionWorkPackage(rec.openProjectKey, "inProgress").catch(() => {});
         }
 
         wt = await createTicketWorktree({
@@ -251,7 +250,7 @@ export async function runFindingsEngine({
           worktreeBranch: wt.branch,
           title: `fix(${stage}): ${rec.finding.title}`,
           issueNumber: rec.issueNumber,
-          jiraKey: rec.jiraKey,
+          openProjectKey: rec.openProjectKey,
           ...(gitExec ? { exec: gitExec } : {}),
           env,
         });
@@ -284,18 +283,18 @@ export async function runFindingsEngine({
         await gh.addComment(rec.issueNumber, fixReportBody);
         await gh.closeIssue(rec.issueNumber);
 
-        if (jira && rec.jiraKey) {
-          await jira.addWorklog(rec.jiraKey, {
+        if (op && rec.openProjectKey) {
+          await op.addWorklog(rec.openProjectKey, {
             timeSpent: "3m",
             comment: `Pane ${pane.paneId} resolved ${stageLabel} #${rec.issueNumber} at commit ${merged.commitSha}. Verification: ${verificationOutput}`,
           });
-          await jira.transitionIssue(rec.jiraKey, "done");
+          await op.transitionWorkPackage(rec.openProjectKey, "done");
         }
 
         resolved.push({
           issueNumber: rec.issueNumber,
           issueUrl: rec.issueUrl,
-          jiraKey: rec.jiraKey,
+          openProjectKey: rec.openProjectKey,
           stageLabel,
           commitSha: merged.commitSha,
           fixReport: fixReportBody,
@@ -304,12 +303,12 @@ export async function runFindingsEngine({
         await gh.removeLabel(rec.issueNumber, "in-progress").catch(() => {});
         await gh.addLabels(rec.issueNumber, ["ready-for-human"]).catch(() => {});
         await gh.addComment(rec.issueNumber, `Escalated to \`ready-for-human\`: ${err.message}`).catch(() => {});
-        if (jira && rec.jiraKey) {
-          await jira.transitionIssue(rec.jiraKey, "blocked").catch(() => {});
+        if (op && rec.openProjectKey) {
+          await op.transitionWorkPackage(rec.openProjectKey, "blocked").catch(() => {});
         }
         escalatedFindings.push({
           issueNumber: rec.issueNumber,
-          jiraKey: rec.jiraKey,
+          openProjectKey: rec.openProjectKey,
           stageLabel,
           reason: err.message,
         });

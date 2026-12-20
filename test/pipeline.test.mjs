@@ -248,22 +248,22 @@ describe("factory pipeline", () => {
     });
   });
 
-  describe("publishPlan (GitHub Spec + blocked_by sub-issues + Jira parent/sub-tasks)", () => {
-    it("publishes Spec, sub-issues with native blocked_by edges, and synced Jira Parent/Sub-tasks without writing repo files", async () => {
+  describe("publishPlan (GitHub Spec + blocked_by sub-issues + OpenProject parent/child + relations)", () => {
+    it("publishes Spec, sub-issues with native blocked_by edges, and synced OpenProject Parent/Child work packages + blocked relations without writing repo files", async () => {
       const dir = createContributionRepo("# Contribution Guidelines\nUse ESM and node:test.\n");
       mkdirSync(path.join(dir, ".claude"), { recursive: true });
       writeFileSync(
         path.join(dir, ".claude", "factory.json"),
         JSON.stringify({
-          jira: {
-            projectKey: "SF",
-            issueTypes: { parent: "Story", subTask: "Sub-task" },
+          openproject: {
+            project: "software-factory",
+            types: { parent: "Feature", subTask: "Task" },
             statuses: {
-              todo: "To Do",
-              inProgress: "In Progress",
-              inReview: "In Review",
-              done: "Done",
-              blocked: "Blocked",
+              todo: "New",
+              inProgress: "In progress",
+              inReview: "In testing",
+              done: "Closed",
+              blocked: "On hold",
             },
           },
           git: { defaultBranch: "main" },
@@ -273,12 +273,13 @@ describe("factory pipeline", () => {
       );
 
       let nextGhNumber = 100;
-      let nextJiraSeq = 10;
+      let nextOpId = 10;
       const createdGhIssues = [];
       const createdSubEdges = [];
       const createdBlockers = [];
-      const createdJira = [];
-      const jiraLinks = [];
+      const createdWorkPackages = [];
+      const opLinks = [];
+      const opRelations = [];
 
       const mockExec = async (cmd, args, opts) => {
         assert.equal(cmd, "gh");
@@ -318,22 +319,53 @@ describe("factory pipeline", () => {
       };
 
       const mockFetch = async (url, init = {}) => {
-        if (url.endsWith("/rest/api/3/issue") && init.method === "POST") {
-          const payload = JSON.parse(init.body);
-          const key = `SF-${nextJiraSeq++}`;
-          createdJira.push({ key, fields: payload.fields });
+        if (url.includes("/api/v3/projects?filters=")) {
           return {
             ok: true,
-            status: 201,
-            text: async () => JSON.stringify({ id: `j-${key}`, key }),
+            status: 200,
+            text: async () => JSON.stringify({ _embedded: { elements: [{ id: 7, identifier: "software-factory" }] } }),
           };
         }
-        if (url.includes("/remotelink") && init.method === "POST") {
-          jiraLinks.push(JSON.parse(init.body));
+        if (url.endsWith("/api/v3/projects/7/types")) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              _embedded: {
+                elements: [
+                  { id: 1, name: "Task", _links: { self: { href: "/api/v3/types/1" } } },
+                  { id: 4, name: "Feature", _links: { self: { href: "/api/v3/types/4" } } },
+                ],
+              },
+            }),
+          };
+        }
+        if (url.endsWith("/api/v3/work_packages") && init.method === "POST") {
+          const payload = JSON.parse(init.body);
+          const id = nextOpId++;
+          const key = `OP#${id}`;
+          createdWorkPackages.push({ id, key, payload });
           return {
             ok: true,
             status: 201,
-            text: async () => JSON.stringify({ id: "rl-1", self: url }),
+            text: async () => JSON.stringify({ id, subject: payload.subject }),
+          };
+        }
+        if (/\/api\/v3\/work_packages\/\d+\/activities$/.test(url) && init.method === "POST") {
+          opLinks.push(JSON.parse(init.body));
+          return {
+            ok: true,
+            status: 201,
+            text: async () => JSON.stringify({ id: 901 }),
+          };
+        }
+        const relMatch = url.match(/\/api\/v3\/work_packages\/(\d+)\/relations$/);
+        if (relMatch && init.method === "POST") {
+          opRelations.push({ fromId: relMatch[1], ...JSON.parse(init.body) });
+          return {
+            ok: true,
+            status: 201,
+            text: async () => JSON.stringify({ id: 701, type: "blocks" }),
           };
         }
         throw new Error(`Unexpected fetch: ${init.method} ${url}`);
@@ -368,9 +400,8 @@ describe("factory pipeline", () => {
             },
           ],
           env: {
-            JIRA_BASE_URL: "https://jira.example.com",
-            JIRA_EMAIL: "bot@example.com",
-            JIRA_API_TOKEN: "secret",
+            OPENPROJECT_BASE_URL: "https://openproject.example.com",
+            OPENPROJECT_API_TOKEN: "secret",
           },
           exec: mockExec,
           fetch: mockFetch,
@@ -379,25 +410,31 @@ describe("factory pipeline", () => {
         assert.equal(published.ok, true);
         assert.equal(published.specIssue.number, 100);
         assert.deepEqual(createdGhIssues[0].labels, ["spec", "ready-for-agent"]);
-        assert.equal(published.jiraParent.key, "SF-10");
+        assert.equal(published.opParent.key, "OP#10");
         assert.equal(published.tickets.length, 2);
         assert.equal(published.tickets[0].issueNumber, 101);
-        assert.equal(published.tickets[0].jiraKey, "SF-11");
+        assert.equal(published.tickets[0].openProjectKey, "OP#11");
         assert.equal(published.tickets[1].issueNumber, 102);
-        assert.equal(published.tickets[1].jiraKey, "SF-12");
+        assert.equal(published.tickets[1].openProjectKey, "OP#12");
 
         // Verify native sub-issues and blocked_by edge
         assert.equal(createdSubEdges.length, 2);
         assert.equal(createdBlockers.length, 1);
         assert.deepEqual(createdBlockers[0], { issueNumber: 102, blockerId: 5101 });
 
-        // Verify Jira parent & sub-tasks + remote links
-        assert.equal(createdJira[0].fields.issuetype.name, "Story");
-        assert.equal(createdJira[1].fields.issuetype.name, "Sub-task");
-        assert.equal(createdJira[1].fields.parent.key, "SF-10");
-        assert.equal(jiraLinks.length, 3);
-        assert.match(createdGhIssues[0].body, /SF-10/);
-        assert.match(createdGhIssues[1].body, /SF-11/);
+        // Verify OpenProject parent & child work packages + activity links + blocked relation
+        assert.equal(createdWorkPackages[0].payload._links.type.href, "/api/v3/types/4");
+        assert.equal(createdWorkPackages[1].payload._links.type.href, "/api/v3/types/1");
+        assert.equal(createdWorkPackages[1].payload._links.parent.href, "/api/v3/work_packages/10");
+        assert.equal(opLinks.length, 3);
+        assert.equal(opRelations.length, 1);
+        assert.deepEqual(opRelations[0], {
+          fromId: "12",
+          type: "blocked",
+          _links: { to: { href: "/api/v3/work_packages/11" } },
+        });
+        assert.match(createdGhIssues[0].body, /OP#10/);
+        assert.match(createdGhIssues[1].body, /OP#11/);
 
         // Zero repo MD clutter
         assert.deepEqual(readdirSync(dir).sort(), [".claude", "docs"]);
@@ -418,15 +455,15 @@ describe("factory pipeline", () => {
       writeFileSync(
         path.join(dir, ".claude", "factory.json"),
         JSON.stringify({
-          jira: {
-            projectKey: "SF",
-            issueTypes: { parent: "Story", subTask: "Sub-task" },
+          openproject: {
+            project: "software-factory",
+            types: { parent: "Feature", subTask: "Task" },
             statuses: {
-              todo: "To Do",
-              inProgress: "In Progress",
-              inReview: "In Review",
-              done: "Done",
-              blocked: "Blocked",
+              todo: "New",
+              inProgress: "In progress",
+              inReview: "In testing",
+              done: "Closed",
+              blocked: "On hold",
             },
           },
           git: { defaultBranch: "main", branchPattern: "feat/<slug>" },
@@ -446,9 +483,9 @@ describe("factory pipeline", () => {
     it("resumes at implementation phase when open implementation sub-issues remain without duplicating issues", async () => {
       const dir = initRepoWithBranch("feat/spec-42");
       const issues = new Map([
-        [42, { id: 4200, number: 42, title: "Spec: Audit", state: "open", html_url: "https://github.com/o/r/issues/42", labels: [{ name: "spec" }], body: "Mode: `feat`\nJira: SF-100" }],
-        [43, { id: 4300, number: 43, title: "1. Done slice", state: "closed", html_url: "https://github.com/o/r/issues/43", labels: [{ name: "ready-for-agent" }], body: "Jira: SF-101" }],
-        [44, { id: 4400, number: 44, title: "2. Open slice", state: "open", html_url: "https://github.com/o/r/issues/44", labels: [{ name: "ready-for-agent" }], body: "Jira: SF-102" }],
+        [42, { id: 4200, number: 42, title: "Spec: Audit", state: "open", html_url: "https://github.com/o/r/issues/42", labels: [{ name: "spec" }], body: "Mode: `feat`\nOpenProject: OP#100" }],
+        [43, { id: 4300, number: 43, title: "1. Done slice", state: "closed", html_url: "https://github.com/o/r/issues/43", labels: [{ name: "ready-for-agent" }], body: "OpenProject: OP#101" }],
+        [44, { id: 4400, number: 44, title: "2. Open slice", state: "open", html_url: "https://github.com/o/r/issues/44", labels: [{ name: "ready-for-agent" }], body: "OpenProject: OP#102" }],
       ]);
 
       const mockExec = async (cmd, args) => {
@@ -467,20 +504,20 @@ describe("factory pipeline", () => {
       };
 
       const mockFetch = async (url) => {
-        if (url.includes("/rest/api/3/issue/SF-100")) {
+        if (url.endsWith("/api/v3/work_packages/100")) {
           return {
             ok: true,
             status: 200,
             text: async () => JSON.stringify({
-              id: "100",
-              key: "SF-100",
-              fields: {
-                summary: "Spec: Audit",
-                status: { name: "In Progress" },
-                issuetype: { name: "Story" },
-                subtasks: [
-                  { id: "101", key: "SF-101", fields: { summary: "1. Done slice", status: { name: "Done" } } },
-                  { id: "102", key: "SF-102", fields: { summary: "2. Open slice", status: { name: "To Do" } } },
+              id: 100,
+              subject: "Spec: Audit",
+              lockVersion: 2,
+              _links: {
+                status: { title: "In progress" },
+                type: { title: "Feature" },
+                children: [
+                  { href: "/api/v3/work_packages/101", title: "1. Done slice" },
+                  { href: "/api/v3/work_packages/102", title: "2. Open slice" },
                 ],
               },
             }),
@@ -495,9 +532,8 @@ describe("factory pipeline", () => {
           repo: "Gefolgwar/software-factory",
           specIssueNumber: 42,
           env: {
-            JIRA_BASE_URL: "https://jira.example.com",
-            JIRA_EMAIL: "bot@example.com",
-            JIRA_API_TOKEN: "secret",
+            OPENPROJECT_BASE_URL: "https://openproject.example.com",
+            OPENPROJECT_API_TOKEN: "secret",
           },
           exec: mockExec,
           fetch: mockFetch,
@@ -507,7 +543,7 @@ describe("factory pipeline", () => {
         assert.equal(state.resumePhase, "implement");
         assert.equal(state.mode, "feat");
         assert.equal(state.currentBranch, "feat/spec-42");
-        assert.equal(state.jiraParentKey, "SF-100");
+        assert.equal(state.opParentKey, "OP#100");
         assert.deepEqual(state.frontier.map((f) => f.number), [44]);
         assert.deepEqual(state.closedSubIssues.map((i) => i.number), [43]);
         assert.equal(state.openFindings.length, 0);
@@ -530,7 +566,7 @@ describe("factory pipeline", () => {
               state: "open",
               html_url: "https://github.com/o/r/issues/50",
               labels: [{ name: "spec" }],
-              body: "Mode: `fix`\nJira: SF-200",
+              body: "Mode: `fix`\nOpenProject: OP#200",
             }),
             stderr: "",
           };
@@ -563,7 +599,7 @@ describe("factory pipeline", () => {
               state: "open",
               html_url: "https://github.com/o/r/issues/50",
               labels: [{ name: "spec" }],
-              body: "Mode: `fix`\nJira: SF-200",
+              body: "Mode: `fix`\nOpenProject: OP#200",
             }),
             stderr: "",
           };
@@ -585,9 +621,10 @@ describe("factory pipeline", () => {
         ok: true,
         status: 200,
         text: async () => JSON.stringify({
-          id: "200",
-          key: "SF-200",
-          fields: { summary: "Spec: Fix login", status: { name: "In Progress" }, issuetype: { name: "Story" }, subtasks: [] },
+          id: 200,
+          subject: "Spec: Fix login",
+          lockVersion: 1,
+          _links: { status: { title: "In progress" }, type: { title: "Feature" }, children: [] },
         }),
       });
 
@@ -597,9 +634,8 @@ describe("factory pipeline", () => {
           repo: "Gefolgwar/software-factory",
           specIssueNumber: 50,
           env: {
-            JIRA_BASE_URL: "https://jira.example.com",
-            JIRA_EMAIL: "bot@example.com",
-            JIRA_API_TOKEN: "secret",
+            OPENPROJECT_BASE_URL: "https://openproject.example.com",
+            OPENPROJECT_API_TOKEN: "secret",
           },
           exec: mockExecWithFinding,
           fetch: mockFetch,
@@ -613,9 +649,8 @@ describe("factory pipeline", () => {
           repo: "Gefolgwar/software-factory",
           specIssueNumber: 50,
           env: {
-            JIRA_BASE_URL: "https://jira.example.com",
-            JIRA_EMAIL: "bot@example.com",
-            JIRA_API_TOKEN: "secret",
+            OPENPROJECT_BASE_URL: "https://openproject.example.com",
+            OPENPROJECT_API_TOKEN: "secret",
           },
           exec: mockExecAllClosed,
           fetch: mockFetch,
@@ -642,15 +677,15 @@ describe("factory pipeline", () => {
       writeFileSync(
         path.join(dir, ".claude", "factory.json"),
         JSON.stringify({
-          jira: {
-            projectKey: "SF",
-            issueTypes: { parent: "Story", subTask: "Sub-task" },
+          openproject: {
+            project: "software-factory",
+            types: { parent: "Feature", subTask: "Task" },
             statuses: {
-              todo: "To Do",
-              inProgress: "In Progress",
-              inReview: "In Review",
-              done: "Done",
-              blocked: "Blocked",
+              todo: "New",
+              inProgress: "In progress",
+              inReview: "In testing",
+              done: "Closed",
+              blocked: "On hold",
             },
           },
           git: { defaultBranch: "main", branchPattern: "feat/<slug>" },
@@ -745,14 +780,33 @@ describe("factory pipeline", () => {
       };
 
       const mockFetch = async (url, init = {}) => {
-        if (url.includes("/rest/api/3/project/SF")) {
-          return { ok: true, status: 200, json: async () => ({ key: "SF" }) };
+        if (url.includes("/api/v3/projects?filters=")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ _embedded: { elements: [{ id: 7, identifier: "software-factory" }] } }),
+            text: async () => JSON.stringify({ _embedded: { elements: [{ id: 7, identifier: "software-factory" }] } }),
+          };
         }
-        if (url.endsWith("/rest/api/3/issue") && init.method === "POST") {
-          return { ok: true, status: 201, text: async () => JSON.stringify({ id: "j-1", key: "SF-300" }) };
+        if (url.endsWith("/api/v3/projects/7/types")) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              _embedded: {
+                elements: [
+                  { id: 1, name: "Task" },
+                  { id: 4, name: "Feature" },
+                ],
+              },
+            }),
+          };
         }
-        if (url.includes("/remotelink") && init.method === "POST") {
-          return { ok: true, status: 201, text: async () => JSON.stringify({ id: "rl-1", self: url }) };
+        if (url.endsWith("/api/v3/work_packages") && init.method === "POST") {
+          return { ok: true, status: 201, text: async () => JSON.stringify({ id: 300 }) };
+        }
+        if (/\/api\/v3\/work_packages\/\d+\/activities$/.test(url) && init.method === "POST") {
+          return { ok: true, status: 201, text: async () => JSON.stringify({ id: 901 }) };
         }
         throw new Error(`Unexpected fetch: ${url}`);
       };
@@ -787,9 +841,8 @@ describe("factory pipeline", () => {
           env: {
             ...process.env,
             HERDR_ENV: "1",
-            JIRA_BASE_URL: "https://jira.example.com",
-            JIRA_EMAIL: "bot@example.com",
-            JIRA_API_TOKEN: "secret",
+            OPENPROJECT_BASE_URL: "https://openproject.example.com",
+            OPENPROJECT_API_TOKEN: "secret",
           },
           exec: mockExec,
           fetch: mockFetch,
@@ -816,9 +869,8 @@ describe("factory pipeline", () => {
           env: {
             ...process.env,
             HERDR_ENV: "1",
-            JIRA_BASE_URL: "https://jira.example.com",
-            JIRA_EMAIL: "bot@example.com",
-            JIRA_API_TOKEN: "secret",
+            OPENPROJECT_BASE_URL: "https://openproject.example.com",
+            OPENPROJECT_API_TOKEN: "secret",
           },
           exec: mockExec,
           fetch: mockFetch,
@@ -836,13 +888,13 @@ describe("factory pipeline", () => {
           runQuality: async (opts) => {
             stageOrder.push(`quality:${opts.startStage || "review"}`);
             assert.equal(opts.targetBranch, "feat/audit-trail");
-            assert.equal(opts.jiraParentKey, "SF-300");
+            assert.equal(opts.opParentKey, "OP#300");
             return { ok: true, escalated: false, totalPasses: 0, stages: [] };
           },
           runFinalizer: async (opts) => {
             stageOrder.push(`finalize:${opts.mode}`);
             assert.equal(opts.targetBranch, "feat/audit-trail");
-            assert.equal(opts.jiraParentKey, "SF-300");
+            assert.equal(opts.opParentKey, "OP#300");
             return { ok: true, mode: opts.mode, pr: { number: 88, url: "https://github.com/o/r/pull/88" } };
           },
         });
@@ -885,7 +937,7 @@ describe("factory pipeline", () => {
                 state: "open",
                 html_url: "https://github.com/o/r/issues/77",
                 labels: [{ name: "spec" }],
-                body: "Mode: `feat`\nJira: SF-77",
+                body: "Mode: `feat`\nOpenProject: OP#77",
               }),
               stderr: "",
             };
@@ -911,17 +963,18 @@ describe("factory pipeline", () => {
       };
 
       const mockFetch = async (url) => {
-        if (url.includes("/rest/api/3/project/SF")) {
-          return { ok: true, status: 200, json: async () => ({ key: "SF" }) };
+        if (url.includes("/api/v3/projects?filters=")) {
+          return { ok: true, status: 200, json: async () => ({ _embedded: { elements: [{ id: 7, identifier: "software-factory" }] } }) };
         }
-        if (url.includes("/rest/api/3/issue/SF-77")) {
+        if (url.endsWith("/api/v3/work_packages/77")) {
           return {
             ok: true,
             status: 200,
             text: async () => JSON.stringify({
-              id: "77",
-              key: "SF-77",
-              fields: { summary: "Spec: Resume Demo", status: { name: "In Progress" }, issuetype: { name: "Story" }, subtasks: [] },
+              id: 77,
+              subject: "Spec: Resume Demo",
+              lockVersion: 1,
+              _links: { status: { title: "In progress" }, type: { title: "Feature" }, children: [] },
             }),
           };
         }
@@ -936,9 +989,8 @@ describe("factory pipeline", () => {
           env: {
             ...process.env,
             HERDR_ENV: "1",
-            JIRA_BASE_URL: "https://jira.example.com",
-            JIRA_EMAIL: "bot@example.com",
-            JIRA_API_TOKEN: "secret",
+            OPENPROJECT_BASE_URL: "https://openproject.example.com",
+            OPENPROJECT_API_TOKEN: "secret",
           },
           exec: mockExec,
           fetch: mockFetch,
@@ -995,7 +1047,7 @@ describe("factory pipeline", () => {
                 state: "open",
                 html_url: "https://github.com/o/r/issues/88",
                 labels: [{ name: "spec" }, { name: "approved" }],
-                body: "Mode: `feat`\nJira: SF-88",
+                body: "Mode: `feat`\nOpenProject: OP#88",
               }),
               stderr: "",
             };
@@ -1012,7 +1064,7 @@ describe("factory pipeline", () => {
                   state: openFinding ? "open" : "closed",
                   html_url: "https://github.com/o/r/issues/90",
                   labels: [{ name: "factory:architecture" }, { name: "ready-for-agent" }],
-                  body: "Jira: SF-90\nFile: index.mjs\nFix shallow seam",
+                  body: "OpenProject: OP#90\nFile: index.mjs\nFix shallow seam",
                 },
               ]),
               stderr: "",
@@ -1029,17 +1081,18 @@ describe("factory pipeline", () => {
       };
 
       const mockFetch = async (url) => {
-        if (url.includes("/rest/api/3/project/SF")) {
-          return { ok: true, status: 200, json: async () => ({ key: "SF" }) };
+        if (url.includes("/api/v3/projects?filters=")) {
+          return { ok: true, status: 200, json: async () => ({ _embedded: { elements: [{ id: 7, identifier: "software-factory" }] } }) };
         }
-        if (url.includes("/rest/api/3/issue/SF-88")) {
+        if (url.endsWith("/api/v3/work_packages/88")) {
           return {
             ok: true,
             status: 200,
             text: async () => JSON.stringify({
-              id: "88",
-              key: "SF-88",
-              fields: { summary: "Spec: Quality Resume", status: { name: "In Progress" }, issuetype: { name: "Story" }, subtasks: [] },
+              id: 88,
+              subject: "Spec: Quality Resume",
+              lockVersion: 1,
+              _links: { status: { title: "In progress" }, type: { title: "Feature" }, children: [] },
             }),
           };
         }
@@ -1054,9 +1107,8 @@ describe("factory pipeline", () => {
           env: {
             ...process.env,
             HERDR_ENV: "1",
-            JIRA_BASE_URL: "https://jira.example.com",
-            JIRA_EMAIL: "bot@example.com",
-            JIRA_API_TOKEN: "secret",
+            OPENPROJECT_BASE_URL: "https://openproject.example.com",
+            OPENPROJECT_API_TOKEN: "secret",
           },
           exec: mockExec,
           fetch: mockFetch,
@@ -1091,9 +1143,8 @@ describe("factory pipeline", () => {
           env: {
             ...process.env,
             HERDR_ENV: "1",
-            JIRA_BASE_URL: "https://jira.example.com",
-            JIRA_EMAIL: "bot@example.com",
-            JIRA_API_TOKEN: "secret",
+            OPENPROJECT_BASE_URL: "https://openproject.example.com",
+            OPENPROJECT_API_TOKEN: "secret",
           },
           exec: mockExec,
           fetch: mockFetch,
@@ -1131,7 +1182,7 @@ describe("factory pipeline", () => {
         state: "open",
         html_url: "https://github.com/o/r/issues/600",
         labels: [{ name: "spec" }],
-        body: "Mode: `feat`\nJira: SF-600\n\n## Problem Statement\nNeed feature.\n\n## Solution\nBuild feature.\n\n## User Stories\n1. US-1: Use feature\n\n## Testing Decisions\nTest via node:test.",
+        body: "Mode: `feat`\nOpenProject: OP#600\n\n## Problem Statement\nNeed feature.\n\n## Solution\nBuild feature.\n\n## User Stories\n1. US-1: Use feature\n\n## Testing Decisions\nTest via node:test.",
       };
 
       const mockExec = async (cmd, args, opts) => {
@@ -1175,17 +1226,38 @@ describe("factory pipeline", () => {
       };
 
       const mockFetch = async (url, init = {}) => {
-        if (url.includes("/rest/api/3/project/SF")) {
-          return { ok: true, status: 200, json: async () => ({ key: "SF" }) };
+        if (url.includes("/api/v3/projects?filters=")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ _embedded: { elements: [{ id: 7, identifier: "software-factory" }] } }),
+            text: async () => JSON.stringify({ _embedded: { elements: [{ id: 7, identifier: "software-factory" }] } }),
+          };
         }
-        if (url.includes("/rest/api/3/issue/SF-600")) {
-          return { ok: true, status: 200, text: async () => JSON.stringify({ id: "600", key: "SF-600", fields: { summary: "Spec", status: { name: "To Do" }, issuetype: { name: "Story" }, subtasks: [] } }) };
+        if (url.endsWith("/api/v3/projects/7/types")) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ _embedded: { elements: [{ id: 1, name: "Task" }, { id: 4, name: "Feature" }] } }),
+          };
         }
-        if (url.endsWith("/rest/api/3/issue") && init.method === "POST") {
-          return { ok: true, status: 201, text: async () => JSON.stringify({ id: "601", key: "SF-601" }) };
+        if (url.endsWith("/api/v3/work_packages/600")) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              id: 600,
+              subject: "Spec",
+              lockVersion: 1,
+              _links: { status: { title: "New" }, type: { title: "Feature" }, children: [] },
+            }),
+          };
         }
-        if (url.includes("/remotelink") && init.method === "POST") {
-          return { ok: true, status: 201, text: async () => JSON.stringify({ id: "rl-1", self: url }) };
+        if (url.endsWith("/api/v3/work_packages") && init.method === "POST") {
+          return { ok: true, status: 201, text: async () => JSON.stringify({ id: 601 }) };
+        }
+        if (/\/api\/v3\/work_packages\/\d+\/activities$/.test(url) && init.method === "POST") {
+          return { ok: true, status: 201, text: async () => JSON.stringify({ id: 901 }) };
         }
         throw new Error(`Unexpected fetch: ${url}`);
       };
@@ -1212,7 +1284,7 @@ describe("factory pipeline", () => {
               { id: "T1", title: "1. Slice", storyRefs: ["US-1"], acceptanceCriteria: ["Passes node:test"], blockedBy: [] },
             ],
           },
-          env: { ...process.env, HERDR_ENV: "1", JIRA_BASE_URL: "https://jira.example.com", JIRA_EMAIL: "bot@example.com", JIRA_API_TOKEN: "secret" },
+          env: { ...process.env, HERDR_ENV: "1", OPENPROJECT_BASE_URL: "https://openproject.example.com", OPENPROJECT_API_TOKEN: "secret" },
           exec: mockExec,
           fetch: mockFetch,
         });
@@ -1226,7 +1298,7 @@ describe("factory pipeline", () => {
           repo: "Gefolgwar/software-factory",
           args: "--resume #600",
           approved: true,
-          env: { ...process.env, HERDR_ENV: "1", JIRA_BASE_URL: "https://jira.example.com", JIRA_EMAIL: "bot@example.com", JIRA_API_TOKEN: "secret" },
+          env: { ...process.env, HERDR_ENV: "1", OPENPROJECT_BASE_URL: "https://openproject.example.com", OPENPROJECT_API_TOKEN: "secret" },
           exec: mockExec,
           fetch: mockFetch,
           runExecutor: async (opts) => {

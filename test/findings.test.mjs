@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { runFindingsEngine } from "../src/findings.mjs";
@@ -22,15 +22,15 @@ function createTempProject({ defaultBranch = "main", maxReworkPasses = 2 } = {})
   writeFileSync(
     path.join(dir, ".claude", "factory.json"),
     JSON.stringify({
-      jira: {
-        projectKey: "SF",
-        issueTypes: { parent: "Story", subTask: "Sub-task" },
+      openproject: {
+        project: "software-factory",
+        types: { parent: "Feature", subTask: "Task" },
         statuses: {
-          todo: "To Do",
-          inProgress: "In Progress",
-          inReview: "In Review",
-          done: "Done",
-          blocked: "Blocked",
+          todo: "New",
+          inProgress: "In progress",
+          inReview: "In testing",
+          done: "Closed",
+          blocked: "On hold",
         },
       },
       git: { defaultBranch, branchPattern: "feat/<slug>" },
@@ -52,7 +52,7 @@ function createTempProject({ defaultBranch = "main", maxReworkPasses = 2 } = {})
 }
 
 describe("Tagged Finding -> Fix -> Report engine", () => {
-  it("creates tagged GitHub sub-issue and Jira sub-task BEFORE fixing, dispatches fixer in worktree, posts structured Fix Report before closing, and transitions Jira to done", async () => {
+  it("creates tagged GitHub sub-issue and OpenProject child work package BEFORE fixing, dispatches fixer in worktree, posts structured Fix Report before closing, and transitions OpenProject to done", async () => {
     const repoDir = createTempProject();
     const tempBase = mkdtempSync(path.join(tmpdir(), "sf-find-wt-"));
     const events = [];
@@ -60,11 +60,11 @@ describe("Tagged Finding -> Fix -> Report engine", () => {
     const createdSubTasks = [];
     const ghComments = [];
     const ghClosures = [];
-    const jiraTransitions = [];
-    const jiraWorklogs = [];
+    const opTransitions = [];
+    const opWorklogs = [];
     const paneWorktrees = new Map();
     let nextIssueNum = 100;
-    let nextJiraNum = 50;
+    let nextOpId = 50;
     let nextPane = 1;
 
     const mockGhExec = async (cmd, args, opts) => {
@@ -167,40 +167,80 @@ describe("Tagged Finding -> Fix -> Report engine", () => {
     };
 
     const mockFetch = async (url, init = {}) => {
-      if (url.endsWith("/rest/api/3/issue") && init.method === "POST") {
-        const key = `SF-${nextJiraNum++}`;
-        const body = JSON.parse(init.body);
-        createdSubTasks.push({ key, body });
-        events.push(`jira:create-subtask:${key}`);
-        return { ok: true, status: 201, text: async () => JSON.stringify({ id: "100", key }) };
+      if (url.includes("/api/v3/projects?filters=")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ _embedded: { elements: [{ id: 7, identifier: "software-factory" }] } }),
+        };
       }
-      if (url.endsWith("/remotelink") && init.method === "POST") {
-        return { ok: true, status: 201, text: async () => JSON.stringify({ id: "rl-1", self: "https://jira.example.com/rl/1" }) };
-      }
-      if (url.endsWith("/transitions") && (!init.method || init.method === "GET")) {
+      if (url.endsWith("/api/v3/projects/7/types")) {
         return {
           ok: true,
           status: 200,
           text: async () => JSON.stringify({
-            transitions: [
-              { id: "21", name: "In Progress", to: { name: "In Progress" } },
-              { id: "31", name: "Done", to: { name: "Done" } },
-              { id: "41", name: "Blocked", to: { name: "Blocked" } },
-            ],
+            _embedded: {
+              elements: [
+                { id: 1, name: "Task", _links: { self: { href: "/api/v3/types/1" } } },
+                { id: 4, name: "Feature", _links: { self: { href: "/api/v3/types/4" } } },
+              ],
+            },
           }),
         };
       }
-      if (url.endsWith("/transitions") && init.method === "POST") {
-        const key = url.match(/\/issue\/([^/]+)\/transitions/)[1];
-        const body = JSON.parse(init.body);
-        jiraTransitions.push({ key, transitionId: body.transition.id });
-        events.push(`jira:transition:${key}:${body.transition.id}`);
-        return { ok: true, status: 204, text: async () => "" };
+      if (url.endsWith("/api/v3/statuses")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            _embedded: {
+              elements: [
+                { id: 7, name: "In progress", _links: { self: { href: "/api/v3/statuses/7" } } },
+                { id: 12, name: "Closed", _links: { self: { href: "/api/v3/statuses/12" } } },
+                { id: 13, name: "On hold", _links: { self: { href: "/api/v3/statuses/13" } } },
+              ],
+            },
+          }),
+        };
       }
-      if (url.endsWith("/worklog") && init.method === "POST") {
-        const key = url.match(/\/issue\/([^/]+)\/worklog/)[1];
-        jiraWorklogs.push({ key, body: JSON.parse(init.body) });
-        return { ok: true, status: 201, text: async () => JSON.stringify({ id: "wl-1", timeSpent: "3m" }) };
+      if (url.endsWith("/api/v3/work_packages") && init.method === "POST") {
+        const id = nextOpId++;
+        const key = `OP#${id}`;
+        const body = JSON.parse(init.body);
+        createdSubTasks.push({ key, body });
+        events.push(`op:create-subtask:${key}`);
+        return { ok: true, status: 201, text: async () => JSON.stringify({ id, subject: body.subject }) };
+      }
+      if (/\/api\/v3\/work_packages\/\d+\/activities$/.test(url) && init.method === "POST") {
+        return { ok: true, status: 201, text: async () => JSON.stringify({ id: 901 }) };
+      }
+      const wpMatch = url.match(/\/api\/v3\/work_packages\/(\d+)$/);
+      if (wpMatch && (!init.method || init.method === "GET")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ id: Number(wpMatch[1]), lockVersion: 1 }) };
+      }
+      if (wpMatch && init.method === "PATCH") {
+        const key = `OP#${wpMatch[1]}`;
+        const body = JSON.parse(init.body);
+        opTransitions.push({ key, statusHref: body._links.status.href });
+        events.push(`op:transition:${key}:${body._links.status.href}`);
+        return { ok: true, status: 200, text: async () => JSON.stringify({ id: Number(wpMatch[1]), lockVersion: 2 }) };
+      }
+      if (url.endsWith("/api/v3/time_entries/form") && init.method === "POST") {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            _embedded: {
+              payload: { _links: { activity: { href: "/api/v3/time_entries/activities/1" } } },
+              schema: { activity: { _embedded: { allowedValues: [{ id: 1, name: "Development", default: true }] } } },
+            },
+          }),
+        };
+      }
+      if (url.endsWith("/api/v3/time_entries") && init.method === "POST") {
+        const body = JSON.parse(init.body);
+        opWorklogs.push(body);
+        return { ok: true, status: 201, text: async () => JSON.stringify({ id: 801, hours: body.hours }) };
       }
       throw new Error(`Unexpected fetch: ${init.method || "GET"} ${url}`);
     };
@@ -209,7 +249,7 @@ describe("Tagged Finding -> Fix -> Report engine", () => {
       const result = await runFindingsEngine({
         cwd: repoDir,
         parentIssueNumber: 1,
-        jiraParentKey: "SF-1",
+        opParentKey: "OP#1",
         repo: "Gefolgwar/software-factory",
         targetBranch: "feat/demo",
         stage: "security",
@@ -225,9 +265,8 @@ describe("Tagged Finding -> Fix -> Report engine", () => {
         pollIntervalMs: 1,
         env: {
           ...process.env,
-          JIRA_BASE_URL: "https://jira.example.com",
-          JIRA_EMAIL: "bot@example.com",
-          JIRA_API_TOKEN: "secret",
+          OPENPROJECT_BASE_URL: "https://openproject.example.com",
+          OPENPROJECT_API_TOKEN: "secret",
         },
         fetch: mockFetch,
         exec: async (cmd, args, opts) => {
@@ -242,26 +281,22 @@ describe("Tagged Finding -> Fix -> Report engine", () => {
       assert.equal(result.resolved.length, 1);
       assert.equal(result.resolved[0].stageLabel, "factory:security");
       assert.equal(result.resolved[0].issueNumber, 100);
-      assert.equal(result.resolved[0].jiraKey, "SF-50");
+      assert.equal(result.resolved[0].openProjectKey, "OP#50");
       assert.match(result.resolved[0].commitSha, /^[0-9a-f]{7,40}$/);
 
-      // GitHub issue has stage label + ready-for-agent, and persisted Jira key on body
       assert.deepEqual(createdIssues[0].labels, ["factory:security", "ready-for-agent"]);
-      assert.match(createdIssues[0].body, /Jira: SF-50/);
+      assert.match(createdIssues[0].body, /OpenProject: OP#50/);
       assert.ok(events.includes("gh:unlabel:#100:in-progress"), "expected in-progress label removed on close");
-      // Jira sub-task linked to SF-1
-      assert.equal(createdSubTasks[0].body.fields.parent.key, "SF-1");
+      assert.equal(createdSubTasks[0].body._links.parent.href, "/api/v3/work_packages/1");
 
-      // Ordering: GitHub issue + Jira sub-task created BEFORE fixer runs; Fix Report comment BEFORE issue close
       const ghCreateIdx = events.findIndex((e) => e.startsWith("gh:create-issue:#100"));
-      const jiraCreateIdx = events.findIndex((e) => e === "jira:create-subtask:SF-50");
+      const opCreateIdx = events.findIndex((e) => e === "op:create-subtask:OP#50");
       const fixerIdx = events.findIndex((e) => e.startsWith("fixer:run:"));
       const commentIdx = events.findIndex((e) => e === "gh:comment:#100");
       const closeIdx = events.findIndex((e) => e === "gh:close:#100");
-      assert.ok(ghCreateIdx >= 0 && jiraCreateIdx > ghCreateIdx && fixerIdx > jiraCreateIdx);
+      assert.ok(ghCreateIdx >= 0 && opCreateIdx > ghCreateIdx && fixerIdx > opCreateIdx);
       assert.ok(commentIdx > fixerIdx && closeIdx > commentIdx);
 
-      // Structured Fix Report content
       assert.equal(ghComments.length, 1);
       const report = ghComments[0].body;
       assert.match(report, /## Fix Report/);
@@ -272,8 +307,8 @@ describe("Tagged Finding -> Fix -> Report engine", () => {
       assert.match(report, /Verification Output/);
 
       assert.deepEqual(ghClosures, [100]);
-      assert.ok(jiraTransitions.some((t) => t.key === "SF-50" && t.transitionId === "31"));
-      assert.equal(jiraWorklogs.length, 1);
+      assert.ok(opTransitions.some((t) => t.key === "OP#50" && t.statusHref === "/api/v3/statuses/12"));
+      assert.equal(opWorklogs.length, 1);
       assert.equal(readFileSync(path.join(repoDir, "app.mjs"), "utf8"), "export const v = 2;\n");
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
@@ -281,17 +316,17 @@ describe("Tagged Finding -> Fix -> Report engine", () => {
     }
   });
 
-  it("maps review -> factory:review and architecture -> factory:architecture, and enforces 2-pass stage / 3-pass pipeline rework cap with ready-for-human and Jira blocked escalation", async () => {
+  it("maps review -> factory:review and architecture -> factory:architecture, and enforces 2-pass stage / 3-pass pipeline rework cap with ready-for-human and OpenProject blocked escalation", async () => {
     const repoDir = createTempProject({ maxReworkPasses: 2 });
     const tempBase = mkdtempSync(path.join(tmpdir(), "sf-find-cap-"));
     const createdLabels = [];
     const addedLabels = [];
     const ghComments = [];
     const ghClosures = [];
-    const jiraTransitions = [];
+    const opTransitions = [];
     let herdrSpawned = false;
     let nextIssue = 200;
-    let nextJira = 80;
+    let nextOpId = 80;
 
     const mockGhExec = async (cmd, args, opts) => {
       const endpoint = args[1] || "";
@@ -327,34 +362,43 @@ describe("Tagged Finding -> Fix -> Report engine", () => {
     };
 
     const mockFetch = async (url, init = {}) => {
-      if (url.endsWith("/rest/api/3/issue") && init.method === "POST") {
-        const key = `SF-${nextJira++}`;
-        return { ok: true, status: 201, text: async () => JSON.stringify({ id: "200", key }) };
+      if (url.includes("/api/v3/projects?filters=")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ _embedded: { elements: [{ id: 7, identifier: "software-factory" }] } }) };
       }
-      if (url.endsWith("/remotelink") && init.method === "POST") {
-        return { ok: true, status: 201, text: async () => JSON.stringify({ id: "rl-2" }) };
+      if (url.endsWith("/api/v3/projects/7/types")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ _embedded: { elements: [{ id: 1, name: "Task" }] } }) };
       }
-      if (url.endsWith("/transitions") && (!init.method || init.method === "GET")) {
+      if (url.endsWith("/api/v3/statuses")) {
         return {
           ok: true,
           status: 200,
-          text: async () => JSON.stringify({ transitions: [{ id: "41", name: "Blocked", to: { name: "Blocked" } }] }),
+          text: async () => JSON.stringify({ _embedded: { elements: [{ id: 13, name: "On hold", _links: { self: { href: "/api/v3/statuses/13" } } }] } }),
         };
       }
-      if (url.endsWith("/transitions") && init.method === "POST") {
-        const key = url.match(/\/issue\/([^/]+)\/transitions/)[1];
-        jiraTransitions.push({ key, transitionId: JSON.parse(init.body).transition.id });
-        return { ok: true, status: 204, text: async () => "" };
+      if (url.endsWith("/api/v3/work_packages") && init.method === "POST") {
+        const id = nextOpId++;
+        return { ok: true, status: 201, text: async () => JSON.stringify({ id }) };
+      }
+      if (/\/api\/v3\/work_packages\/\d+\/activities$/.test(url) && init.method === "POST") {
+        return { ok: true, status: 201, text: async () => JSON.stringify({ id: 902 }) };
+      }
+      const wpMatch = url.match(/\/api\/v3\/work_packages\/(\d+)$/);
+      if (wpMatch && (!init.method || init.method === "GET")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ id: Number(wpMatch[1]), lockVersion: 1 }) };
+      }
+      if (wpMatch && init.method === "PATCH") {
+        const key = `OP#${wpMatch[1]}`;
+        opTransitions.push({ key, statusHref: JSON.parse(init.body)._links.status.href });
+        return { ok: true, status: 200, text: async () => JSON.stringify({ id: Number(wpMatch[1]), lockVersion: 2 }) };
       }
       throw new Error(`Unexpected fetch: ${url}`);
     };
 
     try {
-      // Stage cap exceeded: stagePass=3 > maxReworkPasses=2
       const stageCapRes = await runFindingsEngine({
         cwd: repoDir,
         parentIssueNumber: 1,
-        jiraParentKey: "SF-1",
+        opParentKey: "OP#1",
         repo: "Gefolgwar/software-factory",
         targetBranch: "feat/demo",
         stage: "review",
@@ -364,9 +408,8 @@ describe("Tagged Finding -> Fix -> Report engine", () => {
         tempBase,
         env: {
           ...process.env,
-          JIRA_BASE_URL: "https://jira.example.com",
-          JIRA_EMAIL: "bot@example.com",
-          JIRA_API_TOKEN: "secret",
+          OPENPROJECT_BASE_URL: "https://openproject.example.com",
+          OPENPROJECT_API_TOKEN: "secret",
         },
         fetch: mockFetch,
         exec: async (cmd, args, opts) => {
@@ -387,13 +430,12 @@ describe("Tagged Finding -> Fix -> Report engine", () => {
       assert.deepEqual(createdLabels[0].labels, ["factory:review", "ready-for-agent"]);
       assert.deepEqual(addedLabels[0].labels, ["ready-for-human"]);
       assert.deepEqual(ghClosures, []);
-      assert.ok(jiraTransitions.some((t) => t.key === "SF-80" && t.transitionId === "41"));
+      assert.ok(opTransitions.some((t) => t.key === "OP#80" && t.statusHref === "/api/v3/statuses/13"));
 
-      // Total pipeline cap exceeded: stagePass=1 <= 2, but totalPasses=4 > 3
       const totalCapRes = await runFindingsEngine({
         cwd: repoDir,
         parentIssueNumber: 1,
-        jiraParentKey: "SF-1",
+        opParentKey: "OP#1",
         repo: "Gefolgwar/software-factory",
         targetBranch: "feat/demo",
         stage: "architecture",
@@ -403,9 +445,8 @@ describe("Tagged Finding -> Fix -> Report engine", () => {
         tempBase,
         env: {
           ...process.env,
-          JIRA_BASE_URL: "https://jira.example.com",
-          JIRA_EMAIL: "bot@example.com",
-          JIRA_API_TOKEN: "secret",
+          OPENPROJECT_BASE_URL: "https://openproject.example.com",
+          OPENPROJECT_API_TOKEN: "secret",
         },
         fetch: mockFetch,
         exec: async (cmd, args, opts) => {
@@ -423,7 +464,7 @@ describe("Tagged Finding -> Fix -> Report engine", () => {
       assert.equal(totalCapRes.stageLabel, "factory:architecture");
       assert.deepEqual(createdLabels[1].labels, ["factory:architecture", "ready-for-agent"]);
       assert.deepEqual(addedLabels[1].labels, ["ready-for-human"]);
-      assert.ok(jiraTransitions.some((t) => t.key === "SF-81" && t.transitionId === "41"));
+      assert.ok(opTransitions.some((t) => t.key === "OP#81" && t.statusHref === "/api/v3/statuses/13"));
       assert.equal(herdrSpawned, false);
     } finally {
       rmSync(repoDir, { recursive: true, force: true });

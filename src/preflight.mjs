@@ -62,21 +62,29 @@ async function checkConfig(cwd) {
   };
 }
 
-async function checkJira(env, projectKey, fetchFn) {
-  const missing = ["JIRA_BASE_URL", "JIRA_EMAIL", "JIRA_API_TOKEN"].filter(
+async function checkOpenProject(env, projectRef, fetchFn) {
+  const missing = ["OPENPROJECT_BASE_URL", "OPENPROJECT_API_TOKEN"].filter(
     (name) => typeof env[name] !== "string" || env[name].trim().length === 0
   );
   if (missing.length > 0) {
-    return { ok: false, message: `Missing Jira environment variable(s): ${missing.join(", ")}.` };
+    return { ok: false, message: `Missing OpenProject environment variable(s): ${missing.join(", ")}.` };
   }
 
-  if (!projectKey) {
-    return { ok: false, message: "Cannot verify Jira project without a valid jira.projectKey in .claude/factory.json." };
+  if (!projectRef) {
+    return {
+      ok: false,
+      message: "Cannot verify OpenProject project without a valid openproject.project in .claude/factory.json.",
+    };
   }
 
-  const baseUrl = env.JIRA_BASE_URL.trim().replace(/\/+$/, "");
-  const url = `${baseUrl}/rest/api/3/project/${encodeURIComponent(projectKey)}`;
-  const auth = Buffer.from(`${env.JIRA_EMAIL.trim()}:${env.JIRA_API_TOKEN.trim()}`).toString("base64");
+  const baseUrl = env.OPENPROJECT_BASE_URL.trim().replace(/\/+$/, "");
+  const auth = Buffer.from(`apikey:${env.OPENPROJECT_API_TOKEN.trim()}`).toString("base64");
+  const isNumeric = /^\d+$/.test(String(projectRef).trim());
+  const url = isNumeric
+    ? `${baseUrl}/api/v3/projects/${encodeURIComponent(projectRef)}`
+    : `${baseUrl}/api/v3/projects?filters=${encodeURIComponent(
+        JSON.stringify([{ name_and_identifier: { operator: "=", values: [String(projectRef).trim()] } }])
+      )}`;
 
   try {
     const response = await fetchFn(url, {
@@ -87,15 +95,33 @@ async function checkJira(env, projectKey, fetchFn) {
       },
     });
     if (!response.ok) {
-      return { ok: false, message: `Jira API returned HTTP ${response.status} for project ${projectKey}.` };
+      return {
+        ok: false,
+        message: `OpenProject API returned HTTP ${response.status} for project ${projectRef}.`,
+      };
     }
-    const project = await response.json();
+    const data = await response.json();
+    if (isNumeric) {
+      return {
+        ok: true,
+        message: `OpenProject project ${data?.identifier ?? data?.name ?? projectRef} reachable.`,
+      };
+    }
+    const elements = Array.isArray(data?._embedded?.elements) ? data._embedded.elements : [];
+    const wanted = String(projectRef).trim().toLowerCase();
+    const project =
+      elements.find((p) => String(p?.identifier ?? "").toLowerCase() === wanted) ||
+      elements.find((p) => String(p?.name ?? "").toLowerCase() === wanted) ||
+      (elements.length === 1 ? elements[0] : null);
+    if (!project) {
+      return { ok: false, message: `OpenProject project ${projectRef} not found.` };
+    }
     return {
       ok: true,
-      message: `Jira project ${project?.key ?? projectKey} reachable.`,
+      message: `OpenProject project ${project.identifier ?? project.name ?? projectRef} reachable.`,
     };
   } catch (err) {
-    return { ok: false, message: `Jira API request failed: ${err.message}` };
+    return { ok: false, message: `OpenProject API request failed: ${err.message}` };
   }
 }
 
@@ -135,11 +161,11 @@ export async function runPreflight({
 } = {}) {
   const herdr = checkHerdr(env);
   const configGate = await checkConfig(cwd);
-  const projectKey = configGate.ok ? configGate.config.jira.projectKey : null;
+  const projectRef = configGate.ok ? configGate.config.openproject.project : null;
 
-  const [gh, jira, constitution, gitStatus] = await Promise.all([
+  const [gh, openproject, constitution, gitStatus] = await Promise.all([
     checkGh(exec, cwd, env),
-    checkJira(env, projectKey, fetchFn),
+    checkOpenProject(env, projectRef, fetchFn),
     checkConstitution(cwd),
     checkGitStatus(exec, cwd, env),
   ]);
@@ -151,7 +177,7 @@ export async function runPreflight({
   const gates = {
     herdr,
     gh,
-    jira,
+    openproject,
     config: configResult,
     constitution,
     gitStatus,

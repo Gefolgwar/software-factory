@@ -21,15 +21,15 @@ function createTempProject({ defaultBranch = "main" } = {}) {
   writeFileSync(
     path.join(dir, ".claude", "factory.json"),
     JSON.stringify({
-      jira: {
-        projectKey: "SF",
-        issueTypes: { parent: "Story", subTask: "Sub-task" },
+      openproject: {
+        project: "software-factory",
+        types: { parent: "Feature", subTask: "Task" },
         statuses: {
-          todo: "To Do",
-          inProgress: "In Progress",
-          inReview: "In Review",
-          done: "Done",
-          blocked: "Blocked",
+          todo: "New",
+          inProgress: "In progress",
+          inReview: "In testing",
+          done: "Closed",
+          blocked: "On hold",
         },
       },
       git: { defaultBranch, branchPattern: "feat/<slug>" },
@@ -49,11 +49,11 @@ function createTempProject({ defaultBranch = "main" } = {}) {
 }
 
 describe("feat/fix finalization", () => {
-  it("opens a /pr formatted GitHub PR with Closes #<spec>, Jira parent key, closed tickets, and Fix Reports for feat, and transitions Jira to inReview", async () => {
+  it("opens a /pr formatted GitHub PR with Closes #<spec>, OpenProject parent key, closed tickets, and Fix Reports for feat, and transitions OpenProject to inReview", async () => {
     const repoDir = createTempProject({ defaultBranch: "main" });
     git(repoDir, ["checkout", "-b", "feat/demo-feature"]);
     const prPayloads = [];
-    const jiraTransitions = [];
+    const opTransitions = [];
     const ghClosures = [];
 
     const mockGhExec = async (cmd, args, opts) => {
@@ -116,22 +116,31 @@ describe("feat/fix finalization", () => {
     };
 
     const mockFetch = async (url, init = {}) => {
-      if (url.endsWith("/transitions") && (!init.method || init.method === "GET")) {
+      if (url.endsWith("/api/v3/statuses")) {
         return {
           ok: true,
           status: 200,
           text: async () => JSON.stringify({
-            transitions: [
-              { id: "25", name: "In Review", to: { name: "In Review" } },
-              { id: "31", name: "Done", to: { name: "Done" } },
-            ],
+            _embedded: {
+              elements: [
+                { id: 9, name: "In testing", _links: { self: { href: "/api/v3/statuses/9" } } },
+                { id: 12, name: "Closed", _links: { self: { href: "/api/v3/statuses/12" } } },
+              ],
+            },
           }),
         };
       }
-      if (url.endsWith("/transitions") && init.method === "POST") {
-        const key = url.match(/\/issue\/([^/]+)\/transitions/)[1];
-        jiraTransitions.push({ key, transitionId: JSON.parse(init.body).transition.id });
-        return { ok: true, status: 204, text: async () => "" };
+      if (url.endsWith("/api/v3/work_packages/1") && (!init.method || init.method === "GET")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ id: 1, lockVersion: 2 }) };
+      }
+      if (url.endsWith("/api/v3/work_packages/1") && init.method === "PATCH") {
+        const body = JSON.parse(init.body);
+        opTransitions.push({ key: "OP#1", statusHref: body._links.status.href });
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ id: 1, lockVersion: 3, _links: { status: { title: "In testing" } } }),
+        };
       }
       throw new Error(`Unexpected fetch: ${url}`);
     };
@@ -141,7 +150,7 @@ describe("feat/fix finalization", () => {
         cwd: repoDir,
         mode: "feat",
         parentIssueNumber: 1,
-        jiraParentKey: "SF-1",
+        opParentKey: "OP#1",
         repo: "Gefolgwar/software-factory",
         targetBranch: "feat/demo-feature",
         beforeEvidence: "0 failing -> feature not implemented",
@@ -149,9 +158,8 @@ describe("feat/fix finalization", () => {
         mergeDanger: { door: "two-way", blastRadius: "medium", notes: "Additive module changes" },
         env: {
           ...process.env,
-          JIRA_BASE_URL: "https://jira.example.com",
-          JIRA_EMAIL: "bot@example.com",
-          JIRA_API_TOKEN: "secret",
+          OPENPROJECT_BASE_URL: "https://openproject.example.com",
+          OPENPROJECT_API_TOKEN: "secret",
         },
         fetch: mockFetch,
         exec: mockGhExec,
@@ -160,8 +168,8 @@ describe("feat/fix finalization", () => {
       assert.equal(result.ok, true);
       assert.equal(result.mode, "feat");
       assert.equal(result.pr.number, 42);
-      assert.equal(result.jiraStatus, "In Review");
-      assert.deepEqual(ghClosures, []); // feat does NOT close spec immediately; PR has Closes #1
+      assert.equal(result.openProjectStatus, "In testing");
+      assert.deepEqual(ghClosures, []);
 
       assert.equal(prPayloads.length, 1);
       const pr = prPayloads[0];
@@ -175,23 +183,23 @@ describe("feat/fix finalization", () => {
       assert.match(pr.body, /\*\*Door:\*\* two-way/);
       assert.match(pr.body, /\*\*Blast Radius:\*\* medium/);
       assert.match(pr.body, /Closes #1/);
-      assert.match(pr.body, /SF-1/);
+      assert.match(pr.body, /OpenProject: OP#1/);
       assert.match(pr.body, /#2/);
       assert.match(pr.body, /#3/);
       assert.match(pr.body, /## Fix Report/);
       assert.match(pr.body, /abc1234/);
-      assert.ok(jiraTransitions.some((t) => t.key === "SF-1" && t.transitionId === "25"));
+      assert.ok(opTransitions.some((t) => t.key === "OP#1" && t.statusHref === "/api/v3/statuses/9"));
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
     }
   });
 
-  it("posts Final Factory Summary, closes Spec issue immediately, and transitions Jira parent to done for fix mode", async () => {
+  it("posts Final Factory Summary, closes Spec issue immediately, and transitions OpenProject parent to done for fix mode", async () => {
     const repoDir = createTempProject({ defaultBranch: "main" });
     git(repoDir, ["checkout", "-b", "hotfix/null-deref"]);
     const ghComments = [];
     const ghClosures = [];
-    const jiraTransitions = [];
+    const opTransitions = [];
 
     const mockGhExec = async (cmd, args, opts) => {
       const endpoint = args[1] || "";
@@ -237,17 +245,28 @@ describe("feat/fix finalization", () => {
     };
 
     const mockFetch = async (url, init = {}) => {
-      if (url.endsWith("/transitions") && (!init.method || init.method === "GET")) {
+      if (url.endsWith("/api/v3/statuses")) {
         return {
           ok: true,
           status: 200,
-          text: async () => JSON.stringify({ transitions: [{ id: "31", name: "Done", to: { name: "Done" } }] }),
+          text: async () => JSON.stringify({
+            _embedded: {
+              elements: [{ id: 12, name: "Closed", _links: { self: { href: "/api/v3/statuses/12" } } }],
+            },
+          }),
         };
       }
-      if (url.endsWith("/transitions") && init.method === "POST") {
-        const key = url.match(/\/issue\/([^/]+)\/transitions/)[1];
-        jiraTransitions.push({ key, transitionId: JSON.parse(init.body).transition.id });
-        return { ok: true, status: 204, text: async () => "" };
+      if (url.endsWith("/api/v3/work_packages/9") && (!init.method || init.method === "GET")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ id: 9, lockVersion: 1 }) };
+      }
+      if (url.endsWith("/api/v3/work_packages/9") && init.method === "PATCH") {
+        const body = JSON.parse(init.body);
+        opTransitions.push({ key: "OP#9", statusHref: body._links.status.href });
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ id: 9, lockVersion: 2, _links: { status: { title: "Closed" } } }),
+        };
       }
       throw new Error(`Unexpected fetch: ${url}`);
     };
@@ -257,15 +276,14 @@ describe("feat/fix finalization", () => {
         cwd: repoDir,
         mode: "fix",
         parentIssueNumber: 9,
-        jiraParentKey: "SF-9",
+        opParentKey: "OP#9",
         repo: "Gefolgwar/software-factory",
         targetBranch: "hotfix/null-deref",
         afterEvidence: "35/35 tests passing",
         env: {
           ...process.env,
-          JIRA_BASE_URL: "https://jira.example.com",
-          JIRA_EMAIL: "bot@example.com",
-          JIRA_API_TOKEN: "secret",
+          OPENPROJECT_BASE_URL: "https://openproject.example.com",
+          OPENPROJECT_API_TOKEN: "secret",
         },
         fetch: mockFetch,
         exec: mockGhExec,
@@ -274,14 +292,14 @@ describe("feat/fix finalization", () => {
       assert.equal(result.ok, true);
       assert.equal(result.mode, "fix");
       assert.equal(result.specClosed, true);
-      assert.equal(result.jiraStatus, "Done");
+      assert.equal(result.openProjectStatus, "Closed");
       assert.equal(ghComments.length, 1);
       assert.match(ghComments[0].body, /## Final Factory Summary/);
-      assert.match(ghComments[0].body, /SF-9/);
+      assert.match(ghComments[0].body, /OP#9/);
       assert.match(ghComments[0].body, /#10/);
       assert.match(ghComments[0].body, /hotfix\/null-deref/);
       assert.deepEqual(ghClosures, [9]);
-      assert.ok(jiraTransitions.some((t) => t.key === "SF-9" && t.transitionId === "31"));
+      assert.ok(opTransitions.some((t) => t.key === "OP#9" && t.statusHref === "/api/v3/statuses/12"));
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
     }
@@ -308,7 +326,6 @@ describe("feat/fix finalization", () => {
       }
       if (endpoint === "repos/Gefolgwar/software-factory/pulls" && args.includes("POST")) {
         events.push("gh:create-pr");
-        // At PR creation time, origin must already have feat/pushed-branch
         const remoteRefs = git(bareRemote, ["show-ref"]);
         assert.match(remoteRefs, /refs\/heads\/feat\/pushed-branch/);
         const body = JSON.parse(opts.input);

@@ -3,19 +3,20 @@ import assert from "node:assert/strict";
 import { validateFactoryConfig } from "../src/config.mjs";
 
 const validConfig = {
-  jira: {
-    projectKey: "SF",
-    issueTypes: {
-      parent: "Story",
-      subTask: "Sub-task",
+  openproject: {
+    project: "software-factory",
+    types: {
+      parent: "Feature",
+      subTask: "Task",
     },
     statuses: {
-      todo: "To Do",
-      inProgress: "In Progress",
-      inReview: "In Review",
-      done: "Done",
-      blocked: "Blocked",
+      todo: "New",
+      inProgress: "In progress",
+      inReview: "In testing",
+      done: "Closed",
+      blocked: "On hold",
     },
+    timeEntryActivity: "Development",
   },
   git: {
     defaultBranch: "main",
@@ -34,17 +35,34 @@ describe(".claude/factory.json config schema validation", () => {
     const result = validateFactoryConfig(validConfig);
     assert.equal(result.valid, true);
     assert.deepEqual(result.errors, []);
-    assert.equal(result.config.jira.projectKey, "SF");
+    assert.equal(result.config.openproject.project, "software-factory");
+    assert.equal(result.config.openproject.timeEntryActivity, "Development");
     assert.equal(result.config.maxConcurrency, 3);
     assert.equal(result.config.maxReworkPasses, 2);
   });
 
+  it("accepts numeric project/type/status IDs in openproject config", () => {
+    const numericConfig = {
+      ...validConfig,
+      openproject: {
+        project: 7,
+        types: { parent: 4, subTask: 1 },
+        statuses: { todo: 1, inProgress: 7, inReview: 9, done: 12, blocked: 13 },
+      },
+    };
+    const result = validateFactoryConfig(numericConfig);
+    assert.equal(result.valid, true);
+    assert.equal(result.config.openproject.project, "7");
+    assert.equal(result.config.openproject.types.parent, "4");
+    assert.equal(result.config.openproject.statuses.done, "12");
+  });
+
   it("reports clear field-level errors for missing or invalid fields", () => {
     const broken = {
-      jira: {
-        projectKey: "",
-        issueTypes: { parent: "Story" },
-        statuses: { todo: "To Do", inProgress: "In Progress", done: "Done" },
+      openproject: {
+        project: "",
+        types: { parent: "Feature" },
+        statuses: { todo: "New", inProgress: "In progress", done: "Closed" },
       },
       git: {},
       checks: { test: "npm test", lint: "" },
@@ -57,10 +75,10 @@ describe(".claude/factory.json config schema validation", () => {
 
     const fields = result.errors.map((e) => e.field);
     assert.deepEqual(fields, [
-      "jira.projectKey",
-      "jira.issueTypes.subTask",
-      "jira.statuses.inReview",
-      "jira.statuses.blocked",
+      "openproject.project",
+      "openproject.types.subTask",
+      "openproject.statuses.inReview",
+      "openproject.statuses.blocked",
       "git.defaultBranch",
       "checks.lint",
       "maxConcurrency",
@@ -70,7 +88,11 @@ describe(".claude/factory.json config schema validation", () => {
 
   it("defaults maxConcurrency to 3, maxReworkPasses to 2, and branchPattern to feat/<slug>", () => {
     const minimal = {
-      jira: validConfig.jira,
+      openproject: {
+        project: validConfig.openproject.project,
+        types: validConfig.openproject.types,
+        statuses: validConfig.openproject.statuses,
+      },
       git: { defaultBranch: "main" },
       checks: validConfig.checks,
     };

@@ -23,7 +23,7 @@ export function slugify(text) {
   return normalized;
 }
 
-export function formatCommitMessage({ title, issueNumber, jiraKey } = {}) {
+export function formatCommitMessage({ title, issueNumber, openProjectKey } = {}) {
   const baseTitle = String(title ?? "").trim();
   if (!baseTitle) {
     throw new Error("Commit title is required.");
@@ -33,8 +33,8 @@ export function formatCommitMessage({ title, issueNumber, jiraKey } = {}) {
     const raw = String(issueNumber).trim();
     refs.push(raw.startsWith("#") ? raw : `#${raw}`);
   }
-  if (jiraKey && String(jiraKey).trim() !== "") {
-    refs.push(String(jiraKey).trim());
+  if (openProjectKey && String(openProjectKey).trim() !== "") {
+    refs.push(String(openProjectKey).trim());
   }
   return refs.length > 0 ? `${baseTitle} (${refs.join(", ")})` : baseTitle;
 }
@@ -116,7 +116,7 @@ export async function mergeTicketWorktree({
   worktreeBranch,
   title,
   issueNumber,
-  jiraKey,
+  openProjectKey,
   exec = defaultExec,
   env = process.env,
 } = {}) {
@@ -134,7 +134,7 @@ export async function mergeTicketWorktree({
       const wipMessage = formatCommitMessage({
         title: title || `ticket #${issueNumber ?? ""}`.trim(),
         issueNumber,
-        jiraKey,
+        openProjectKey,
       });
       await runGit(exec, worktreePath, ["commit", "-m", wipMessage], env);
     }
@@ -144,7 +144,7 @@ export async function mergeTicketWorktree({
   const message = formatCommitMessage({
     title: title || `chore: integrate ticket #${issueNumber ?? ""}`.trim(),
     issueNumber,
-    jiraKey,
+    openProjectKey,
   });
 
   const mergeRes = await exec(
