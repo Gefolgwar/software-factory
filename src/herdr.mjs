@@ -187,7 +187,7 @@ export function createHerdrCoordinator({
             try {
               if (clearCmd) {
                 const { json: clearJson } = await runHerdr(
-                  ["agent", "prompt", idlePane.pane_id, clearCmd, "--wait"],
+                  ["agent", "prompt", idlePane.pane_id, clearCmd],
                   `herdr agent prompt ${idlePane.pane_id} ${clearCmd}`
                 );
                 if (clearJson?.result?.status === "blocked") {
