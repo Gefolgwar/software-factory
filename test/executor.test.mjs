@@ -574,4 +574,119 @@ describe("parallel frontier executor", () => {
       rmSync(tempBase, { recursive: true, force: true });
     }
   });
+
+  it("executes sequentially in repoDir without creating git worktrees when worktree: false", async () => {
+    const repoDir = createTempProject({ defaultBranch: "main", maxConcurrency: 1 });
+    writeFileSync(
+      path.join(repoDir, ".claude", "factory.json"),
+      JSON.stringify({
+        openproject: {
+          project: "software-factory",
+          types: { parent: "Feature", subTask: "Task" },
+          statuses: { todo: "New", inProgress: "In progress", inReview: "In testing", done: "Closed", blocked: "On hold" },
+        },
+        git: { defaultBranch: "main", branchPattern: "feat/<slug>" },
+        checks: { test: 'node -e "process.exit(0)"', lint: 'node -e "process.exit(0)"' },
+        worktree: false,
+        maxConcurrency: 1,
+        maxReworkPasses: 2,
+      }),
+      "utf8"
+    );
+    git(repoDir, ["add", ".claude/factory.json"]);
+    git(repoDir, ["commit", "-m", "chore: disable worktrees"]);
+
+    const tempBase = mkdtempSync(path.join(tmpdir(), "sf-exec-nowt-"));
+    const paneCwds = [];
+    const capturedPrompts = [];
+    const issues = new Map([
+      [1, { id: 1001, number: 1, title: "Spec: In-place execution", state: "open", labels: [{ name: "spec" }] }],
+      [10, { id: 1010, number: 10, title: "Add in-place slice", state: "open", labels: [{ name: "ready-for-agent" }], body: "OpenProject: OP#10" }],
+    ]);
+
+    const mockGhExec = async (_cmd, args) => {
+      const endpoint = args[1] || "";
+      if (endpoint === "repos/Gefolgwar/software-factory/issues/1") {
+        return { exitCode: 0, stdout: JSON.stringify(issues.get(1)), stderr: "" };
+      }
+      if (endpoint === "repos/Gefolgwar/software-factory/issues/1/sub_issues?per_page=100") {
+        return { exitCode: 0, stdout: JSON.stringify([issues.get(10)]), stderr: "" };
+      }
+      if (/dependencies\/blocked_by/.test(endpoint)) {
+        return { exitCode: 0, stdout: JSON.stringify([]), stderr: "" };
+      }
+      if (/issues\/10$/.test(endpoint) && !args.includes("PATCH")) {
+        return { exitCode: 0, stdout: JSON.stringify(issues.get(10)), stderr: "" };
+      }
+      if (/issues\/10$/.test(endpoint) && args.includes("PATCH")) {
+        issues.get(10).state = "closed";
+        return { exitCode: 0, stdout: JSON.stringify({ number: 10, state: "closed", html_url: "https://example.com/10" }), stderr: "" };
+      }
+      if (/labels|comments/.test(endpoint)) {
+        return { exitCode: 0, stdout: JSON.stringify({ id: 1 }), stderr: "" };
+      }
+      throw new Error(`Unexpected gh: ${args.join(" ")}`);
+    };
+
+    const mockHerdrExec = async (_cmd, args) => {
+      if (args[0] === "pane" && args[1] === "split") {
+        const cwdArg = args[args.indexOf("--cwd") + 1];
+        paneCwds.push(cwdArg);
+        return { exitCode: 0, stdout: JSON.stringify({ result: { pane: { pane_id: "w1:p1" } } }), stderr: "" };
+      }
+      if (args[0] === "agent" && args[1] === "start") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: "w1:p1" } } }), stderr: "" };
+      }
+      if (args[0] === "agent" && args[1] === "prompt") {
+        const match = args[3].match(/at ([^\s"]+)/);
+        if (match) capturedPrompts.push(readFileSync(match[1], "utf8"));
+        writeFileSync(path.join(repoDir, "inplace.mjs"), "export const inPlace = true;\n", "utf8");
+        return { exitCode: 0, stdout: JSON.stringify({ result: { status: "idle" } }), stderr: "" };
+      }
+      if (args[0] === "agent" && args[1] === "list") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { agents: [{ pane_id: "w1:p1", agent: "claude", agent_status: "idle" }] } }), stderr: "" };
+      }
+      if (args[0] === "agent" && args[1] === "get") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: "w1:p1", agent: "claude", agent_status: "idle" } } }), stderr: "" };
+      }
+      if (args[0] === "pane" && args[1] === "close") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { closed: true } }), stderr: "" };
+      }
+      throw new Error(`Unexpected herdr: ${args.join(" ")}`);
+    };
+
+    try {
+      const result = await runFrontierExecutor({
+        cwd: repoDir,
+        parentIssueNumber: 1,
+        repo: "Gefolgwar/software-factory",
+        mode: "feat",
+        slug: "in-place",
+        tempBase,
+        pollIntervalMs: 1,
+        env: {
+          ...process.env,
+          OPENPROJECT_BASE_URL: "https://openproject.example.com",
+          OPENPROJECT_API_TOKEN: "secret",
+        },
+        fetch: createOpenProjectMockFetch(),
+        exec: async (cmd, args, opts) => {
+          if (cmd === "gh") return mockGhExec(cmd, args, opts);
+          if (cmd === "herdr") return mockHerdrExec(cmd, args, opts);
+          throw new Error(`Unexpected exec: ${cmd}`);
+        },
+      });
+
+      assert.equal(result.ok, true, `Expected ok, failed: ${JSON.stringify(result.failed)}`);
+      assert.equal(path.resolve(paneCwds[0]), path.resolve(repoDir));
+      assert.doesNotMatch(capturedPrompts[0], /sf-worktrees/);
+      assert.match(capturedPrompts[0], /Work directly on branch `feat\/in-place`/);
+      assert.equal(git(repoDir, ["worktree", "list"]).split(/\r?\n/).length, 1);
+      assert.equal(existsSync(path.join(repoDir, "inplace.mjs")), true);
+      assert.equal(git(repoDir, ["rev-parse", "--abbrev-ref", "HEAD"]), "feat/in-place");
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+      rmSync(tempBase, { recursive: true, force: true });
+    }
+  });
 });

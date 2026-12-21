@@ -13,11 +13,12 @@ import {
 import {
   cleanupTicketWorktree,
   createTicketWorktree,
+  formatCommitMessage,
   mergeTicketWorktree,
   resolveTargetBranch,
 } from "./worktree.mjs";
 
-function buildImplementerPrompt(issue, targetBranch, worktreePath, checks, selectedSkills = []) {
+function buildImplementerPrompt(issue, targetBranch, workPath, checks, selectedSkills = [], useWorktree = true) {
   const skillBlock = formatSkillInstructions(selectedSkills);
   return [
     `Implement Ticket #${issue.number}: ${issue.title}`,
@@ -25,8 +26,12 @@ function buildImplementerPrompt(issue, targetBranch, worktreePath, checks, selec
     "Instructions:",
     "- Follow /tdd (red -> green vertical slices) and docs/constitution.md.",
     ...(skillBlock ? ["", skillBlock, ""] : []),
-    `- Worktree Path: \`${worktreePath}\`. Work strictly inside this isolated worktree directory.`,
-    `- Target branch is \`${targetBranch}\`. Before running final checks, merge the latest \`${targetBranch}\` tip into your worktree branch (\`git merge ${targetBranch}\`) so integrated changes are verified.`,
+    useWorktree
+      ? `- Worktree Path: \`${workPath}\`. Work strictly inside this isolated worktree directory.`
+      : `- Working directory: \`${workPath}\`. Target branch: \`${targetBranch}\`.`,
+    useWorktree
+      ? `- Target branch is \`${targetBranch}\`. Before running final checks, merge the latest \`${targetBranch}\` tip into your worktree branch (\`git merge ${targetBranch}\`) so integrated changes are verified.`
+      : `- Work directly on branch \`${targetBranch}\`.`,
     "- Do NOT write factory Markdown, HTML reports, or scan directories inside the repo.",
     `- Before finishing, ensure checks pass: test (\`${checks.test}\`), lint (\`${checks.lint}\`).`,
     "",
@@ -44,6 +49,7 @@ export async function runFrontierExecutor({
   workspaceId,
   reuseIdle = false,
   poolOnly,
+  worktree,
   timeoutMs = 120_000,
   tempBase = path.join(tmpdir(), "sf-worktrees"),
   pollIntervalMs = 500,
@@ -57,13 +63,14 @@ export async function runFrontierExecutor({
   }
 
   const config = await loadConfig(cwd);
+  const useWorktree = (worktree !== undefined ? Boolean(worktree) : config.worktree) ?? true;
   const resolvedPoolOnly = poolOnly ?? config.herdr?.poolOnly ?? false;
   const resolvedWorkspaceId = workspaceId || (resolvedPoolOnly || reuseIdle ? env.HERDR_WORKSPACE_ID : undefined);
   const skillsCatalog = await discoverSkills({
     projectName: config.openproject.project,
     cwd,
   }).catch(() => ({ all: [] }));
-  const concurrencyCap = maxConcurrency ?? config.maxConcurrency ?? 3;
+  const concurrencyCap = useWorktree ? (maxConcurrency ?? config.maxConcurrency ?? 3) : 1;
   const resolvedGitExec = gitExec || defaultExec;
 
   const gh = createGitHubClient({ repo, cwd, env, ...(exec ? { exec } : {}) });
@@ -110,18 +117,22 @@ export async function runFrontierExecutor({
         await op.transitionWorkPackage(openProjectKey, "inProgress").catch(() => {});
       }
 
-      wt = await createTicketWorktree({
-        cwd,
-        targetBranch,
-        issueNumber: issue.number,
-        tempBase,
-        ...(gitExec ? { exec: gitExec } : {}),
-        env,
-      });
+      if (useWorktree) {
+        wt = await createTicketWorktree({
+          cwd,
+          targetBranch,
+          issueNumber: issue.number,
+          tempBase,
+          ...(gitExec ? { exec: gitExec } : {}),
+          env,
+        });
+      }
+
+      const workingDir = useWorktree ? wt.worktreePath : cwd;
 
       pane = await coordinator.acquireClaudePane({
         name: `sf-ticket-${issue.number}`,
-        cwd: wt.worktreePath,
+        cwd: workingDir,
         workspaceId: resolvedWorkspaceId,
         reuseIdle,
         poolOnly: resolvedPoolOnly,
@@ -137,67 +148,91 @@ export async function runFrontierExecutor({
         defaults: ["tdd"],
         explicit: config.skills || [],
       });
-      const prompt = buildImplementerPrompt(fullIssue, targetBranch, wt.worktreePath, config.checks, selectedSkills);
+      const prompt = buildImplementerPrompt(fullIssue, targetBranch, workingDir, config.checks, selectedSkills, useWorktree);
       await coordinator.sendPrompt(pane.paneId, prompt, { wait: true, timeoutMs });
       const waitRes = await coordinator.waitForCompletion(pane.paneId, { timeoutMs });
       if (!waitRes.ok) {
         throw new Error(`Agent pane ${pane.paneId} stopped with ${waitRes.reason}`);
       }
 
-      const checkRes = await runConfiguredChecks(config.checks, wt.worktreePath, env);
+      const checkRes = await runConfiguredChecks(config.checks, workingDir, env);
       if (!checkRes.ok) {
         const failedCheck = checkRes.results.find((r) => !r.ok);
         throw new Error(`Verification failed (${failedCheck.command}): ${failedCheck.output}`);
       }
 
-      const merged = await enqueueMerge(async () => {
-        const preMergeRes = await resolvedGitExec("git", ["rev-parse", targetBranch], { cwd, env });
-        const preMergeSha = preMergeRes.exitCode === 0 ? preMergeRes.stdout.trim() : null;
+      let commitSha;
+      let checkSummary;
 
-        const mergeRes = await mergeTicketWorktree({
-          cwd,
-          targetBranch,
-          worktreePath: wt.worktreePath,
-          worktreeBranch: wt.branch,
-          title: fullIssue.title,
-          issueNumber: issue.number,
-          openProjectKey,
-          ...(gitExec ? { exec: gitExec } : {}),
-          env,
-        });
-        if (!mergeRes.ok) {
-          return mergeRes;
-        }
+      if (useWorktree) {
+        const merged = await enqueueMerge(async () => {
+          const preMergeRes = await resolvedGitExec("git", ["rev-parse", targetBranch], { cwd, env });
+          const preMergeSha = preMergeRes.exitCode === 0 ? preMergeRes.stdout.trim() : null;
 
-        const postMergeChecks = await runConfiguredChecks(config.checks, cwd, env);
-        if (!postMergeChecks.ok) {
-          if (preMergeSha) {
-            await resolvedGitExec("git", ["reset", "--hard", preMergeSha], { cwd, env });
+          const mergeRes = await mergeTicketWorktree({
+            cwd,
+            targetBranch,
+            worktreePath: wt.worktreePath,
+            worktreeBranch: wt.branch,
+            title: fullIssue.title,
+            issueNumber: issue.number,
+            openProjectKey,
+            ...(gitExec ? { exec: gitExec } : {}),
+            env,
+          });
+          if (!mergeRes.ok) {
+            return mergeRes;
           }
-          const failedCheck = postMergeChecks.results.find((r) => !r.ok);
-          return {
-            ok: false,
-            conflict: false,
-            error: `Post-merge verification failed (${failedCheck.command}): ${failedCheck.output}`,
-          };
+
+          const postMergeChecks = await runConfiguredChecks(config.checks, cwd, env);
+          if (!postMergeChecks.ok) {
+            if (preMergeSha) {
+              await resolvedGitExec("git", ["reset", "--hard", preMergeSha], { cwd, env });
+            }
+            const failedCheck = postMergeChecks.results.find((r) => !r.ok);
+            return {
+              ok: false,
+              conflict: false,
+              error: `Post-merge verification failed (${failedCheck.command}): ${failedCheck.output}`,
+            };
+          }
+
+          return { ...mergeRes, postMergeChecks };
+        });
+
+        if (!merged.ok) {
+          throw new Error(
+            merged.conflict
+              ? `Merge conflict on ${merged.conflictFiles.join(", ") || "unknown files"}`
+              : merged.error
+          );
         }
-
-        return { ...mergeRes, postMergeChecks };
-      });
-
-      if (!merged.ok) {
-        throw new Error(
-          merged.conflict
-            ? `Merge conflict on ${merged.conflictFiles.join(", ") || "unknown files"}`
-            : merged.error
-        );
+        commitSha = merged.commitSha;
+        checkSummary = merged.postMergeChecks.results
+          .map((r) => `\`${r.command}\` (exit 0)`)
+          .join(", ");
+      } else {
+        const statusRes = await resolvedGitExec("git", ["status", "--porcelain"], { cwd, env });
+        if (statusRes.exitCode === 0 && statusRes.stdout.trim().length > 0) {
+          await resolvedGitExec("git", ["add", "-A"], { cwd, env });
+          const commitMsg = formatCommitMessage({
+            title: fullIssue.title || `chore: integrate ticket #${issue.number}`,
+            issueNumber: issue.number,
+            openProjectKey,
+          });
+          const commitRes = await resolvedGitExec("git", ["commit", "-m", commitMsg], { cwd, env });
+          if (commitRes.exitCode !== 0) {
+            throw new Error((commitRes.stderr || commitRes.stdout || "git commit failed").trim());
+          }
+        }
+        const headRes = await resolvedGitExec("git", ["rev-parse", "HEAD"], { cwd, env });
+        commitSha = headRes.exitCode === 0 ? headRes.stdout.trim() : "HEAD";
+        checkSummary = checkRes.results
+          .map((r) => `\`${r.command}\` (exit 0)`)
+          .join(", ");
       }
-
-      const checkSummary = merged.postMergeChecks.results
-        .map((r) => `\`${r.command}\` (exit 0)`)
-        .join(", ");
       const commentBody = [
-        `Integrated commit ${merged.commitSha} into \`${targetBranch}\`.`,
+        `Integrated commit ${commitSha} into \`${targetBranch}\`.`,
         `Verification: ${checkSummary}`,
         openProjectKey ? `OpenProject: ${openProjectKey}` : null,
       ]
@@ -210,7 +245,7 @@ export async function runFrontierExecutor({
       if (openProjectKey) {
         await op.addWorklog(openProjectKey, {
           timeSpent: "5m",
-          comment: `Pane ${pane.paneId} merged commit ${merged.commitSha} into ${targetBranch}. Checks: ${checkSummary}`,
+          comment: `Pane ${pane.paneId} merged commit ${commitSha} into ${targetBranch}. Checks: ${checkSummary}`,
         });
         await op.transitionWorkPackage(openProjectKey, "done");
       }
@@ -218,7 +253,7 @@ export async function runFrontierExecutor({
       completed.push({
         issueNumber: issue.number,
         openProjectKey,
-        commitSha: merged.commitSha,
+        commitSha,
         targetBranch,
         verification: checkSummary,
       });

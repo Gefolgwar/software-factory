@@ -114,5 +114,28 @@ describe(".claude/factory.json config schema validation", () => {
     assert.equal(res.valid, true);
     assert.deepEqual(res.config.herdr, { poolOnly: true });
     assert.deepEqual(res.config.skills, ["ui-kit", "db-migrate"]);
+    assert.equal(res.config.worktree, true);
+  });
+
+  it("supports worktree: false defaulting maxConcurrency to 1 and rejecting maxConcurrency > 1", () => {
+    const okRes = validateFactoryConfig({
+      openproject: validConfig.openproject,
+      git: { defaultBranch: "main" },
+      checks: validConfig.checks,
+      worktree: false,
+    });
+    assert.equal(okRes.valid, true);
+    assert.equal(okRes.config.worktree, false);
+    assert.equal(okRes.config.maxConcurrency, 1);
+
+    const badRes = validateFactoryConfig({
+      openproject: validConfig.openproject,
+      git: { defaultBranch: "main" },
+      checks: validConfig.checks,
+      worktree: false,
+      maxConcurrency: 2,
+    });
+    assert.equal(badRes.valid, false);
+    assert.ok(badRes.errors.some((e) => e.field === "maxConcurrency"));
   });
 });

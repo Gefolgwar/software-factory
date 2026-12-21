@@ -58,8 +58,8 @@ Run `factory-cli grill --cwd <repo> --prompt "<prompt>" --pool-only --workspace 
   Show the created GitHub Spec link, OpenProject parent key (`OP#<id>`), and ticket DAG summary.
 - When approved (or when `--auto` is set), label the Spec issue `approved` and proceed.
 
-### 6. Parallel Frontier Execution
-Launch the frontier executor across the available panes in the current Herdr space (reusing idle workspace panes of any harness, resetting context, isolating each ticket in a temporary Git worktree, and attaching only the relevant `SKILL.md` paths for each ticket):
+### 6. Frontier Execution
+Launch the frontier executor across the available panes in the current Herdr space (reusing idle workspace panes of any harness, resetting context, using isolated temporary Git worktrees when `worktree: true` or sequential in-place execution on the target branch when `worktree: false`, and attaching only the relevant `SKILL.md` paths for each ticket):
 `factory-cli execute --cwd <repo> --parent <spec-issue> --mode <feat|fix> --slug <slug> --pool-only --workspace "$HERDR_WORKSPACE_ID"`
 
 ### 7. 3-Stage Headless Quality Loop

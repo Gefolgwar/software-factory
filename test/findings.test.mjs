@@ -471,4 +471,97 @@ describe("Tagged Finding -> Fix -> Report engine", () => {
       rmSync(tempBase, { recursive: true, force: true });
     }
   });
+
+  it("fixes findings in-place on targetBranch without worktrees when worktree: false", async () => {
+    const repoDir = createTempProject();
+    writeFileSync(
+      path.join(repoDir, ".claude", "factory.json"),
+      JSON.stringify({
+        openproject: {
+          project: "software-factory",
+          types: { parent: "Feature", subTask: "Task" },
+          statuses: { todo: "New", inProgress: "In progress", inReview: "In testing", done: "Closed", blocked: "On hold" },
+        },
+        git: { defaultBranch: "main", branchPattern: "feat/<slug>" },
+        checks: { test: 'node -e "process.exit(0)"', lint: 'node -e "process.exit(0)"' },
+        worktree: false,
+        maxConcurrency: 1,
+        maxReworkPasses: 2,
+      }),
+      "utf8"
+    );
+    git(repoDir, ["add", ".claude/factory.json"]);
+    git(repoDir, ["commit", "-m", "chore: disable worktrees"]);
+
+    const tempBase = mkdtempSync(path.join(tmpdir(), "sf-find-nowt-"));
+    const paneCwds = [];
+    const ghComments = [];
+
+    const mockGhExec = async (_cmd, args, opts) => {
+      const endpoint = args[1] || "";
+      if (endpoint.endsWith("/sub_issues")) {
+        return { exitCode: 0, stdout: JSON.stringify({ number: 100, html_url: "https://example.com/100" }), stderr: "" };
+      }
+      if (/issues\/100\/comments$/.test(endpoint)) {
+        ghComments.push(JSON.parse(opts.input).body);
+        return { exitCode: 0, stdout: JSON.stringify({ id: 1 }), stderr: "" };
+      }
+      return { exitCode: 0, stdout: JSON.stringify({ number: 100, state: "closed" }), stderr: "" };
+    };
+
+    const mockHerdrExec = async (_cmd, args) => {
+      if (args[0] === "pane" && args[1] === "split") {
+        paneCwds.push(args[args.indexOf("--cwd") + 1]);
+        return { exitCode: 0, stdout: JSON.stringify({ result: { pane: { pane_id: "w1:p1" } } }), stderr: "" };
+      }
+      if (args[0] === "agent" && args[1] === "start") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: "w1:p1" } } }), stderr: "" };
+      }
+      if (args[0] === "agent" && args[1] === "prompt") {
+        writeFileSync(path.join(repoDir, "app.mjs"), "export const v = 2;\n", "utf8");
+        return { exitCode: 0, stdout: JSON.stringify({ result: { status: "idle" } }), stderr: "" };
+      }
+      if (args[0] === "agent" && args[1] === "list") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { agents: [{ pane_id: "w1:p1", agent: "claude", agent_status: "idle" }] } }), stderr: "" };
+      }
+      if (args[0] === "agent" && args[1] === "get") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: "w1:p1", agent: "claude", agent_status: "idle" } } }), stderr: "" };
+      }
+      if (args[0] === "agent" && args[1] === "read") {
+        return { exitCode: 0, stdout: "ROOT_CAUSE: old value\nCHANGES_MADE: updated v=2", stderr: "" };
+      }
+      if (args[0] === "pane" && args[1] === "close") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { closed: true } }), stderr: "" };
+      }
+      throw new Error(`Unexpected herdr: ${args.join(" ")}`);
+    };
+
+    try {
+      const res = await runFindingsEngine({
+        cwd: repoDir,
+        parentIssueNumber: 1,
+        repo: "Gefolgwar/software-factory",
+        targetBranch: "feat/demo",
+        stage: "review",
+        findings: [{ title: "Fix v=1", description: "Update v=2", file: "app.mjs" }],
+        tempBase,
+        pollIntervalMs: 1,
+        env: { ...process.env },
+        exec: async (cmd, args, opts) => {
+          if (cmd === "gh") return mockGhExec(cmd, args, opts);
+          if (cmd === "herdr") return mockHerdrExec(cmd, args, opts);
+          throw new Error(`Unexpected exec: ${cmd}`);
+        },
+      });
+
+      assert.equal(res.ok, true);
+      assert.equal(path.resolve(paneCwds[0]), path.resolve(repoDir));
+      assert.equal(git(repoDir, ["worktree", "list"]).split(/\r?\n/).length, 1);
+      assert.match(res.resolved[0].commitSha, /^[0-9a-f]{7,40}$/);
+      assert.match(ghComments[0], /## Fix Report/);
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+      rmSync(tempBase, { recursive: true, force: true });
+    }
+  });
 });

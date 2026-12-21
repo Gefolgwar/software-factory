@@ -76,6 +76,7 @@ Inside the target repository:
    - `git.defaultBranch`
    - `checks.test`, `checks.lint` (and optional `checks.typecheck`)
    - `"herdr": { "poolOnly": true }` — uses only open idle panes in your current Herdr space (`HERDR_WORKSPACE_ID`), never spawning extra panes.
+   - `"worktree": false` *(optional, defaults to `true`)* — executes tickets sequentially directly in the repo directory without creating temporary `git worktree` copies on disk (forces `maxConcurrency: 1`).
 2. Create `docs/constitution.md` (using `deploy/constitution.template.md` / Spec-Kit `/speckit.constitution` structure) and fill in project principles and governance rules.
 3. Commit `.claude/factory.json` and `docs/constitution.md` so `git status` is clean.
 4. Verify:

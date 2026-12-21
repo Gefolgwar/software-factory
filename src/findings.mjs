@@ -13,6 +13,7 @@ import {
 import {
   cleanupTicketWorktree,
   createTicketWorktree,
+  formatCommitMessage,
   mergeTicketWorktree,
 } from "./worktree.mjs";
 
@@ -55,16 +56,20 @@ function parseFixerOutput(text, fallbackTitle) {
   };
 }
 
-function buildFixerPrompt(finding, issueNumber, stageLabel, targetBranch, worktreePath, checks, selectedSkills = []) {
+function buildFixerPrompt(finding, issueNumber, stageLabel, targetBranch, workPath, checks, selectedSkills = [], useWorktree = true) {
   const skillBlock = formatSkillInstructions(selectedSkills);
   return [
     `Fix Finding #${issueNumber} [${stageLabel}]: ${finding.title}`,
     "",
     "Instructions:",
-    "- Follow /tdd and docs/constitution.md. Work only inside this isolated worktree.",
+    "- Follow /tdd and docs/constitution.md." + (useWorktree ? " Work only inside this isolated worktree." : ""),
     ...(skillBlock ? ["", skillBlock, ""] : []),
-    `- Worktree Path: \`${worktreePath}\`.`,
-    `- Target branch is \`${targetBranch}\`. Merge the latest \`${targetBranch}\` tip (\`git merge ${targetBranch}\`) before running final checks.`,
+    useWorktree
+      ? `- Worktree Path: \`${workPath}\`.`
+      : `- Working directory: \`${workPath}\`. Target branch: \`${targetBranch}\`.`,
+    useWorktree
+      ? `- Target branch is \`${targetBranch}\`. Merge the latest \`${targetBranch}\` tip (\`git merge ${targetBranch}\`) before running final checks.`
+      : `- Work directly on branch \`${targetBranch}\`.`,
     "- Do NOT write factory Markdown, HTML reports, or scan directories inside the repo.",
     `- Ensure checks pass: test (\`${checks.test}\`), lint (\`${checks.lint}\`).`,
     "- Output lines starting with `ROOT_CAUSE:` and `CHANGES_MADE:` before finishing.",
@@ -104,6 +109,7 @@ export async function runFindingsEngine({
   workspaceId,
   reuseIdle = false,
   poolOnly,
+  worktree,
   timeoutMs = 120_000,
   tempBase = path.join(tmpdir(), "sf-worktrees"),
   pollIntervalMs = 500,
@@ -117,6 +123,7 @@ export async function runFindingsEngine({
 
   const stageLabel = mapStageToLabel(stage);
   const config = await loadConfig(cwd);
+  const useWorktree = (worktree !== undefined ? Boolean(worktree) : config.worktree) ?? true;
   const resolvedPoolOnly = poolOnly ?? config.herdr?.poolOnly ?? false;
   const resolvedWorkspaceId = workspaceId || (resolvedPoolOnly || reuseIdle ? env.HERDR_WORKSPACE_ID : undefined);
   const skillsCatalog = await discoverSkills({
@@ -218,18 +225,22 @@ export async function runFindingsEngine({
           await op.transitionWorkPackage(rec.openProjectKey, "inProgress").catch(() => {});
         }
 
-        wt = await createTicketWorktree({
-          cwd,
-          targetBranch,
-          issueNumber: rec.issueNumber,
-          tempBase,
-          ...(gitExec ? { exec: gitExec } : {}),
-          env,
-        });
+        if (useWorktree) {
+          wt = await createTicketWorktree({
+            cwd,
+            targetBranch,
+            issueNumber: rec.issueNumber,
+            tempBase,
+            ...(gitExec ? { exec: gitExec } : {}),
+            env,
+          });
+        }
+
+        const workingDir = useWorktree ? wt.worktreePath : cwd;
 
         pane = await coordinator.acquireClaudePane({
           name: `sf-fix-${rec.issueNumber}`,
-          cwd: wt.worktreePath,
+          cwd: workingDir,
           workspaceId: resolvedWorkspaceId,
           reuseIdle,
           poolOnly: resolvedPoolOnly,
@@ -241,7 +252,7 @@ export async function runFindingsEngine({
           defaults: ["tdd"],
           explicit: config.skills || [],
         });
-        const prompt = buildFixerPrompt(rec.finding, rec.issueNumber, stageLabel, targetBranch, wt.worktreePath, config.checks, selectedSkills);
+        const prompt = buildFixerPrompt(rec.finding, rec.issueNumber, stageLabel, targetBranch, workingDir, config.checks, selectedSkills, useWorktree);
         await coordinator.sendPrompt(pane.paneId, prompt, { wait: true, timeoutMs });
         const waitRes = await coordinator.waitForCompletion(pane.paneId, { timeoutMs });
         if (!waitRes.ok) {
@@ -251,48 +262,72 @@ export async function runFindingsEngine({
         const readRes = await coordinator.readOutput(pane.paneId, { lines: 120, source: "recent-unwrapped" });
         const parsedReport = parseFixerOutput(readRes.text, rec.finding.title);
 
-        const checkRes = await runConfiguredChecks(config.checks, wt.worktreePath, env);
+        const checkRes = await runConfiguredChecks(config.checks, workingDir, env);
         if (!checkRes.ok) {
           const failedCheck = checkRes.results.find((r) => !r.ok);
           throw new Error(`Verification failed (${failedCheck.command}): ${failedCheck.output}`);
         }
 
-        const preMergeRes = await resolvedGitExec("git", ["rev-parse", targetBranch], { cwd, env });
-        const preMergeSha = preMergeRes.exitCode === 0 ? preMergeRes.stdout.trim() : null;
+        let commitSha;
+        let verificationOutput;
 
-        const merged = await mergeTicketWorktree({
-          cwd,
-          targetBranch,
-          worktreePath: wt.worktreePath,
-          worktreeBranch: wt.branch,
-          title: `fix(${stage}): ${rec.finding.title}`,
-          issueNumber: rec.issueNumber,
-          openProjectKey: rec.openProjectKey,
-          ...(gitExec ? { exec: gitExec } : {}),
-          env,
-        });
-        if (!merged.ok) {
-          throw new Error(
-            merged.conflict
-              ? `Merge conflict on ${merged.conflictFiles.join(", ") || "unknown files"}`
-              : merged.error
-          );
-        }
+        if (useWorktree) {
+          const preMergeRes = await resolvedGitExec("git", ["rev-parse", targetBranch], { cwd, env });
+          const preMergeSha = preMergeRes.exitCode === 0 ? preMergeRes.stdout.trim() : null;
 
-        const postMergeChecks = await runConfiguredChecks(config.checks, cwd, env);
-        if (!postMergeChecks.ok) {
-          if (preMergeSha) {
-            await resolvedGitExec("git", ["reset", "--hard", preMergeSha], { cwd, env });
+          const merged = await mergeTicketWorktree({
+            cwd,
+            targetBranch,
+            worktreePath: wt.worktreePath,
+            worktreeBranch: wt.branch,
+            title: `fix(${stage}): ${rec.finding.title}`,
+            issueNumber: rec.issueNumber,
+            openProjectKey: rec.openProjectKey,
+            ...(gitExec ? { exec: gitExec } : {}),
+            env,
+          });
+          if (!merged.ok) {
+            throw new Error(
+              merged.conflict
+                ? `Merge conflict on ${merged.conflictFiles.join(", ") || "unknown files"}`
+                : merged.error
+            );
           }
-          const failedCheck = postMergeChecks.results.find((r) => !r.ok);
-          throw new Error(`Post-merge verification failed (${failedCheck.command}): ${failedCheck.output}`);
+
+          const postMergeChecks = await runConfiguredChecks(config.checks, cwd, env);
+          if (!postMergeChecks.ok) {
+            if (preMergeSha) {
+              await resolvedGitExec("git", ["reset", "--hard", preMergeSha], { cwd, env });
+            }
+            const failedCheck = postMergeChecks.results.find((r) => !r.ok);
+            throw new Error(`Post-merge verification failed (${failedCheck.command}): ${failedCheck.output}`);
+          }
+
+          commitSha = merged.commitSha;
+          verificationOutput = postMergeChecks.results.map((r) => `\`${r.command}\` (exit 0)`).join(", ");
+        } else {
+          const statusRes = await resolvedGitExec("git", ["status", "--porcelain"], { cwd, env });
+          if (statusRes.exitCode === 0 && statusRes.stdout.trim().length > 0) {
+            await resolvedGitExec("git", ["add", "-A"], { cwd, env });
+            const commitMsg = formatCommitMessage({
+              title: `fix(${stage}): ${rec.finding.title}`,
+              issueNumber: rec.issueNumber,
+              openProjectKey: rec.openProjectKey,
+            });
+            const commitRes = await resolvedGitExec("git", ["commit", "-m", commitMsg], { cwd, env });
+            if (commitRes.exitCode !== 0) {
+              throw new Error((commitRes.stderr || commitRes.stdout || "git commit failed").trim());
+            }
+          }
+          const headRes = await resolvedGitExec("git", ["rev-parse", "HEAD"], { cwd, env });
+          commitSha = headRes.exitCode === 0 ? headRes.stdout.trim() : "HEAD";
+          verificationOutput = checkRes.results.map((r) => `\`${r.command}\` (exit 0)`).join(", ");
         }
 
-        const verificationOutput = postMergeChecks.results.map((r) => `\`${r.command}\` (exit 0)`).join(", ");
         const fixReportBody = formatFixReport({
           rootCause: parsedReport.rootCause,
           changesMade: parsedReport.changesMade,
-          commitSha: merged.commitSha,
+          commitSha,
           verificationOutput,
         });
 
@@ -303,7 +338,7 @@ export async function runFindingsEngine({
         if (op && rec.openProjectKey) {
           await op.addWorklog(rec.openProjectKey, {
             timeSpent: "3m",
-            comment: `Pane ${pane.paneId} resolved ${stageLabel} #${rec.issueNumber} at commit ${merged.commitSha}. Verification: ${verificationOutput}`,
+            comment: `Pane ${pane.paneId} resolved ${stageLabel} #${rec.issueNumber} at commit ${commitSha}. Verification: ${verificationOutput}`,
           });
           await op.transitionWorkPackage(rec.openProjectKey, "done");
         }
@@ -313,7 +348,7 @@ export async function runFindingsEngine({
           issueUrl: rec.issueUrl,
           openProjectKey: rec.openProjectKey,
           stageLabel,
-          commitSha: merged.commitSha,
+          commitSha,
           fixReport: fixReportBody,
         });
       } catch (err) {

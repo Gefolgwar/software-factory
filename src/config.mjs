@@ -103,9 +103,20 @@ export function validateFactoryConfig(raw) {
     }
   }
 
-  const maxConcurrency = raw.maxConcurrency ?? 3;
+  let worktree = true;
+  if (raw.worktree !== undefined) {
+    if (typeof raw.worktree !== "boolean") {
+      errors.push({ field: "worktree", message: "worktree must be a boolean when provided." });
+    } else {
+      worktree = raw.worktree;
+    }
+  }
+
+  const maxConcurrency = raw.maxConcurrency ?? (worktree === false ? 1 : 3);
   if (!isPositiveInteger(maxConcurrency)) {
     errors.push({ field: "maxConcurrency", message: "maxConcurrency must be a positive integer." });
+  } else if (worktree === false && maxConcurrency > 1) {
+    errors.push({ field: "maxConcurrency", message: "maxConcurrency cannot exceed 1 when worktree is false." });
   }
 
   const maxReworkPasses = raw.maxReworkPasses ?? 2;
@@ -168,6 +179,7 @@ export function validateFactoryConfig(raw) {
       },
       ...(herdr ? { herdr } : {}),
       ...(projectSkills ? { skills: projectSkills } : {}),
+      worktree,
       maxConcurrency,
       maxReworkPasses,
     },

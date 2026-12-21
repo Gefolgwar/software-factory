@@ -414,6 +414,7 @@ export async function runQualityLoop({
           workspaceId: resolvedWorkspaceId,
           reuseIdle,
           poolOnly: resolvedPoolOnly,
+          worktree: config.worktree,
           timeoutMs,
           tempBase,
           pollIntervalMs,
