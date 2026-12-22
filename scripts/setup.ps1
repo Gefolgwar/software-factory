@@ -21,24 +21,27 @@ try {
   Pop-Location
 }
 
-Write-Host "==> 2. Configuring Claude orchestrator skill (/factory only)"
+Write-Host "==> 2. Configuring Claude orchestrator skills (/factory and /herdr)"
 $claudeProfileDirs = @(
   (Join-Path $env:USERPROFILE ".claude"),
   (Join-Path $env:USERPROFILE ".claude-five")
 )
+$globalOrchestratorSkills = @("factory", "herdr")
 foreach ($profileDir in $claudeProfileDirs) {
   if (-not (Test-Path $profileDir)) { continue }
   $claudeSkillsDir = Join-Path $profileDir "skills"
   New-Item -ItemType Directory -Force -Path $claudeSkillsDir | Out-Null
 
-  $factorySkillLink = Join-Path $claudeSkillsDir "factory"
-  if (-not (Test-Path $factorySkillLink)) {
-    New-Item -ItemType Junction -Path $factorySkillLink -Target (Join-Path $RepoRoot "skills\factory") | Out-Null
+  foreach ($skillName in $globalOrchestratorSkills) {
+    $skillLink = Join-Path $claudeSkillsDir $skillName
+    if (-not (Test-Path $skillLink)) {
+      New-Item -ItemType Junction -Path $skillLink -Target (Join-Path $RepoRoot "skills\$skillName") | Out-Null
+    }
   }
 
   if ($LinkOrchestratorOnly) {
     Get-ChildItem $claudeSkillsDir -ErrorAction SilentlyContinue | Where-Object {
-      $_.LinkType -eq "Junction" -and $_.Name -ne "factory" -and $_.Target -like (Join-Path $RepoRoot "skills\*")
+      $_.LinkType -eq "Junction" -and ($globalOrchestratorSkills -notcontains $_.Name) -and $_.Target -like (Join-Path $RepoRoot "skills\*")
     } | ForEach-Object {
       Remove-Item $_.FullName -Force
     }
@@ -82,6 +85,22 @@ if ($WithOpenProject) {
   Write-Host "==> 4. Provisioning OpenProject project '$Project', 5-column Board, and API token"
   $rubyScript = @"
 \$stdin.close
+admin = User.find_by!(login: 'admin')
+actor = admin
+if '$UserLogin' != ''
+  actor = User.find_by(login: '$UserLogin') || User.new(
+    login: '$UserLogin', firstname: '$UserLogin', lastname: 'User',
+    mail: '$UserLogin@localhost.localdomain', language: 'en', admin: true, status: User.statuses[:active]
+  )
+  if actor.new_record?
+    actor.password = 'ChangeMeInit!2026'
+    actor.password_confirmation = 'ChangeMeInit!2026'
+    actor.force_password_change = true
+    actor.save!
+  end
+end
+
+User.current = actor
 p = Project.find_by(identifier: '$Project') || Project.create!(
   name: '$ProjectName',
   identifier: '$Project',
@@ -92,7 +111,6 @@ p.types = Type.where(name: ['Feature', 'Task', 'Bug', 'Epic', 'User story', 'Sum
 p.enabled_module_names = ['work_package_tracking', 'costs', 'gantt', 'board_view', 'activity']
 p.save!
 
-admin = User.find_by!(login: 'admin')
 if Boards::Grid.where(project: p).empty?
   cols = [
     { name: 'To Do (New)', status_id: '1' },
@@ -103,7 +121,7 @@ if Boards::Grid.where(project: p).empty?
   ]
   grid = Boards::Grid.new(project: p, name: 'Software Factory Board', row_count: 1, column_count: cols.length, options: { 'highlightingMode' => 'priority' })
   cols.each_with_index do |col, idx|
-    res = Queries::CreateService.new(user: admin).call(
+    res = Queries::CreateService.new(user: actor).call(
       project: p,
       name: col[:name],
       public: true,
@@ -122,21 +140,11 @@ if Boards::Grid.where(project: p).empty?
 end
 
 if '$UserLogin' != ''
-  u = User.find_by(login: '$UserLogin') || User.new(
-    login: '$UserLogin', firstname: '$UserLogin', lastname: 'User',
-    mail: '$UserLogin@localhost.localdomain', language: 'en', admin: true, status: User.statuses[:active]
-  )
-  if u.new_record?
-    u.password = 'ChangeMeInit!2026'
-    u.password_confirmation = 'ChangeMeInit!2026'
-    u.force_password_change = true
-    u.save!
-  end
   role = Role.find_by!(name: 'Project admin')
-  Member.find_by(principal: u, project: p) || Member.create!(principal: u, project: p, roles: [role])
+  Member.find_by(principal: actor, project: p) || Member.create!(principal: actor, project: p, roles: [role])
 end
 
-token = Token::API.create!(user: admin, token_name: 'software-factory')
+token = Token::API.create!(user: actor, token_name: 'software-factory')
 puts "API_TOKEN=#{token.plain_value}"
 "@
   $out = docker exec openproject bundle exec rails runner $rubyScript

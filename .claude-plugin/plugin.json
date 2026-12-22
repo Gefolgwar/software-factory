@@ -16,6 +16,7 @@
   ],
   "skills": [
     "./skills/factory",
+    "./skills/herdr",
     "./skills/grilling",
     "./skills/to-spec",
     "./skills/to-tickets",

@@ -3,14 +3,6 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { validateFactoryConfig } from "./config.mjs";
 
-export const STAGE_LABELS = {
-  review: "factory:review",
-  architecture: "factory:architecture",
-  security: "factory:security",
-};
-
-export const QUALITY_STAGE_ORDER = ["review", "architecture", "security"];
-
 export function defaultExec(cmd, args, options = {}) {
   return new Promise((resolve) => {
     const execOptions = {
@@ -104,18 +96,6 @@ export async function runConfiguredChecks(checks, cwd, env) {
     }
   }
   return { ok: true, results };
-}
-
-export function extractJsonObject(text, errorMessage = "Output did not contain valid JSON.") {
-  const raw = String(text ?? "").trim();
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1].trim() : raw;
-  const start = candidate.indexOf("{");
-  const end = candidate.lastIndexOf("}");
-  if (start === -1 || end === -1 || end <= start) {
-    throw new Error(errorMessage);
-  }
-  return JSON.parse(candidate.slice(start, end + 1));
 }
 
 export function extractOpenProjectKey(input) {

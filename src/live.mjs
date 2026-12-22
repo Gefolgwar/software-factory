@@ -1,20 +1,28 @@
 import http from "node:http";
-import { readFile } from "node:fs/promises";
+import { open, readdir, readFile, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 import { defaultExec } from "./shared.mjs";
 import { readRunEvents, resolveStateDir } from "./journal.mjs";
+import { renderDocsHtml } from "./commands.mjs";
 
 const TERMINAL_STATES = new Set(["done", "failed", "waiting_human"]);
+const MODEL_CACHE_TTL_MS = 5_000;
+const GITHUB_CACHE_TTL_MS = 30_000;
+const STATUS_MODEL_PATTERNS = [
+  /\b(?:Build|Plan)\s+·\s+([^\s·]+)/gi,
+  /\b([\w./:-]+)\s+·\s+(?:API Usage Billing|Claude\s+(?:Max|Pro|Team|Enterprise))/gi,
+];
 const MODEL_PATTERNS = [
-  /\b(claude[\s-]+(?:[\d][\w.-]*[\s-]+)*(?:opus|sonnet|haiku)(?:[\s-]+[\d][\w.-]*)*)/i,
-  /\b(gpt-?[0-9][\w.-]*)/i,
-  /\b(o[134](?:-mini|-pro)?)\b/i,
-  /\b(gemini[\s-]*[0-9][\w.-]*)/i,
-  /\b(deepseek[\s-]*[\w.-]+)/i,
-  /\b(qwen[\s-]*[\w.-]+)/i,
-  /\b(kimi[\s-]*[\w.-]+)/i,
-  /\b(llama[\s-]*[\w.-]+)/i,
-  /\b(mistral[\s-]*[\w.-]+)/i,
+  /\b(claude[\s-]+(?:[\d][\w.-]*[\s-]+)*(?:opus|sonnet|haiku)(?:[\s-]+[\d][\w.-]*)*)/gi,
+  /\b(gpt-?[0-9][\w.-]*)/gi,
+  /\b(o[134](?:-mini|-pro)?)\b/gi,
+  /\b(gemini[\s-]*[0-9][\w.-]*)/gi,
+  /\b(deepseek[\s-]*[\w.-]+)/gi,
+  /\b(qwen[\s-]*[\w.-]+)/gi,
+  /\b(kimi[\s-]*[\w.-]+)/gi,
+  /\b(llama[\s-]*[\w.-]+)/gi,
+  /\b(mistral[\s-]*[\w.-]+)/gi,
 ];
 
 function parseLastJson(text) {
@@ -35,18 +43,229 @@ function parseLastJson(text) {
   }
 }
 
-export function detectModelFromText(text) {
-  const source = String(text ?? "");
-  for (const pattern of MODEL_PATTERNS) {
-    const match = source.match(pattern);
-    if (!match) continue;
-    const value = match[1]
-      .replace(/[.,;:!?)\]}]+$/, "")
+function structuredErrorMessage(detail) {
+  const text = String(detail ?? "").trim();
+  if (!text.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(text);
+    const message = parsed?.error?.message ?? parsed?.message;
+    return typeof message === "string" && message.trim() ? message.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function humanizeDetail(detail) {
+  const text = String(detail ?? "").trim();
+  const message = structuredErrorMessage(text);
+  if (!message) return text;
+  return message.charAt(0).toUpperCase() + message.slice(1);
+}
+
+function normalizeState(state, detail) {
+  if (state !== "waiting_human") return state;
+  if (structuredErrorMessage(detail)) return "failed";
+  const text = String(detail ?? "").trim();
+  if (/^(spawn\b|timed out\b|verification failed\b|post-merge verification failed\b|quality stage\b|fixer pane\b|rework cap exceeded\b|quality loop escalated\b)/i.test(text)) {
+    return "failed";
+  }
+  return state;
+}
+
+function lowerFirst(text) {
+  const value = String(text ?? "");
+  return value ? value.charAt(0).toLowerCase() + value.slice(1) : value;
+}
+
+function isClosedOpStatus(status) {
+  return /^(closed|rejected|done)$/i.test(String(status ?? "").trim());
+}
+
+function isPaneAssignedToTask(pane, run, task) {
+  const assignment = pane?.assignment;
+  if (!assignment || assignment.runId !== run.runId) return false;
+  return assignment.task?.key === task.key;
+}
+
+function inferOrchestratorPaneId(run, agents) {
+  if (run?.orchestrator?.paneId) return run.orchestrator.paneId;
+  const projectKey = String(run?.project || "").toLowerCase();
+  const matchingTitle = agents.find(
+    (a) =>
+      /\b(factory|orchestrat|resume)\b/i.test(String(a.title || "")) &&
+      (!projectKey || String(a.workspaceLabel || a.cwd || "").toLowerCase().includes(projectKey))
+  );
+  return matchingTitle?.paneId ?? null;
+}
+
+function reconcileLiveStatuses(runs, agents, closedOpKeys = new Set()) {
+  const agentByPane = new Map(agents.map((agent) => [agent.paneId, agent]));
+  const runsById = new Map(runs.map((run) => [run.runId, run]));
+  for (const run of runs) {
+    if (!run.orchestrator?.paneId) {
+      const paneId = inferOrchestratorPaneId(run, agents);
+      if (paneId) run.orchestrator = { paneId };
+    }
+    let workingTask = null;
+    let pausedTask = null;
+    for (const task of run.tasks) {
+      if (task.opKey && closedOpKeys.has(task.opKey)) {
+        if (task.state !== "done") {
+          task.state = "done";
+          task.detail = "Closed in OpenProject";
+        }
+        if (task.agent?.providerPause) {
+          task.agent = { ...task.agent, providerPause: null };
+        }
+        continue;
+      }
+      const paneId = task.agent?.paneId;
+      const pane = paneId ? agentByPane.get(paneId) : null;
+      if (!isPaneAssignedToTask(pane, run, task)) {
+        if (task.agent?.providerPause) {
+          task.agent = { ...task.agent, providerPause: null };
+        }
+        continue;
+      }
+      if (task.state === "done") continue;
+      if (pane?.providerPause) {
+        task.state = "retrying";
+        task.detail = pane.providerPause.detail;
+        pausedTask = task;
+        continue;
+      }
+      if (!paneId || pane?.status !== "working") continue;
+      if (/\bprovider error\b/i.test(task.detail || "")) continue;
+      if (["waiting_human", "failed", "waiting_agent"].includes(task.state)) {
+        task.state = "running";
+        task.detail = task.detail
+          ? `Agent is still working; ${lowerFirst(task.detail)}`
+          : "Agent is still working";
+      }
+      if (task.state === "running") workingTask = task;
+    }
+    if (run.opKey && closedOpKeys.has(run.opKey)) {
+      run.state = "done";
+    } else if (pausedTask && (run.state === "failed" || run.state === "waiting_human")) {
+      run.state = "running";
+    }
+    if (pausedTask) {
+      run.detail = pausedTask.detail;
+    } else if (workingTask && (run.state === "failed" || run.state === "waiting_human")) {
+      run.state = "running";
+      run.detail = "Agent is still working in Herdr";
+    }
+  }
+  const activeRunByOrchestrator = new Map();
+  for (const run of runs) {
+    const orchPane = run.orchestrator?.paneId;
+    if (!orchPane) continue;
+    const prev = activeRunByOrchestrator.get(orchPane);
+    if (!prev || String(run.updatedAt || "") > String(prev.updatedAt || "")) {
+      activeRunByOrchestrator.set(orchPane, run);
+    }
+  }
+  for (const agent of agents) {
+    const orchRun = activeRunByOrchestrator.get(agent.paneId);
+    if (orchRun) {
+      agent.role = "orchestrator";
+      agent.orchestratingRunId = orchRun.runId;
+      if (
+        agent.assignment &&
+        agent.assignment.runId !== orchRun.runId &&
+        (TERMINAL_STATES.has(String(agent.assignment.state ?? "")) ||
+          String(orchRun.updatedAt || "") >= String(agent.assignment.updatedAt || ""))
+      ) {
+        agent.assignment = null;
+      }
+    } else if (/\b(factory|orchestrat|resume)\b/i.test(String(agent.title || ""))) {
+      agent.role = "orchestrator";
+    }
+    const assignment = agent.assignment;
+    if (!assignment) continue;
+    if (assignment.task?.opKey && closedOpKeys.has(assignment.task.opKey)) {
+      assignment.state = "done";
+      assignment.active = false;
+      assignment.detail = "Closed in OpenProject";
+      continue;
+    }
+    const run = runsById.get(assignment.runId);
+    if (!assignment.task && agent.status !== "working" && run && (run.tasks.length > 0 || TERMINAL_STATES.has(run.state))) {
+      assignment.state = TERMINAL_STATES.has(run.state) ? run.state : "done";
+      assignment.active = false;
+      continue;
+    }
+    if (agent.providerPause) {
+      assignment.state = "retrying";
+      assignment.active = false;
+      assignment.detail = agent.providerPause.detail;
+      continue;
+    }
+    const providerPause = /\bprovider error\b/i.test(assignment.detail || "");
+    if (agent.status === "working" && !providerPause && ["waiting_human", "failed", "waiting_agent"].includes(assignment.state)) {
+      assignment.state = "running";
+      assignment.active = true;
+      assignment.detail = assignment.detail
+        ? `Agent is still working; ${lowerFirst(assignment.detail)}`
+        : "Agent is still working";
+    } else {
+      assignment.active = !TERMINAL_STATES.has(String(assignment.state ?? ""));
+    }
+  }
+}
+
+function isValidDetectedModel(value) {
+  if (!value || value.length < 3) return false;
+  if (/^[<\[{].*[>\]}]$/.test(value)) return false;
+  if (/^(model|unknown|none|null|undefined)$/i.test(value)) return false;
+  return true;
+}
+
+function lastRegexMatch(text, pattern) {
+  let last = null;
+  const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
+  const re = new RegExp(pattern.source, flags);
+  for (const match of text.matchAll(re)) {
+    const candidate = match[1]
+      ?.replace(/[.,;:!?)\]}]+$/, "")
       .replace(/\s+/g, " ")
       .trim();
-    if (value.length >= 3) return value;
+    if (isValidDetectedModel(candidate)) {
+      last = candidate;
+    }
+  }
+  return last;
+}
+
+export function detectModelFromText(text, harness = null) {
+  const source = String(text ?? "");
+  for (const pattern of STATUS_MODEL_PATTERNS) {
+    const value = lastRegexMatch(source, pattern);
+    if (value) return value;
+  }
+  if (harness === "claude") return null;
+  const tail = source.split(/\r?\n/).slice(-40).join("\n");
+  for (const pattern of MODEL_PATTERNS) {
+    const value = lastRegexMatch(tail, pattern);
+    if (value) return value;
   }
   return null;
+}
+
+const RETRY_PATTERN = /\bRetrying in (\d+)s\s*·\s*attempt (\d+)\s*·\s*([^\n]+(?:\n[ \t]+[^\n]+)*)/i;
+
+export function detectProviderPause(text) {
+  const match = String(text ?? "").match(RETRY_PATTERN);
+  if (!match) return null;
+  const message = match[3].replace(/\s+/g, " ").replace(/["'.,;:\s]+$/, "").trim();
+  if (!message) return null;
+  const model = message.match(/\bmodel\s+([^\s,;]+)/i);
+  return {
+    retryInSeconds: Number(match[1]),
+    attempt: Number(match[2]),
+    model: model ? model[1].replace(/[.,;:!?)\]}]+$/, "") : null,
+    detail: `Retrying in ${match[1]}s · attempt ${match[2]} · ${message}`,
+  };
 }
 
 function normalizeTask(task = {}) {
@@ -77,6 +296,7 @@ function reduceRuns(events) {
         mode: null,
         spec: null,
         opKey: null,
+        orchestrator: null,
         stage: "unknown",
         state: "running",
         agent: null,
@@ -94,6 +314,7 @@ function reduceRuns(events) {
     if (event.mode) run.mode = event.mode;
     if (event.spec) run.spec = event.spec;
     if (event.opKey) run.opKey = event.opKey;
+    if (event.orchestrator?.paneId) run.orchestrator = event.orchestrator;
 
     if (event.task) {
       const normalized = normalizeTask(event.task);
@@ -107,9 +328,13 @@ function reduceRuns(events) {
       };
       const next = { ...existing, ...normalized };
       if (event.stage) next.stage = event.stage;
-      if (event.state) next.state = event.state;
-      if (Object.prototype.hasOwnProperty.call(event, "agent")) next.agent = event.agent;
-      if (event.detail) next.detail = event.detail;
+      if (event.state) next.state = normalizeState(event.state, event.detail);
+      if (event.agentReleased && next.state === "running") {
+        next.agent = null;
+      } else if (Object.prototype.hasOwnProperty.call(event, "agent")) {
+        next.agent = event.agent;
+      }
+      if (event.detail) next.detail = humanizeDetail(event.detail);
       next.updatedAt = event.ts || next.updatedAt;
       run.tasks.set(normalized.key, next);
       if (event.stage) run.stage = event.stage;
@@ -117,8 +342,8 @@ function reduceRuns(events) {
     }
 
     if (event.stage) run.stage = event.stage;
-    if (event.state) run.state = event.state;
-    if (event.detail) run.detail = event.detail;
+    if (event.state) run.state = normalizeState(event.state, event.detail);
+    if (event.detail) run.detail = humanizeDetail(event.detail);
     if (Object.prototype.hasOwnProperty.call(event, "agent")) run.agent = event.agent;
   }
 
@@ -135,15 +360,34 @@ function reduceRuns(events) {
 function collectAssignments(events) {
   const assignments = new Map();
   for (const event of events) {
+    const orchPane = event?.orchestrator?.paneId;
+    if (orchPane && event?.runId) {
+      const existing = assignments.get(orchPane);
+      if (existing && existing.runId !== event.runId) {
+        assignments.delete(orchPane);
+      }
+    }
+    if (event?.runId && !event.task && TERMINAL_STATES.has(String(event.state ?? ""))) {
+      const normalizedState = normalizeState(event.state, event.detail);
+      for (const [, existing] of assignments.entries()) {
+        if (existing.runId === event.runId && !existing.task && !TERMINAL_STATES.has(String(existing.state ?? ""))) {
+          existing.state = normalizedState;
+        }
+      }
+    }
     const agent = event?.agent;
     if (!agent?.paneId) continue;
+    if (event.agentReleased) {
+      assignments.delete(agent.paneId);
+      continue;
+    }
     assignments.set(agent.paneId, {
       runId: event.runId,
       project: event.project || null,
       stage: event.stage || null,
-      state: event.state || null,
+      state: event.state ? normalizeState(event.state, event.detail) : null,
       task: event.task ? normalizeTask(event.task) : null,
-      detail: event.detail || "",
+      detail: humanizeDetail(event.detail || ""),
       updatedAt: event.ts || null,
     });
   }
@@ -260,12 +504,22 @@ async function readOpenProjectState({ env, fetch: fetchFn, cache }) {
     return value;
   }
 
+  const wpFilters = encodeURIComponent(JSON.stringify([{ status: { operator: "*", values: [] } }]));
+  const wpSort = encodeURIComponent(JSON.stringify([["id", "desc"]]));
   const withWorkPackages = await Promise.all(
     projects.map(async (project) => {
       try {
-        const data = await request(
-          `/api/v3/projects/${encodeURIComponent(project.id)}/work_packages?pageSize=100`
-        );
+        let data;
+        try {
+          data = await request(
+            `/api/v3/projects/${encodeURIComponent(project.id)}/work_packages?pageSize=100&filters=${wpFilters}&sortBy=${wpSort}`
+          );
+        } catch (err) {
+          if (!/HTTP 404\b/.test(err?.message || "")) throw err;
+          data = await request(
+            `/api/v3/projects/${encodeURIComponent(project.id)}/work_packages?pageSize=100`
+          );
+        }
         const workPackages = await Promise.all(
           (data?._embedded?.elements ?? []).map(async (wp) => ({
             id: String(wp.id),
@@ -303,48 +557,306 @@ async function readModelOverrides(stateDir) {
   }
 }
 
-async function resolveAgentModel({
+function normalizeFsPath(value) {
+  if (!value) return "";
+  const resolved = path.resolve(String(value));
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+async function readTailText(filePath, maxBytes = 65_536) {
+  const info = await stat(filePath);
+  const len = Math.min(info.size, maxBytes);
+  if (len <= 0) return "";
+  const fh = await open(filePath, "r");
+  try {
+    const buf = Buffer.alloc(len);
+    await fh.read(buf, 0, len, info.size - len);
+    return buf.toString("utf8");
+  } finally {
+    await fh.close();
+  }
+}
+
+async function readClaudeSessionModel({ profileDir, cwd, sessionId }) {
+  if (sessionId) {
+    const projectSlug = String(cwd || "").replace(/[^a-zA-Z0-9-]/g, "-");
+    const jsonlPath = path.join(profileDir, "projects", projectSlug, `${sessionId}.jsonl`);
+    try {
+      const tail = await readTailText(jsonlPath);
+      const lines = tail.split(/\r?\n/);
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        try {
+          const entry = JSON.parse(line);
+          const model = entry?.requestedModel || entry?.params?.model || entry?.message?.model || null;
+          if (typeof model === "string" && isValidDetectedModel(model.trim())) {
+            return model.trim();
+          }
+        } catch {
+          // Ignore partial first line or malformed entry.
+        }
+      }
+    } catch {
+      // Session jsonl may not exist yet.
+    }
+  }
+  try {
+    const raw = await readFile(path.join(profileDir, "settings.json"), "utf8");
+    const settings = JSON.parse(raw);
+    const model = settings?.model;
+    if (typeof model === "string" && isValidDetectedModel(model.trim())) {
+      return model.trim();
+    }
+  } catch {
+    // Ignore missing or unreadable settings.json.
+  }
+  return null;
+}
+
+async function listClaudeSessions(env) {
+  const home = String(env?.USERPROFILE ?? env?.HOME ?? homedir()).trim();
+  if (!home) return [];
+  const profileDirs = [];
+  const explicitDir = String(env?.CLAUDE_CONFIG_DIR ?? "").trim();
+  if (explicitDir) profileDirs.push(explicitDir);
+  try {
+    const entries = await readdir(home, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isDirectory() && entry.name.startsWith(".claude")) {
+        const dir = path.join(home, entry.name);
+        if (!profileDirs.includes(dir)) profileDirs.push(dir);
+      }
+    }
+  } catch {
+    // Ignore unreadable home directory.
+  }
+
+  const sessions = [];
+  for (const profileDir of profileDirs) {
+    const sessionsDir = path.join(profileDir, "sessions");
+    let files;
+    try {
+      files = await readdir(sessionsDir);
+    } catch {
+      continue;
+    }
+    for (const file of files) {
+      if (!file.endsWith(".json")) continue;
+      try {
+        const raw = await readFile(path.join(sessionsDir, file), "utf8");
+        const parsed = JSON.parse(raw);
+        if (!parsed?.sessionId || !parsed?.cwd) continue;
+        if (parsed.pid && !isPidAlive(Number(parsed.pid))) continue;
+        sessions.push({
+          profileDir,
+          pid: Number(parsed.pid) || null,
+          sessionId: String(parsed.sessionId),
+          cwd: String(parsed.cwd),
+          cwdKey: normalizeFsPath(parsed.cwd),
+          name: typeof parsed.name === "string" ? parsed.name.trim() : "",
+          updatedAt: Number(parsed.updatedAt) || 0,
+        });
+      } catch {
+        // Ignore malformed session files.
+      }
+    }
+  }
+  return sessions;
+}
+
+async function resolveClaudeSessionModel(agent, claudeSessions) {
+  if ((agent.agent ?? null) !== "claude" || !agent.cwd || !claudeSessions.length) return null;
+  const cwdKey = normalizeFsPath(agent.cwd);
+  const matchingCwd = claudeSessions.filter((s) => s.cwdKey === cwdKey);
+  if (!matchingCwd.length) return null;
+
+  const title = String(agent.terminal_title_stripped ?? agent.terminal_title ?? "")
+    .replace(/^[^\p{L}\p{N}]+/u, "")
+    .trim();
+  const isGenericTitle = !title || /^claude code$/i.test(title);
+  let target = null;
+  if (!isGenericTitle) {
+    target = matchingCwd.find((s) => s.name && s.name === title) || null;
+  }
+  if (!target && matchingCwd.length === 1) {
+    target = matchingCwd[0];
+  }
+  if (!target) return null;
+
+  return readClaudeSessionModel(target);
+}
+
+async function readAgentBuffer({ exec, env, paneId }) {
+  const res = await exec(
+    "herdr",
+    ["agent", "read", paneId, "--source", "visible", "--lines", "120"],
+    { env: { ...env, MSYS_NO_PATHCONV: "1" } }
+  );
+  return res.exitCode === 0 ? String(res.stdout ?? "") : "";
+}
+
+async function resolveAgentSignals({
   agent,
-  assignment,
   overrides,
+  claudeSessions,
   cache,
   exec,
   env,
   detectModels,
   now,
 }) {
-  if (!assignment) {
-    return { model: null, modelSource: null };
-  }
-  const override = overrides[agent.paneId];
-  if (typeof override === "string" && override.trim()) {
-    return { model: override.trim(), modelSource: "override" };
-  }
+  const override = overrides[agent.pane_id];
+  const overrideModel = typeof override === "string" && override.trim() ? override.trim() : null;
   if (!detectModels) {
-    return { model: null, modelSource: null };
+    return {
+      model: overrideModel,
+      modelSource: overrideModel ? "override" : null,
+      providerPause: null,
+    };
   }
 
   const nowMs = now().getTime();
-  const cached = cache.get(agent.paneId);
-  if (cached && nowMs - cached.at < 60_000) {
+  const cached = cache.get(agent.pane_id);
+  if (cached && nowMs - cached.at < MODEL_CACHE_TTL_MS) {
     return cached.value;
   }
 
   try {
-    const res = await exec(
-      "herdr",
-      ["agent", "read", agent.paneId, "--source", "recent-unwrapped", "--lines", "80"],
-      { env: { ...env, MSYS_NO_PATHCONV: "1" } }
-    );
-    const model = res.exitCode === 0 ? detectModelFromText(res.stdout) : null;
-    const value = { model, modelSource: model ? "buffer" : null };
-    cache.set(agent.paneId, { at: nowMs, value });
+    const text = await readAgentBuffer({ exec, env, paneId: agent.pane_id });
+    const detected = detectModelFromText(text, agent.agent ?? null);
+    const providerPause = agent.agent_status === "working" ? detectProviderPause(text) : null;
+    const sessionModel =
+      !overrideModel && !detected && !providerPause?.model
+        ? await resolveClaudeSessionModel(agent, claudeSessions)
+        : null;
+    const model = overrideModel || detected || providerPause?.model || sessionModel || null;
+    const modelSource = overrideModel
+      ? "override"
+      : detected || providerPause?.model
+        ? "buffer"
+        : sessionModel
+          ? "session"
+          : null;
+    const value = {
+      model,
+      modelSource,
+      providerPause,
+    };
+    cache.set(agent.pane_id, { at: nowMs, value });
     return value;
   } catch {
-    const value = { model: null, modelSource: null };
-    cache.set(agent.paneId, { at: nowMs, value });
+    const sessionModel = !overrideModel ? await resolveClaudeSessionModel(agent, claudeSessions) : null;
+    const value = {
+      model: overrideModel || sessionModel || null,
+      modelSource: overrideModel ? "override" : sessionModel ? "session" : null,
+      providerPause: null,
+    };
+    cache.set(agent.pane_id, { at: nowMs, value });
     return value;
   }
+}
+
+function extractGithubRepoFromUrl(url) {
+  const match = String(url ?? "").match(/github\.com[:/]([^/\s]+\/[^/\s#?]+?)(?:\.git)?(?:[/?#].*)?$/i);
+  return match ? match[1] : null;
+}
+
+async function resolveProjectGithubRepo({ project, runs, agents, exec, env }) {
+  const projectRuns = runs.filter((r) => r.project === project.identifier);
+  for (const r of projectRuns) {
+    if (r.repo && /^[^/\s]+\/[^/\s]+$/.test(r.repo)) return r.repo;
+    const fromSpec = extractGithubRepoFromUrl(r.spec?.url);
+    if (fromSpec) return fromSpec;
+    for (const t of r.tasks || []) {
+      const fromTask = extractGithubRepoFromUrl(t.url);
+      if (fromTask) return fromTask;
+    }
+  }
+  const walkWps = (nodes) => {
+    for (const wp of nodes || []) {
+      const fromWp = extractGithubRepoFromUrl(wp.ghIssue?.url);
+      if (fromWp) return fromWp;
+      const child = walkWps(wp.children);
+      if (child) return child;
+    }
+    return null;
+  };
+  const fromWp = walkWps(project.workPackages);
+  if (fromWp) return fromWp;
+
+  const projectIdLower = String(project.identifier || "").toLowerCase();
+  const projectNameLower = String(project.name || "").toLowerCase();
+  const cwds = [...new Set(
+    [
+      ...projectRuns.map((r) => r.cwd),
+      ...agents
+        .filter((a) => {
+          const ws = String(a.workspaceLabel || "").toLowerCase();
+          const cwd = String(a.cwd || "").toLowerCase();
+          return (
+            (projectIdLower && (ws === projectIdLower || cwd.includes(projectIdLower))) ||
+            (projectNameLower && (ws === projectNameLower || cwd.includes(projectNameLower)))
+          );
+        })
+        .map((a) => a.cwd),
+    ].filter(Boolean)
+  )];
+  for (const cwd of cwds) {
+    try {
+      const res = await exec("git", ["remote", "get-url", "origin"], { cwd, env });
+      if (res.exitCode === 0) {
+        const slug = extractGithubRepoFromUrl(res.stdout.trim());
+        if (slug) return slug;
+      }
+    } catch {
+      // Ignore unreachable cwd.
+    }
+  }
+  return null;
+}
+
+async function readGithubRepoStats({ repo, exec, env, cache }) {
+  if (!repo || !repo.includes("/")) return null;
+  const nowMs = Date.now();
+  const cached = cache.get(repo);
+  if (cached && nowMs - cached.at < GITHUB_CACHE_TTL_MS) {
+    return cached.value;
+  }
+  const [owner, name] = repo.split("/", 2);
+  const query = `query { repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { nameWithOwner url openIssues: issues(states: OPEN) { totalCount } closedIssues: issues(states: CLOSED) { totalCount } openPrs: pullRequests(states: OPEN) { totalCount } mergedPrs: pullRequests(states: MERGED) { totalCount } } }`;
+  let value = null;
+  try {
+    const res = await exec("gh", ["api", "graphql", "-f", `query=${query}`], { env });
+    if (res.exitCode === 0) {
+      const parsed = parseLastJson(res.stdout);
+      const repoData = parsed?.data?.repository;
+      if (repoData) {
+        value = {
+          repo: repoData.nameWithOwner || repo,
+          url: repoData.url || `https://github.com/${repo}`,
+          openIssues: repoData.openIssues?.totalCount ?? 0,
+          closedIssues: repoData.closedIssues?.totalCount ?? 0,
+          openPrs: repoData.openPrs?.totalCount ?? 0,
+          mergedPrs: repoData.mergedPrs?.totalCount ?? 0,
+        };
+      }
+    }
+  } catch {
+    value = cached?.value ?? null;
+  }
+  cache.set(repo, { at: nowMs, value });
+  return value;
 }
 
 export async function buildLiveState({
@@ -357,6 +869,7 @@ export async function buildLiveState({
   now = () => new Date(),
   modelCache = new Map(),
   openProjectCache = { at: 0, value: null },
+  githubCache = new Map(),
   events = null,
 } = {}) {
   const resolvedStateDir = stateDir || resolveStateDir(env);
@@ -379,13 +892,14 @@ export async function buildLiveState({
     ])
   );
   const overrides = await readModelOverrides(resolvedStateDir);
+  const claudeSessions = detectModels ? await listClaudeSessions(env) : [];
   const agents = await Promise.all(
     (herdr.agents ?? []).map(async (agent) => {
       const assignment = assignments.get(agent.pane_id) || null;
-      const model = await resolveAgentModel({
+      const signals = await resolveAgentSignals({
         agent,
-        assignment,
         overrides,
+        claudeSessions,
         cache: modelCache,
         exec,
         env,
@@ -401,8 +915,11 @@ export async function buildLiveState({
         cwd: agent.cwd ?? null,
         title: agent.terminal_title_stripped ?? agent.terminal_title ?? null,
         focused: Boolean(agent.focused),
-        model: model.model,
-        modelSource: model.modelSource,
+        role: null,
+        orchestratingRunId: null,
+        model: signals.model,
+        modelSource: signals.modelSource,
+        providerPause: signals.providerPause,
         assignment: assignment
           ? {
               ...assignment,
@@ -437,6 +954,7 @@ export async function buildLiveState({
       harness: agent.harness || info.harness || null,
       model: agent.model || info.model || null,
       modelSource: agent.modelSource || info.modelSource || null,
+      providerPause: agent.providerPause || info.providerPause || null,
       workspaceId: agent.workspaceId || info.workspaceId || null,
       workspaceLabel: agent.workspaceLabel || info.workspaceLabel || null,
       title: agent.title || info.title || null,
@@ -446,51 +964,94 @@ export async function buildLiveState({
     run.agent = enrichAgent(run.agent);
     run.tasks = run.tasks.map((task) => ({ ...task, agent: enrichAgent(task.agent) }));
   }
+  const closedOpKeys = new Set();
+  for (const project of openProject.projects ?? []) {
+    for (const wp of project.workPackages ?? []) {
+      if (isClosedOpStatus(wp.status)) {
+        closedOpKeys.add(wp.key);
+      }
+    }
+  }
+  reconcileLiveStatuses(runs, agents, closedOpKeys);
+
+  const specByProject = new Map();
+  for (const run of runs) {
+    if (run.project && run.spec?.number != null && !specByProject.has(run.project)) {
+      specByProject.set(run.project, { spec: run.spec, opKey: run.opKey || null });
+    }
+  }
+  for (const run of runs) {
+    if (!run.spec && run.project && specByProject.has(run.project)) {
+      const inferred = specByProject.get(run.project);
+      run.spec = inferred.spec;
+      if (!run.opKey && inferred.opKey) run.opKey = inferred.opKey;
+    }
+  }
 
   const tasksByOpKey = new Map();
   for (const run of runs) {
     for (const task of run.tasks) {
       if (!task.opKey) continue;
-      tasksByOpKey.set(task.opKey, { run, task });
+      const prev = tasksByOpKey.get(task.opKey);
+      if (!prev || String(task.updatedAt || "") > String(prev.task.updatedAt || "")) {
+        tasksByOpKey.set(task.opKey, { run, task });
+      }
     }
   }
 
   const runsByOpKey = new Map();
   for (const run of runs) {
-    if (run.opKey) runsByOpKey.set(run.opKey, run);
+    if (run.opKey && !runsByOpKey.has(run.opKey)) runsByOpKey.set(run.opKey, run);
   }
 
-  const projects = (openProject.projects ?? []).map((project) => ({
-    ...project,
-    runs: runs.filter((run) => run.project === project.identifier),
-    workPackages: nestWorkPackages(
-      (project.workPackages ?? []).map((wp) => {
-        const hit = tasksByOpKey.get(wp.key);
-        const specRun = runsByOpKey.get(wp.key);
-        const journalGh = hit
-          ? { number: hit.task.issueNumber, url: hit.task.url }
-          : { number: specRun?.spec?.number ?? null, url: specRun?.spec?.url ?? null };
-        const base = {
-          ...wp,
-          mode: hit?.run.mode ?? specRun?.mode ?? null,
-          ghIssue: journalGh.number != null ? journalGh : wp.ghIssue ?? null,
-        };
-        if (!hit) return base;
-        return {
-          ...base,
-          live: {
-            runId: hit.run.runId,
-            project: hit.run.project,
-            stage: hit.task.stage,
-            state: hit.task.state,
-            agent: hit.task.agent,
-            detail: hit.task.detail,
-            updatedAt: hit.task.updatedAt,
-          },
-        };
-      })
-    ),
-  }));
+  const projects = await Promise.all(
+    (openProject.projects ?? []).map(async (project) => {
+      const workPackages = nestWorkPackages(
+        (project.workPackages ?? []).map((wp) => {
+          const hit = tasksByOpKey.get(wp.key);
+          const specRun = runsByOpKey.get(wp.key);
+          const journalGh = hit
+            ? { number: hit.task.issueNumber, url: hit.task.url }
+            : { number: specRun?.spec?.number ?? null, url: specRun?.spec?.url ?? null };
+          const base = {
+            ...wp,
+            mode: hit?.run.mode ?? specRun?.mode ?? null,
+            ghIssue: journalGh.number != null ? journalGh : wp.ghIssue ?? null,
+          };
+          if (!hit) return base;
+          return {
+            ...base,
+            live: {
+              runId: hit.run.runId,
+              project: hit.run.project,
+              stage: hit.task.stage,
+              state: hit.task.state,
+              agent: hit.task.agent,
+              detail: hit.task.detail,
+              updatedAt: hit.task.updatedAt,
+            },
+          };
+        })
+      );
+      const projectRuns = runs.filter((run) => run.project === project.identifier);
+      const githubRepo = await resolveProjectGithubRepo({
+        project: { ...project, workPackages },
+        runs: projectRuns,
+        agents,
+        exec,
+        env,
+      });
+      const github = githubRepo
+        ? await readGithubRepoStats({ repo: githubRepo, exec, env, cache: githubCache })
+        : null;
+      return {
+        ...project,
+        github,
+        runs: projectRuns,
+        workPackages,
+      };
+    })
+  );
 
   return {
     ok: true,
@@ -533,6 +1094,10 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   header { position:sticky; top:0; z-index:10; backdrop-filter:blur(10px); background:rgba(11,16,32,.82); border-bottom:1px solid var(--line); padding:14px 22px; display:flex; gap:18px; align-items:center; flex-wrap:wrap; }
   h1 { font-size:18px; margin:0; letter-spacing:.2px; }
   h2 { font-size:15px; margin:22px 0 10px; color:#c8d4ee; text-transform:uppercase; letter-spacing:.12em; }
+  .tabs { display:flex; gap:4px; background:rgba(142,155,184,.1); border:1px solid var(--line); border-radius:10px; padding:3px; }
+  .tabs a { padding:5px 12px; border-radius:8px; color:var(--muted); font-size:13px; }
+  .tabs a:hover { text-decoration:none; color:var(--text); }
+  .tabs a.active { background:var(--panel2); color:var(--text); }
   .dot { width:9px; height:9px; border-radius:50%; background:var(--bad); display:inline-block; box-shadow:0 0 12px currentColor; }
   .dot.live { background:var(--ok); }
   .muted { color:var(--muted); }
@@ -544,6 +1109,19 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(420px, 1fr)); gap:14px; }
   .card { background:linear-gradient(180deg, var(--panel) 0%, #11182b 100%); border:1px solid var(--line); border-radius:14px; padding:14px; }
   .card h3 { margin:0 0 6px; font-size:15px; }
+  .card-head h3 { overflow-wrap:anywhere; }
+  .run-layout { display:grid; grid-template-columns:minmax(0, 1fr) minmax(0, 1fr); gap:14px; align-items:stretch; }
+  .run-panel { display:flex; flex-direction:column; min-width:0; max-height:calc(100vh - 170px); }
+  .run-tree { margin-top:4px; overflow:auto; flex:1; }
+  .tree-node { margin:6px 0; }
+  .tree-children { margin-left:9px; padding-left:13px; border-left:1px solid rgba(42,53,87,.9); }
+  .tree-row { padding:7px 9px; border:1px solid var(--line); border-radius:10px; background:rgba(20,27,49,.55); }
+  .tree-row.project-row { border-color:rgba(142,155,184,.4); }
+  .tree-row.spec-row { border-color:rgba(110,168,254,.4); background:rgba(110,168,254,.07); }
+  .tree-row.orchestrator { border-color:rgba(110,168,254,.55); background:rgba(110,168,254,.1); box-shadow:inset 3px 0 0 var(--accent); }
+  .tree-title { font-size:13px; line-height:1.4; overflow-wrap:anywhere; }
+  .tree-meta { margin-top:5px; display:flex; gap:7px; align-items:center; flex-wrap:wrap; }
+  .tree-meta .small { min-width:0; overflow-wrap:anywhere; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; letter-spacing:.02em; border:1px solid transparent; }
   .b-running { background:rgba(110,168,254,.14); color:#9dc4ff; border-color:rgba(110,168,254,.35); }
@@ -578,12 +1156,14 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   .badge.b-spec-bug { background:rgba(255,107,129,.16); color:#ff9aa9; border-color:rgba(255,107,129,.4); }
   .gh-ref { font-family:ui-monospace, SFMono-Regular, Consolas, monospace; font-size:11px; padding:1px 6px; border-radius:6px; border:1px solid rgba(142,155,184,.35); color:#c8d4ee; background:rgba(142,155,184,.1); white-space:nowrap; }
   a.gh-ref:hover { text-decoration:none; border-color:var(--accent); color:#fff; }
+  @media (max-width:900px) { .run-layout { grid-template-columns:1fr; } }
   @media (max-width:640px) { .grid { grid-template-columns:1fr; } main { padding:12px; } header { padding:12px; } }
 </style>
 </head>
 <body>
 <header>
   <h1>Software Factory <span class="muted">Live</span></h1>
+  <nav class="tabs"><a class="active" href="/">Live</a><a href="/docs">Docs</a></nav>
   <span class="row"><span id="conn-dot" class="dot"></span><span id="conn-text" class="small muted">connecting...</span></span>
   <span class="spacer"></span>
   <span id="updated" class="small muted"></span>
@@ -593,7 +1173,16 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   <div class="summary" id="summary"></div>
   <div id="warnings"></div>
   <h2>Runs</h2>
-  <div class="grid" id="runs"><div class="empty">Loading...</div></div>
+  <div class="run-layout">
+    <section class="card run-panel">
+      <div class="card-head"><h3>Projects &amp; issues</h3></div>
+      <div class="run-tree" id="run-projects"><div class="empty">Loading...</div></div>
+    </section>
+    <section class="card run-panel">
+      <div class="card-head"><h3>Orchestrators &amp; subagents</h3></div>
+      <div class="run-tree" id="run-agents"><div class="empty">Loading...</div></div>
+    </section>
+  </div>
   <h2>Herdr agents</h2>
   <div class="card scroll" id="agents"><div class="empty">Loading...</div></div>
   <h2>OpenProject projects</h2>
@@ -603,7 +1192,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   var stateLabels = {
     running: "running", queued: "queued", waiting_agent: "waiting for agent",
     waiting_dependency: "waiting for dependency", waiting_human: "waiting for human",
-    done: "done", failed: "failed", blocked: "blocked", unknown: "unknown"
+    retrying: "retrying", done: "done", failed: "failed", blocked: "blocked", unknown: "unknown"
   };
   var stageLabels = {
     preflight: "preflight", classify: "classify", grilling: "grilling", plan: "spec + tickets",
@@ -618,13 +1207,21 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   }
   function stateClass(state) {
     if (state === "running") return "b-running";
-    if (state === "waiting_human" || state === "waiting_agent" || state === "waiting_dependency" || state === "queued" || state === "blocked") return "b-wait";
+    if (state === "waiting_human" || state === "waiting_agent" || state === "waiting_dependency" || state === "queued" || state === "blocked" || state === "retrying") return "b-wait";
     if (state === "done") return "b-done";
     if (state === "failed") return "b-bad";
     return "b-neutral";
   }
   function stateBadge(state) {
     return '<span class="badge ' + stateClass(state) + '">' + esc(stateLabels[state] || state || "-") + '</span>';
+  }
+  function agentStateBadge(agent) {
+    return stateBadge(agent.providerPause ? "retrying" : agent.status);
+  }
+  function pauseNotice(agent) {
+    return agent && agent.providerPause
+      ? '<div class="small warn" style="margin-top:5px">' + esc(agent.providerPause.detail) + '</div>'
+      : "";
   }
   function stageBadge(stage) {
     return '<span class="badge b-neutral">' + esc(stageLabels[stage] || stage || "-") + '</span>';
@@ -643,8 +1240,25 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     if (isNaN(d.getTime())) return esc(ts);
     return d.toLocaleTimeString("en-US");
   }
+  function visibleRuns(runs) {
+    var all = runs || [];
+    var latest = {};
+    var order = [];
+    all.forEach(function (run) {
+      if (!run.spec && !run.opKey && all.some(function (other) {
+        return other.runId !== run.runId &&
+          other.project === run.project &&
+          (other.spec || other.opKey) &&
+          String(other.updatedAt || "") > String(run.updatedAt || "");
+      })) return;
+      var key = run.opKey || (run.spec && run.spec.number != null ? "spec:" + run.spec.number : run.runId);
+      if (!latest[key]) { latest[key] = run; order.push(key); }
+      else if (String(run.updatedAt || "") > String(latest[key].updatedAt || "")) latest[key] = run;
+    });
+    return order.map(function (key) { return latest[key]; });
+  }
   function renderSummary(state) {
-    var runs = state.runs || [];
+    var runs = visibleRuns(state.runs);
     var agents = state.agents || [];
     var waitingHuman = runs.filter(function (r) { return r.state === "waiting_human"; }).length;
     var working = agents.filter(function (a) { return a.status === "working"; }).length;
@@ -658,30 +1272,375 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       '<div class="stat"><span class="muted small">Agents working</span><b>' + working + '</b></div>' +
       '<div class="stat"><span class="muted small">Tasks waiting for agent</span><b>' + waitingAgents + '</b></div>';
   }
-  function renderRuns(state) {
-    var runs = state.runs || [];
-    var el = document.getElementById("runs");
-    if (!runs.length) { el.innerHTML = '<div class="empty">No runs yet. Start /factory in Herdr.</div>'; return; }
-    el.innerHTML = runs.slice(0, 40).map(function (run) {
-      var tasks = run.tasks || [];
-      var taskRows = tasks.map(function (task) {
-        var title = task.title || (task.issueNumber ? "Ticket #" + task.issueNumber : task.key);
-        var link = task.url ? '<a href="' + esc(task.url) + '" target="_blank" rel="noreferrer">' + esc(title) + '</a>' : esc(title);
-        return '<tr><td>' + link + (task.opKey ? ' <span class="muted small">' + esc(task.opKey) + '</span>' : '') + '</td>' +
-          '<td>' + stageBadge(task.stage) + '</td><td>' + stateBadge(task.state) + '</td>' +
-          '<td>' + agentText(task.agent) + '</td><td class="small muted">' + esc(task.detail || "") + '</td></tr>';
-      }).join("");
-      var specTitle = run.spec && run.spec.title ? run.spec.title : (run.project || run.runId);
-      var specLink = run.spec && run.spec.url ? '<a href="' + esc(run.spec.url) + '" target="_blank" rel="noreferrer">' + esc(specTitle) + '</a>' : esc(specTitle);
-      return '<div class="card">' +
-        '<div class="row"><h3>' + specLink + '</h3>' + stateBadge(run.state) + stageBadge(run.stage) +
-        (run.mode ? '<span class="badge b-neutral">' + esc(run.mode) + '</span>' : '') + '</div>' +
-        '<div class="small muted">' + esc(run.project || "no project") + ' | ' + esc(run.runId) + ' | updated ' + timeText(run.updatedAt) + '</div>' +
-        (run.detail ? '<div class="small" style="margin-top:6px">' + esc(run.detail) + '</div>' : '') +
-        (run.agent ? '<div class="small" style="margin-top:4px">Agent: ' + agentText(run.agent) + '</div>' : '') +
-        (taskRows ? '<table><thead><tr><th>Task</th><th>Stage</th><th>State</th><th>Agent</th><th>Details</th></tr></thead><tbody>' + taskRows + '</tbody></table>' : '<div class="empty small">No tasks yet</div>') +
+  var EXPERT_STAGES = { quality: true, review: true, architecture: true, security: true };
+  function agentRole(agent) {
+    if (agent.role) return agent.role;
+    var stage = agent.assignment && agent.assignment.stage;
+    if (stage === "execute" && agent.assignment.task) return "worker";
+    if (stage && EXPERT_STAGES[stage]) return "expert";
+    if (stage) return "orchestrator";
+    if (/\\b(factory|orchestrat|resume)\\b/i.test(String(agent.title || ""))) return "orchestrator";
+    if (agent.status === "working") return "worker";
+    return "idle";
+  }
+  function roleBadge(role) {
+    var cls = role === "orchestrator" ? "b-spec-feat" : "b-neutral";
+    return '<span class="badge ' + cls + '">' + esc(role) + '</span>';
+  }
+  function collectOpSubjects(projects) {
+    var map = {};
+    function walk(nodes) {
+      (nodes || []).forEach(function (wp) {
+        if (wp.key) map[wp.key] = wp.subject || "";
+        walk(wp.children);
+      });
+    }
+    (projects || []).forEach(function (project) { walk(project.workPackages); });
+    return map;
+  }
+  function issueLink(number, title, url) {
+    var label = (number != null ? "#" + number + " " : "") + (title || "");
+    return url ? '<a href="' + esc(url) + '" target="_blank" rel="noreferrer">' + esc(label) + '</a>' : esc(label);
+  }
+  function opSubjectText(opKey, subjects, compareTitle) {
+    var subject = (subjects && subjects[opKey]) || "";
+    if (subject && compareTitle && subject === compareTitle) return "";
+    return subject;
+  }
+  function findRunForAgent(agent, runs) {
+    var i;
+    if (agent.orchestratingRunId) {
+      for (i = 0; i < runs.length; i += 1) {
+        if (runs[i].runId === agent.orchestratingRunId) return runs[i];
+      }
+    }
+    var assignment = agent.assignment;
+    if (assignment && assignment.runId) {
+      for (i = 0; i < runs.length; i += 1) {
+        if (runs[i].runId === assignment.runId) return runs[i];
+      }
+    }
+    for (i = 0; i < runs.length; i += 1) {
+      if (runs[i].orchestrator && runs[i].orchestrator.paneId === agent.paneId) return runs[i];
+    }
+    var match = String(agent.title || "").match(/(?:run|spec)\\s*#(\\d+)/i);
+    if (match) {
+      var number = Number(match[1]);
+      for (i = 0; i < runs.length; i += 1) {
+        if (runs[i].spec && runs[i].spec.number === number) return runs[i];
+      }
+    }
+    return null;
+  }
+  function collectSpecIssues(specNumber, specOpKey, allRuns, project) {
+    var map = {};
+    function add(issue) {
+      var key = issue.opKey || (issue.issueNumber != null ? "#" + issue.issueNumber : issue.title || "issue");
+      var existing = map[key];
+      if (!existing) { map[key] = issue; return; }
+      var newer = issue.updatedAt && (!existing.updatedAt || String(issue.updatedAt) >= String(existing.updatedAt));
+      if (!newer) return;
+      map[key] = {
+        issueNumber: issue.issueNumber != null ? issue.issueNumber : existing.issueNumber,
+        title: issue.title || existing.title,
+        url: issue.url || existing.url,
+        opKey: issue.opKey || existing.opKey,
+        state: issue.state || existing.state,
+        stage: issue.stage || existing.stage,
+        agent: issue.agent || existing.agent,
+        detail: issue.detail || existing.detail,
+        updatedAt: issue.updatedAt || existing.updatedAt,
+      };
+    }
+    (allRuns || []).forEach(function (run) {
+      if (!run.spec || run.spec.number !== specNumber) return;
+      (run.tasks || []).forEach(function (task) {
+        add({
+          issueNumber: task.issueNumber,
+          title: task.title,
+          url: task.url,
+          opKey: task.opKey,
+          state: task.state,
+          stage: task.stage,
+          agent: task.agent,
+          detail: task.detail,
+          updatedAt: task.updatedAt,
+        });
+      });
+    });
+    if (project && specOpKey) {
+      (project.workPackages || []).forEach(function (wp) {
+        if (wp.key !== specOpKey) return;
+        (function walk(nodes) {
+          (nodes || []).forEach(function (child) {
+            if (!map[child.key]) {
+              var opClosed = /^(closed|rejected|done)$/i.test(String(child.status || "").trim());
+              add({
+                issueNumber: child.ghIssue && child.ghIssue.number,
+                title: child.subject,
+                url: child.ghIssue && child.ghIssue.url,
+                opKey: child.key,
+                state: (child.live && child.live.state) || (opClosed ? "done" : null),
+                stage: child.live && child.live.stage,
+                agent: child.live && child.live.agent,
+                updatedAt: null,
+              });
+            }
+            walk(child.children);
+          });
+        })(wp.children || []);
+      });
+    }
+    return Object.keys(map).map(function (key) { return map[key]; }).sort(function (a, b) {
+      var an = a.issueNumber != null ? Number(a.issueNumber) : 999999;
+      var bn = b.issueNumber != null ? Number(b.issueNumber) : 999999;
+      if (an !== bn) return an - bn;
+      return String(a.opKey || "").localeCompare(String(b.opKey || ""));
+    });
+  }
+  function activeAssignmentForIssue(issue, agents) {
+    var i;
+    var issueKey = issue.opKey || (issue.issueNumber != null ? "#" + issue.issueNumber : null);
+    if (!issueKey) return null;
+    for (i = 0; i < (agents || []).length; i += 1) {
+      var agent = agents[i];
+      var a = agent.assignment;
+      if (!a || !a.task) continue;
+      var aKey = a.task.opKey || (a.task.issueNumber != null ? "#" + a.task.issueNumber : null);
+      if (aKey !== issueKey) continue;
+      if (a.active || a.state === "waiting_human" || a.state === "retrying") {
+        return {
+          paneId: agent.paneId,
+          harness: agent.harness,
+          model: agent.model,
+          modelSource: agent.modelSource,
+          providerPause: agent.providerPause,
+          state: a.state,
+          stage: a.stage,
+        };
+      }
+    }
+    return null;
+  }
+  function isActiveState(state) {
+    return state === "running" || state === "waiting_agent" || state === "waiting_dependency" || state === "queued" || state === "retrying" || state === "waiting_human";
+  }
+  function isActiveAgent(agent) {
+    return agent.status === "working" || Boolean(agent.assignment && agent.assignment.active) || Boolean(agent.providerPause);
+  }
+  function projectGithubMetaHtml(info) {
+    var gh = info && info.github;
+    if (!gh) return "";
+    return '<a class="gh-ref" href="' + esc(gh.url) + '" target="_blank" rel="noreferrer">' + esc(gh.repo) + '</a>' +
+      '<span class="badge b-running">' + esc(gh.openIssues) + ' open issues</span>' +
+      '<span class="badge b-neutral">' + esc(gh.closedIssues) + ' closed issues</span>' +
+      '<span class="badge ' + (gh.openPrs > 0 ? 'b-wait' : 'b-neutral') + '">' + esc(gh.openPrs) + ' open PRs</span>' +
+      '<span class="badge b-done">' + esc(gh.mergedPrs) + ' merged PRs</span>';
+  }
+  function renderRunProjects(state) {
+    var el = document.getElementById("run-projects");
+    var allRuns = state.runs || [];
+    var runs = visibleRuns(allRuns);
+    var agents = state.agents || [];
+    var subjects = collectOpSubjects(state.projects);
+    var projectInfo = {};
+    (state.projects || []).forEach(function (project) { projectInfo[project.identifier] = project; });
+    var groups = [];
+    var byProject = {};
+    runs.forEach(function (run) {
+      var info = projectInfo[run.project];
+      var runHtml = "";
+      if (!run.spec) {
+        var activeTasks = (run.tasks || []).filter(function (task) {
+          var liveAgent = activeAssignmentForIssue(task, agents) || task.agent;
+          var liveState = liveAgent && liveAgent.state ? liveAgent.state : task.state;
+          return isActiveState(liveState);
+        });
+        if (!isActiveState(run.state) && !activeTasks.length) return;
+        var taskNodes = activeTasks.map(function (task) {
+          var opSubject = opSubjectText(task.opKey, subjects, task.title);
+          var liveAgent = activeAssignmentForIssue(task, agents) || task.agent;
+          var liveState = liveAgent && liveAgent.state ? liveAgent.state : task.state;
+          var liveStage = liveAgent && liveAgent.stage ? liveAgent.stage : task.stage;
+          return '<div class="tree-node"><div class="tree-row">' +
+            '<div class="tree-title">' + issueLink(task.issueNumber, task.title, task.url) + '</div>' +
+            '<div class="tree-meta">' +
+            (task.opKey ? '<span class="badge b-neutral">' + esc(task.opKey) + '</span>' : '') +
+            (opSubject ? '<span class="small muted">' + esc(opSubject) + '</span>' : '') +
+            stateBadge(liveState || "unknown") + stageBadge(liveStage) + agentText(liveAgent) +
+            '</div>' + pauseNotice(liveAgent) +
+            '</div></div>';
+        }).join("");
+        runHtml = '<div class="tree-node"><div class="tree-row">' +
+          '<div class="tree-title">' + esc(run.detail || run.stage || run.runId) + '</div>' +
+          '<div class="tree-meta">' + stateBadge(run.state) + stageBadge(run.stage) +
+          '<span class="small muted">' + esc(run.runId) + '</span></div>' +
+          '</div>' + (taskNodes ? '<div class="tree-children">' + taskNodes + '</div>' : '') + '</div>';
+      } else {
+        var issues = collectSpecIssues(run.spec.number, run.opKey, allRuns, info);
+        var activeIssues = issues.filter(function (issue) {
+          var liveAgent = activeAssignmentForIssue(issue, agents) || issue.agent;
+          var liveState = liveAgent && liveAgent.state ? liveAgent.state : issue.state;
+          return isActiveState(liveState);
+        });
+        if (!isActiveState(run.state) && !activeIssues.length) return;
+        var issueNodes = activeIssues.map(function (issue) {
+          var opSubject = opSubjectText(issue.opKey, subjects, issue.title);
+          var liveAgent = activeAssignmentForIssue(issue, agents) || issue.agent;
+          var liveState = liveAgent && liveAgent.state ? liveAgent.state : issue.state;
+          var liveStage = liveAgent && liveAgent.stage ? liveAgent.stage : issue.stage;
+          return '<div class="tree-node"><div class="tree-row">' +
+            '<div class="tree-title">' + issueLink(issue.issueNumber, issue.title, issue.url) + '</div>' +
+            '<div class="tree-meta">' +
+            (issue.opKey ? '<span class="badge b-neutral">' + esc(issue.opKey) + '</span>' : '') +
+            (opSubject ? '<span class="small muted">' + esc(opSubject) + '</span>' : '') +
+            stateBadge(liveState || "unknown") + stageBadge(liveStage) + agentText(liveAgent) +
+            '</div>' + pauseNotice(liveAgent) +
+            '</div></div>';
+        }).join("");
+        var specSubject = opSubjectText(run.opKey, subjects, run.spec.title);
+        runHtml = '<div class="tree-node">' +
+          '<div class="tree-row spec-row">' +
+          '<div class="tree-title">' + issueLink(run.spec.number, run.spec.title, run.spec.url) + '</div>' +
+          '<div class="tree-meta">' +
+          (run.opKey ? '<span class="badge b-neutral">' + esc(run.opKey) + '</span>' : '') +
+          (specSubject ? '<span class="small muted">' + esc(specSubject) + '</span>' : '') +
+          stateBadge(run.state) + stageBadge(run.stage) +
+          (run.detail ? '<span class="small muted">' + esc(run.detail) + '</span>' : '') +
+          '</div></div>' +
+          (issueNodes ? '<div class="tree-children">' + issueNodes + '</div>' : '') +
+          '</div>';
+      }
+      var key = run.project || "no project";
+      if (!byProject[key]) { byProject[key] = []; groups.push(key); }
+      byProject[key].push(runHtml);
+    });
+    if (!groups.length) { el.innerHTML = '<div class="empty">No tasks currently running.</div>'; return; }
+    el.innerHTML = groups.map(function (projectKey) {
+      var info = projectInfo[projectKey];
+      var projectTitle = info && info.url
+        ? '<a href="' + esc(info.url) + '" target="_blank" rel="noreferrer">' + esc(info.name || projectKey) + '</a>'
+        : esc((info && info.name) || projectKey);
+      var ghMeta = projectGithubMetaHtml(info);
+      return '<div class="tree-node">' +
+        '<div class="tree-row project-row">' +
+        '<div class="tree-title">' + projectTitle + '</div>' +
+        (ghMeta ? '<div class="tree-meta">' + ghMeta + '</div>' : '') +
+        '</div>' +
+        '<div class="tree-children">' + byProject[projectKey].join("") + '</div>' +
         '</div>';
     }).join("");
+  }
+  function agentWorkHtml(agent, assignment, run, subjects) {
+    var html = [];
+    var isOrchestratingRun = agent.role === "orchestrator" && run && run.spec && (!assignment || !assignment.active || assignment.runId !== run.runId);
+    if (!isOrchestratingRun && assignment && assignment.task && (assignment.active || assignment.state === "waiting_human" || assignment.state === "retrying")) {
+      var task = assignment.task;
+      var opKey = task.opKey || (run && run.opKey);
+      var opSubject = opSubjectText(opKey, subjects, task.title);
+      html.push('<div class="tree-title" style="margin-top:5px">' + issueLink(task.issueNumber, task.title, task.url) + '</div>');
+      html.push('<div class="tree-meta">' +
+        (opKey ? '<span class="badge b-neutral">' + esc(opKey) + '</span>' : '') +
+        (opSubject ? '<span class="small muted">' + esc(opSubject) + '</span>' : '') +
+        (assignment.stage ? stageBadge(assignment.stage) : '') +
+        (assignment.state ? stateBadge(assignment.state) : '') +
+        '</div>');
+    } else if ((agent.role === "orchestrator" || (assignment && assignment.active)) && run && run.spec) {
+      var specSubject = opSubjectText(run.opKey, subjects, run.spec.title);
+      html.push('<div class="tree-title" style="margin-top:5px">' + issueLink(run.spec.number, run.spec.title, run.spec.url) + '</div>');
+      html.push('<div class="tree-meta">' +
+        (run.opKey ? '<span class="badge b-neutral">' + esc(run.opKey) + '</span>' : '') +
+        (specSubject ? '<span class="small muted">' + esc(specSubject) + '</span>' : '') +
+        stateBadge(run.state) + stageBadge(run.stage) +
+        '</div>');
+    } else if (agent.status === "working" && agent.title) {
+      html.push('<div class="tree-title" style="margin-top:5px">' + esc(agent.title) + '</div>');
+    } else {
+      html.push('<div class="tree-title muted" style="margin-top:5px">idle</div>');
+    }
+    return html.join("");
+  }
+  function renderRunAgents(state) {
+    var el = document.getElementById("run-agents");
+    var agents = state.agents || [];
+    if (!agents.length) { el.innerHTML = '<div class="empty">Herdr returned no agents.</div>'; return; }
+    var runs = visibleRuns(state.runs);
+    var subjects = collectOpSubjects(state.projects);
+    var roleOf = {};
+    agents.forEach(function (agent) { roleOf[agent.paneId] = agentRole(agent); });
+    var orchestrators = agents.filter(function (agent) { return roleOf[agent.paneId] === "orchestrator"; });
+    var orchestratorRuns = {};
+    orchestrators.forEach(function (agent) { orchestratorRuns[agent.paneId] = findRunForAgent(agent, runs); });
+    var children = {};
+    agents.forEach(function (agent) { children[agent.paneId] = []; });
+    var parentOf = {};
+    agents.forEach(function (agent) {
+      if (roleOf[agent.paneId] === "orchestrator") return;
+      if (!isActiveAgent(agent)) return;
+      var parent = null;
+      var runId = agent.assignment && agent.assignment.runId;
+      var i;
+      if (runId) {
+        for (i = 0; i < orchestrators.length; i += 1) {
+          var oRun = orchestratorRuns[orchestrators[i].paneId];
+          if (oRun && oRun.runId === runId) { parent = orchestrators[i]; break; }
+        }
+      }
+      if (!parent && agent.workspaceId) {
+        for (i = 0; i < orchestrators.length; i += 1) {
+          if (orchestrators[i].workspaceId === agent.workspaceId) { parent = orchestrators[i]; break; }
+        }
+      }
+      if (parent) {
+        children[parent.paneId].push(agent);
+        parentOf[agent.paneId] = parent.paneId;
+      }
+    });
+    var rank = { orchestrator: 0, worker: 1, expert: 2, idle: 3 };
+    function nodeRank(agent) {
+      var role = roleOf[agent.paneId];
+      var active = isActiveAgent(agent);
+      return (rank[role] == null ? 3 : rank[role]) * 10 + (active ? 0 : 1);
+    }
+    function sortAgents(list) {
+      return list.slice().sort(function (a, b) {
+        var ra = nodeRank(a);
+        var rb = nodeRank(b);
+        if (ra !== rb) return ra - rb;
+        return String(a.paneId || "").localeCompare(String(b.paneId || ""));
+      });
+    }
+    function renderNode(agent) {
+      var role = roleOf[agent.paneId];
+      var run = orchestratorRuns[agent.paneId] || findRunForAgent(agent, runs);
+      var model = agent.model
+        ? esc(agent.model) + (agent.modelSource === "buffer" ? ' <span class="muted">(buffer)</span>' : '')
+        : '<span class="muted">unknown model</span>';
+      var kids = sortAgents(children[agent.paneId] || []);
+      var kidsHtml = kids.length ? '<div class="tree-children">' + kids.map(renderNode).join("") + '</div>' : "";
+      return '<div class="tree-node">' +
+        '<div class="tree-row' + (role === "orchestrator" ? " orchestrator" : "") + '">' +
+        '<div class="tree-meta">' + roleBadge(role) + agentStateBadge(agent) +
+        '<span class="agent">' + esc(agent.paneId) + '</span>' +
+        '<span class="badge b-neutral">' + esc(agent.harness || "-") + '</span>' +
+        '<span class="small">' + model + '</span>' +
+        (agent.workspaceLabel || agent.workspaceId ? '<span class="small muted">' + esc(agent.workspaceLabel || agent.workspaceId) + '</span>' : '') +
+        '</div>' +
+        pauseNotice(agent) +
+        agentWorkHtml(agent, agent.assignment, run, subjects) +
+        '</div>' + kidsHtml + '</div>';
+    }
+    var roots = sortAgents(agents.filter(function (agent) {
+      var role = roleOf[agent.paneId];
+      if (role === "orchestrator") {
+        var oRun = orchestratorRuns[agent.paneId];
+        var runActive = oRun && isActiveState(oRun.state);
+        return isActiveAgent(agent) || runActive || (children[agent.paneId] && children[agent.paneId].length > 0);
+      }
+      return !parentOf[agent.paneId] && isActiveAgent(agent);
+    }));
+    if (!roots.length) { el.innerHTML = '<div class="empty">No active orchestrators or subagents.</div>'; return; }
+    el.innerHTML = roots.map(renderNode).join("");
   }
   function renderAgents(state) {
     var agents = state.agents || [];
@@ -694,7 +1653,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
         '<td>' + esc(agent.workspaceLabel || agent.workspaceId || "-") + '</td>' +
         '<td>' + esc(agent.harness || "-") + '</td>' +
         '<td>' + esc(agent.model || "-") + (agent.modelSource === "buffer" ? ' <span class="muted small">(buffer)</span>' : '') + '</td>' +
-        '<td>' + stateBadge(agent.status) + '</td>' +
+        '<td>' + agentStateBadge(agent) + pauseNotice(agent) + '</td>' +
         '<td class="small">' + (a ? stageBadge(a.stage) + " " + stateBadge(a.state) + " " + esc(task) : '<span class="muted">-</span>') + '</td></tr>';
     }).join("");
     el.innerHTML = '<table><thead><tr><th>Pane</th><th>Workspace</th><th>Harness</th><th>Model</th><th>Herdr</th><th>Current work</th></tr></thead><tbody>' + rows + '</tbody></table>';
@@ -769,7 +1728,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       var runs = (project.runs || []).length;
       return '<div class="card">' +
         '<div class="row"><h3><a href="' + esc(project.url) + '" target="_blank" rel="noreferrer">' + esc(project.name) + '</a></h3>' +
-        '<span class="badge b-neutral">' + esc(project.identifier) + '</span>' +
+        projectGithubMetaHtml(project) +
         '<span class="muted small">' + runs + ' run(s)</span></div>' +
         (project.error ? '<div class="small warn">' + esc(project.error) + '</div>' : '') +
         (rows ? '<table><thead><tr><th>Work package</th><th>Type</th><th>OpenProject</th><th>Live stage</th><th>Agent</th></tr></thead><tbody>' + rows + '</tbody></table>' : '<div class="empty small">No work packages</div>') +
@@ -786,7 +1745,8 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       ? '<div class="card small warn">' + warnings.map(esc).join("<br>") + '</div>'
       : "";
     renderSummary(state);
-    renderRuns(state);
+    renderRunProjects(state);
+    renderRunAgents(state);
     renderAgents(state);
     renderProjects(state);
   }
@@ -841,6 +1801,7 @@ export async function startLiveServer({
   const clients = new Set();
   const modelCache = new Map();
   const openProjectCache = { at: 0, value: null };
+  const githubCache = new Map();
   let latest = {
     ok: false,
     generatedAt: now().toISOString(),
@@ -865,6 +1826,7 @@ export async function startLiveServer({
         now,
         modelCache,
         openProjectCache,
+        githubCache,
       });
       return latest;
     })()
@@ -906,6 +1868,16 @@ export async function startLiveServer({
 
     if (url.pathname === "/") {
       const html = renderDashboardHtml({ refreshIntervalMs: pollIntervalMs });
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(html);
+      return;
+    }
+
+    if (url.pathname === "/docs" || url.pathname === "/docs/") {
+      const html = renderDocsHtml();
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",

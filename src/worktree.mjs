@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { defaultExec } from "./shared.mjs";
+import { defaultExec, loadConfig, runConfiguredChecks } from "./shared.mjs";
 
 async function runGit(exec, cwd, args, env) {
   const res = await exec("git", args, { cwd, env });
@@ -117,6 +117,8 @@ export async function mergeTicketWorktree({
   title,
   issueNumber,
   openProjectKey,
+  verify = false,
+  checks,
   exec = defaultExec,
   env = process.env,
 } = {}) {
@@ -127,7 +129,21 @@ export async function mergeTicketWorktree({
     throw new Error("worktreeBranch is required.");
   }
 
+  const resolvedChecks = verify ? (checks ?? (await loadConfig(cwd)).checks) : null;
+
   if (worktreePath) {
+    if (resolvedChecks) {
+      const preChecks = await runConfiguredChecks(resolvedChecks, worktreePath, env);
+      if (!preChecks.ok) {
+        const failed = preChecks.results.find((r) => !r.ok);
+        return {
+          ok: false,
+          conflict: false,
+          error: `Pre-merge verification failed (${failed.command}): ${failed.output}`,
+        };
+      }
+    }
+
     const wtStatus = await runGit(exec, worktreePath, ["status", "--porcelain"], env);
     if (wtStatus.length > 0) {
       await runGit(exec, worktreePath, ["add", "-A"], env);
@@ -141,6 +157,7 @@ export async function mergeTicketWorktree({
   }
 
   await runGit(exec, cwd, ["checkout", targetBranch], env);
+  const preMergeSha = resolvedChecks ? await runGit(exec, cwd, ["rev-parse", targetBranch], env) : null;
   const message = formatCommitMessage({
     title: title || `chore: integrate ticket #${issueNumber ?? ""}`.trim(),
     issueNumber,
@@ -169,6 +186,23 @@ export async function mergeTicketWorktree({
     };
   }
 
+  let verification = null;
+  if (resolvedChecks) {
+    const postChecks = await runConfiguredChecks(resolvedChecks, cwd, env);
+    if (!postChecks.ok) {
+      if (preMergeSha) {
+        await exec("git", ["reset", "--hard", preMergeSha], { cwd, env });
+      }
+      const failed = postChecks.results.find((r) => !r.ok);
+      return {
+        ok: false,
+        conflict: false,
+        error: `Post-merge verification failed (${failed.command}): ${failed.output}`,
+      };
+    }
+    verification = postChecks.results.map((r) => `\`${r.command}\` (exit 0)`).join(", ");
+  }
+
   const commitSha = await runGit(exec, cwd, ["rev-parse", "HEAD"], env);
   return {
     ok: true,
@@ -176,6 +210,7 @@ export async function mergeTicketWorktree({
     targetBranch,
     commitSha,
     message,
+    ...(verification ? { verification } : {}),
   };
 }
 

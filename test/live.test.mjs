@@ -1,10 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createRunJournal } from "../src/journal.mjs";
-import { buildLiveState, detectModelFromText, nestWorkPackages, startLiveServer } from "../src/live.mjs";
+import { buildLiveState, detectModelFromText, detectProviderPause, nestWorkPackages, startLiveServer } from "../src/live.mjs";
 
 function createHerdrExec({ modelText = "Using claude-sonnet-4 for this task" } = {}) {
   return async (cmd, args) => {
@@ -35,6 +35,40 @@ function createHerdrExec({ modelText = "Using claude-sonnet-4 for this task" } =
     }
     if (args[0] === "agent" && args[1] === "read") {
       return { exitCode: 0, stderr: "", stdout: modelText };
+    }
+    throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
+  };
+}
+
+function createPaneExec({ status = "working", readText } = {}) {
+  return async (cmd, args) => {
+    if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
+    if (args[0] === "api" && args[1] === "snapshot") {
+      return {
+        exitCode: 0,
+        stderr: "",
+        stdout: JSON.stringify({
+          result: {
+            snapshot: {
+              agents: [
+                {
+                  pane_id: "wX:p1",
+                  agent: "opencode",
+                  agent_status: status,
+                  workspace_id: "wX",
+                  cwd: "D:\\demo",
+                  terminal_title_stripped: "Pane",
+                  focused: false,
+                },
+              ],
+              workspaces: [{ workspace_id: "wX", label: "demo" }],
+            },
+          },
+        }),
+      };
+    }
+    if (args[0] === "agent" && args[1] === "read") {
+      return readText(args[args.indexOf("--source") + 1]);
     }
     throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
   };
@@ -101,6 +135,121 @@ describe("live state aggregation", () => {
     assert.equal(detectModelFromText("no model mentioned"), null);
   });
 
+  it("prefers the harness status line and ignores conversation mentions", () => {
+    assert.equal(
+      detectModelFromText("  Build · deepseek-v4.1-flash OmniRoute\n  ⬝⬝ esc interrupt"),
+      "deepseek-v4.1-flash"
+    );
+    assert.equal(
+      detectModelFromText("  Build · deepseek-v4.1-flash · 46m 44s · 174.3 tok/s"),
+      "deepseek-v4.1-flash"
+    );
+    assert.equal(
+      detectModelFromText("  Build · <model> ... in docs\n  Build · deepseek-v4.1-flash OmniRoute\n"),
+      "deepseek-v4.1-flash"
+    );
+    assert.equal(
+      detectModelFromText("▝▜██████▀  aistudio/gemini-4-hydrogen · API Usage Billing", "claude"),
+      "aistudio/gemini-4-hydrogen"
+    );
+    assert.equal(
+      detectModelFromText("▝▜██████▀  local-llm/qwen4-35b-a3b-compact · Claude Max", "claude"),
+      "local-llm/qwen4-35b-a3b-compact"
+    );
+    assert.equal(detectModelFromText("we discussed deepseek-v4.1-flash earlier", "claude"), null);
+  });
+
+  it("falls back to Claude session files when the banner scrolled out of the pane buffer", async () => {
+    const homeDir = mkdtempSync(path.join(tmpdir(), "sf-claude-home-"));
+    const stateDir = mkdtempSync(path.join(tmpdir(), "sf-live-claude-"));
+    try {
+      const repoDir = path.join(homeDir, "repo");
+      const profileDir = path.join(homeDir, ".claude-fourth");
+      const sessionsDir = path.join(profileDir, "sessions");
+      const projectSlug = repoDir.replace(/[^a-zA-Z0-9-]/g, "-");
+      const projectDir = path.join(profileDir, "projects", projectSlug);
+      mkdirSync(sessionsDir, { recursive: true });
+      mkdirSync(projectDir, { recursive: true });
+      writeFileSync(
+        path.join(sessionsDir, `${process.pid}.json`),
+        JSON.stringify({
+          pid: process.pid,
+          sessionId: "sess-123",
+          cwd: repoDir,
+          name: "VPN IP keys",
+          updatedAt: Date.now(),
+        })
+      );
+      writeFileSync(
+        path.join(projectDir, "sess-123.jsonl"),
+        `${JSON.stringify({ type: "assistant", requestedModel: "aistudio/gemini-4-hydrogen" })}\n`
+      );
+
+      const state = await buildLiveState({
+        env: { USERPROFILE: homeDir, HOME: homeDir },
+        stateDir,
+        exec: async (cmd, args) => {
+          if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
+          if (args[0] === "api" && args[1] === "snapshot") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({
+                result: {
+                  snapshot: {
+                    agents: [
+                      {
+                        pane_id: "wT:p2",
+                        agent: "claude",
+                        agent_status: "idle",
+                        workspace_id: "wT",
+                        cwd: repoDir,
+                        terminal_title_stripped: "VPN IP keys",
+                        focused: false,
+                      },
+                    ],
+                    workspaces: [{ workspace_id: "wT", label: "omniroute" }],
+                  },
+                },
+              }),
+            };
+          }
+          if (args[0] === "agent" && args[1] === "read") {
+            return { exitCode: 0, stderr: "", stdout: "Conversation without status banner\n" };
+          }
+          throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
+        },
+        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+        detectModels: true,
+      });
+
+      assert.equal(state.agents[0].model, "aistudio/gemini-4-hydrogen");
+      assert.equal(state.agents[0].modelSource, "session");
+    } finally {
+      rmSync(homeDir, { recursive: true, force: true });
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it("parses wrapped provider retry notices from pane buffers", () => {
+    const pause = detectProviderPause(
+      [
+        '  "Retrying in 824s · attempt 2 · All credentials for model deepseek-v4.1-flash are',
+        '  cooling down"',
+        "",
+        "  Thought for 23s",
+      ].join("\n")
+    );
+    assert.deepEqual(pause, {
+      retryInSeconds: 824,
+      attempt: 2,
+      model: "deepseek-v4.1-flash",
+      detail:
+        "Retrying in 824s · attempt 2 · All credentials for model deepseek-v4.1-flash are cooling down",
+    });
+    assert.equal(detectProviderPause("all good"), null);
+  });
+
   it("combines journal runs, Herdr agents, and all OpenProject projects into one state", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "sf-live-"));
     try {
@@ -144,6 +293,619 @@ describe("live state aggregation", () => {
       assert.equal(wp.live.stage, "execute");
       assert.equal(wp.live.state, "running");
       assert.equal(wp.live.agent.paneId, "wX:p1");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("shows working Herdr agents as running and humanizes structured timeout details", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-reconcile-"));
+    try {
+      const journal = createRunJournal({
+        runId: "sf-live-reconcile",
+        base: { project: "demo", mode: "fix" },
+        dir,
+        now: () => new Date("2026-01-01T00:00:00.000Z"),
+      });
+      await journal.emit({
+        stage: "execute",
+        state: "running",
+        spec: { number: 40, title: "Live UI", url: "http://gh/spec/40" },
+      });
+      await journal.emit({
+        stage: "execute",
+        task: { issueNumber: 41, title: "Build the live panel", url: "http://gh/41", opKey: "OP#41" },
+        state: "waiting_human",
+        agent: { paneId: "wX:p1", harness: "opencode", model: null },
+        detail:
+          '{"error":{"code":"timeout","message":"timed out waiting for agent status"},"id":"cli:agent:prompt"}',
+      });
+      await journal.emit({
+        stage: "execute",
+        state: "failed",
+        detail: "1 ticket(s) failed and need a human",
+      });
+
+      const state = await buildLiveState({
+        env: { OPENPROJECT_BASE_URL: "http://op.local", OPENPROJECT_API_TOKEN: "secret" },
+        stateDir: dir,
+        exec: createHerdrExec(),
+        fetch: createOpenProjectFetch(),
+        detectModels: false,
+      });
+
+      const run = state.runs[0];
+      assert.equal(run.state, "running");
+      assert.equal(run.tasks[0].state, "running");
+      assert.equal(run.tasks[0].detail, "Agent is still working; timed out waiting for agent status");
+      assert.doesNotMatch(run.tasks[0].detail, /\{"error"/);
+      assert.equal(state.agents[0].status, "working");
+      assert.equal(state.agents[0].assignment.state, "running");
+      assert.equal(state.agents[0].assignment.active, true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("maps technical errors and rework escalations to failed, keeping waiting_human only for orchestrator questions", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-waiting-human-"));
+    try {
+      const failJournal = createRunJournal({
+        runId: "sf-tech-fail",
+        base: { project: "demo", mode: "fix" },
+        dir,
+        now: () => new Date("2026-01-01T00:00:00.000Z"),
+      });
+      await failJournal.emit({
+        stage: "architecture",
+        state: "waiting_human",
+        task: { issueNumber: 464, title: "Fixer check", url: "http://gh/464", opKey: "OP#50" },
+        detail: "Verification failed (npm test): exit 1",
+      });
+      await failJournal.emit({
+        stage: "architecture",
+        state: "waiting_human",
+        detail: "Rework cap exceeded at architecture; escalated to ready-for-human",
+      });
+
+      const questionJournal = createRunJournal({
+        runId: "sf-question",
+        base: { project: "demo", mode: "feat" },
+        dir,
+        now: () => new Date("2026-01-01T00:01:00.000Z"),
+      });
+      await questionJournal.emit({
+        stage: "awaiting_approval",
+        state: "waiting_human",
+        spec: { number: 12, title: "Spec #12", url: "http://gh/12" },
+        detail: "Approve spec & tickets to start implementation?",
+      });
+
+      const state = await buildLiveState({
+        env: {},
+        stateDir: dir,
+        exec: createPaneExec({ status: "idle", readText: () => ({ exitCode: 0, stdout: "", stderr: "" }) }),
+        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+        detectModels: false,
+      });
+
+      const techFail = state.runs.find((r) => r.runId === "sf-tech-fail");
+      assert.equal(techFail.state, "failed");
+      assert.equal(techFail.tasks[0].state, "failed");
+
+      const question = state.runs.find((r) => r.runId === "sf-question");
+      assert.equal(question.state, "waiting_human");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads panes from the visible screen without triggering alternate-screen scrollback", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-visible-"));
+    const sources = [];
+    try {
+      const state = await buildLiveState({
+        env: {},
+        stateDir: dir,
+        exec: createPaneExec({
+          status: "idle",
+          readText: (source) => {
+            sources.push(source);
+            assert.equal(source, "visible");
+            return { exitCode: 0, stderr: "", stdout: "  Build · deepseek-v4.1-flash OmniRoute\n" };
+          },
+        }),
+        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+        detectModels: true,
+        now: () => new Date("2026-01-01T00:01:00.000Z"),
+      });
+
+      assert.deepEqual(sources, ["visible"]);
+      assert.equal(state.agents[0].assignment, null);
+      assert.equal(state.agents[0].model, "deepseek-v4.1-flash");
+      assert.equal(state.agents[0].modelSource, "buffer");
+      assert.equal(state.agents[0].providerPause, null);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("surfaces provider cooldowns as retrying instead of working", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-retry-"));
+    try {
+      const journal = createRunJournal({
+        runId: "sf-live-retry",
+        base: { project: "demo", mode: "fix" },
+        dir,
+        now: () => new Date("2026-01-01T00:00:00.000Z"),
+      });
+      await journal.emit({
+        stage: "execute",
+        state: "running",
+        spec: { number: 40, title: "Live UI", url: "http://gh/spec/40" },
+      });
+      await journal.emit({
+        stage: "execute",
+        task: { issueNumber: 41, title: "Build the live panel", url: "http://gh/41", opKey: "OP#41" },
+        state: "running",
+        agent: { paneId: "wX:p1", harness: "opencode", model: null },
+        detail: "Agent is implementing the ticket",
+      });
+
+      const detail =
+        "Retrying in 895s · attempt 3 · All credentials for model deepseek-v4.1-flash are cooling down";
+      const state = await buildLiveState({
+        env: {},
+        stateDir: dir,
+        exec: createPaneExec({
+          readText: () => ({
+            exitCode: 0,
+            stderr: "",
+            stdout:
+              "  Build · deepseek-v4.1-flash OmniRoute\n" +
+              "  Retrying in 895s · attempt 3 · All credentials for model deepseek-v4.1-flash are\n" +
+              "  cooling down\n",
+          }),
+        }),
+        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+        detectModels: true,
+        now: () => new Date("2026-01-01T00:01:00.000Z"),
+      });
+
+      const agent = state.agents[0];
+      assert.equal(agent.model, "deepseek-v4.1-flash");
+      assert.equal(agent.providerPause.detail, detail);
+      assert.equal(agent.assignment.state, "retrying");
+      assert.equal(agent.assignment.active, false);
+      assert.equal(agent.assignment.detail, detail);
+
+      const run = state.runs[0];
+      assert.equal(run.tasks[0].state, "retrying");
+      assert.equal(run.tasks[0].detail, detail);
+      assert.equal(run.tasks[0].agent.providerPause.detail, detail);
+      assert.equal(run.detail, detail);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("marks tasks closed in OpenProject as done and ignores stale pane status from newer runs", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-closed-op-"));
+    try {
+      const oldJournal = createRunJournal({
+        runId: "sf-old-run",
+        base: { project: "demo", mode: "fix" },
+        dir,
+        now: () => new Date("2026-01-01T00:00:00.000Z"),
+      });
+      await oldJournal.emit({
+        stage: "execute",
+        state: "running",
+        spec: { number: 460, title: "Fix: Restore", url: "http://gh/460" },
+        opKey: "OP#46",
+      });
+      await oldJournal.emit({
+        stage: "execute",
+        task: { issueNumber: 461, title: "Old ticket", url: "http://gh/461", opKey: "OP#47" },
+        state: "waiting_human",
+        agent: { paneId: "wX:p1", harness: "opencode", model: null },
+        detail: "timed out waiting for agent status",
+      });
+
+      const newJournal = createRunJournal({
+        runId: "sf-new-run",
+        base: { project: "demo", mode: "fix" },
+        dir,
+        now: () => new Date("2026-01-01T00:05:00.000Z"),
+      });
+      await newJournal.emit({
+        stage: "architecture",
+        task: { issueNumber: 464, title: "Current finding", url: "http://gh/464", opKey: "OP#50" },
+        state: "running",
+        agent: { paneId: "wX:p1", harness: "opencode", model: null },
+        detail: "Fixer agent is working on the finding",
+      });
+
+      const base = "http://op.local";
+      const wpFilters = encodeURIComponent(JSON.stringify([{ status: { operator: "*", values: [] } }]));
+      const wpSort = encodeURIComponent(JSON.stringify([["id", "desc"]]));
+      const responses = new Map([
+        [
+          `${base}/api/v3/projects?pageSize=100`,
+          { _embedded: { elements: [{ id: 3, identifier: "demo", name: "Demo Project" }] } },
+        ],
+        [
+          `${base}/api/v3/projects/3/work_packages?pageSize=100&filters=${wpFilters}&sortBy=${wpSort}`,
+          {
+            _embedded: {
+              elements: [
+                { id: 46, subject: "Spec", _links: { type: { title: "Feature" }, status: { title: "New" } } },
+                {
+                  id: 47,
+                  subject: "Old ticket",
+                  _links: { type: { title: "Task" }, status: { title: "Closed" }, parent: { href: `${base}/work_packages/46` } },
+                },
+                {
+                  id: 50,
+                  subject: "Current finding",
+                  _links: { type: { title: "Task" }, status: { title: "In progress" }, parent: { href: `${base}/work_packages/46` } },
+                },
+              ],
+            },
+          },
+        ],
+      ]);
+
+      const state = await buildLiveState({
+        env: { OPENPROJECT_BASE_URL: base, OPENPROJECT_API_TOKEN: "secret" },
+        stateDir: dir,
+        exec: createPaneExec({
+          status: "working",
+          readText: () => ({ exitCode: 0, stderr: "", stdout: "  Build · deepseek-v4.1-flash\n" }),
+        }),
+        fetch: async (url) => {
+          const data = responses.get(String(url));
+          if (!data) return { ok: false, status: 404, json: async () => ({}) };
+          return { ok: true, status: 200, json: async () => data };
+        },
+        detectModels: true,
+      });
+
+      const oldRun = state.runs.find((r) => r.runId === "sf-old-run");
+      assert.equal(oldRun.tasks[0].opKey, "OP#47");
+      assert.equal(oldRun.tasks[0].state, "done");
+      assert.equal(oldRun.tasks[0].detail, "Closed in OpenProject");
+      const op47 = state.projects[0].workPackages[0].children.find((c) => c.key === "OP#47");
+      assert.equal(op47.status, "Closed");
+      assert.equal(op47.live.state, "done");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("clears agent assignments when released and stops showing completed auditor panes as active", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-released-"));
+    try {
+      const journal = createRunJournal({
+        runId: "sf-release-test",
+        base: { project: "demo", mode: "fix" },
+        dir,
+        now: () => new Date("2026-01-01T00:00:00.000Z"),
+      });
+      await journal.emit({
+        stage: "architecture",
+        state: "running",
+        agent: { paneId: "wK:p4", harness: "opencode", model: null },
+        detail: "Auditor pane assigned for architecture",
+      });
+      await journal.emit({
+        stage: "architecture",
+        state: "running",
+        agent: { paneId: "wK:p4", harness: "opencode", model: null },
+        agentReleased: true,
+        detail: "9 finding(s) reported; starting findings engine",
+      });
+      await journal.emit({
+        stage: "architecture",
+        task: { issueNumber: 466, title: "Fixer verification", url: "http://gh/466", opKey: "OP#52" },
+        state: "running",
+        agent: { paneId: "wK:p1", harness: "opencode", model: null },
+        detail: "Fixer agent is working on the finding",
+      });
+      await journal.emit({
+        stage: "architecture",
+        task: { issueNumber: 466, title: "Fixer verification", url: "http://gh/466", opKey: "OP#52" },
+        state: "running",
+        agent: { paneId: "wK:p1", harness: "opencode", model: null },
+        agentReleased: true,
+        detail: "Agent finished; running verification checks",
+      });
+
+      const state = await buildLiveState({
+        env: {},
+        stateDir: dir,
+        exec: async (cmd, args) => {
+          if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
+          if (args[0] === "api" && args[1] === "snapshot") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({
+                result: {
+                  snapshot: {
+                    agents: [
+                      { pane_id: "wK:p1", agent: "opencode", agent_status: "idle", workspace_id: "wK" },
+                      { pane_id: "wK:p4", agent: "opencode", agent_status: "idle", workspace_id: "wK" },
+                    ],
+                    workspaces: [{ workspace_id: "wK", label: "ExamDE" }],
+                  },
+                },
+              }),
+            };
+          }
+          throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
+        },
+        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+        detectModels: false,
+      });
+
+      assert.equal(state.agents.find((a) => a.paneId === "wK:p1").assignment, null);
+      assert.equal(state.agents.find((a) => a.paneId === "wK:p4").assignment, null);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("identifies the orchestrator pane from run.orchestrator and links subagents under it", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-orch-"));
+    try {
+      const specJournal = createRunJournal({
+        runId: "sf-spec-run",
+        base: { project: "examde", mode: "fix", orchestrator: { paneId: "wK:p5", workspaceId: "wK" } },
+        dir,
+        now: () => new Date("2026-01-01T00:00:00.000Z"),
+      });
+      await specJournal.emit({
+        stage: "review",
+        state: "waiting_human",
+        spec: { number: 460, title: "Fix: Restore tests", url: "http://gh/460" },
+        opKey: "OP#46",
+      });
+
+      const archJournal = createRunJournal({
+        runId: "sf-arch-run",
+        base: { project: "examde", orchestrator: { paneId: "wK:p5", workspaceId: "wK" } },
+        dir,
+        now: () => new Date("2026-01-01T00:05:00.000Z"),
+      });
+      await archJournal.emit({
+        stage: "architecture",
+        state: "running",
+        agent: { paneId: "wK:p4", harness: "opencode", model: null },
+        detail: "Auditor pane assigned for architecture",
+      });
+      await archJournal.emit({
+        stage: "architecture",
+        state: "running",
+        agent: { paneId: "wK:p4", harness: "opencode", model: null },
+        agentReleased: true,
+        detail: "1 finding reported",
+      });
+      await archJournal.emit({
+        stage: "architecture",
+        task: { issueNumber: 467, title: "Collapse workflow", url: "http://gh/467", opKey: "OP#53" },
+        state: "running",
+        agent: { paneId: "wK:p3", harness: "opencode", model: null },
+        detail: "Fixer agent is working on the finding",
+      });
+
+      const state = await buildLiveState({
+        env: {},
+        stateDir: dir,
+        exec: async (cmd, args) => {
+          if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
+          if (args[0] === "api" && args[1] === "snapshot") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({
+                result: {
+                  snapshot: {
+                    agents: [
+                      { pane_id: "wK:p5", agent: "opencode", agent_status: "idle", workspace_id: "wK", terminal_title_stripped: "OC | Resume #460" },
+                      { pane_id: "wK:p4", agent: "opencode", agent_status: "idle", workspace_id: "wK" },
+                      { pane_id: "wK:p3", agent: "opencode", agent_status: "working", workspace_id: "wK" },
+                    ],
+                    workspaces: [{ workspace_id: "wK", label: "ExamDE" }],
+                  },
+                },
+              }),
+            };
+          }
+          if (args[0] === "agent" && args[1] === "read") {
+            return { exitCode: 0, stderr: "", stdout: "  Build · deepseek-v4.1-flash\n" };
+          }
+          throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
+        },
+        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+        detectModels: true,
+      });
+
+      const orch = state.agents.find((a) => a.paneId === "wK:p5");
+      assert.equal(orch.role, "orchestrator");
+      assert.equal(orch.orchestratingRunId, "sf-arch-run");
+
+      const worker = state.agents.find((a) => a.paneId === "wK:p3");
+      assert.equal(worker.assignment.task.issueNumber, 467);
+      assert.equal(worker.assignment.runId, "sf-arch-run");
+
+      const archRun = state.runs.find((r) => r.runId === "sf-arch-run");
+      assert.equal(archRun.orchestrator.paneId, "wK:p5");
+      assert.equal(archRun.spec.number, 460);
+      assert.equal(archRun.opKey, "OP#46");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("clears stale task assignments from previous runs on an active orchestrator pane and shows the orchestrated spec in HTML", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-stale-orch-"));
+    let server;
+    try {
+      const oldJournal = createRunJournal({
+        runId: "sf-old-arch",
+        base: { project: "examde", orchestrator: { paneId: "wK:p1" } },
+        dir,
+        now: () => new Date("2026-01-01T00:00:00.000Z"),
+      });
+      // Old run ended with a task event (no agentReleased flag)
+      await oldJournal.emit({
+        stage: "architecture",
+        task: { issueNumber: 471, title: "Pass-through barrels", url: "http://gh/471", opKey: "OP#57" },
+        state: "done",
+        agent: { paneId: "wK:p1", harness: "opencode", model: null },
+        detail: "Finding fixed",
+      });
+
+      const newJournal = createRunJournal({
+        runId: "sf-new-resume",
+        base: { project: "examde", mode: "fix", orchestrator: { paneId: "wK:p1", workspaceId: "wK" } },
+        dir,
+        now: () => new Date("2026-01-01T01:00:00.000Z"),
+      });
+      await newJournal.emit({
+        stage: "review",
+        state: "running",
+        spec: { number: 460, title: "Fix: Restore 14 local tests", url: "http://gh/460" },
+        opKey: "OP#46",
+      });
+      await newJournal.emit({
+        stage: "review",
+        state: "running",
+        spec: { number: 460, title: "Fix: Restore 14 local tests", url: "http://gh/460" },
+        opKey: "OP#46",
+        agent: { paneId: "wK:p3", harness: "opencode", model: null },
+        detail: "Auditor pane assigned for review",
+      });
+
+      server = await startLiveServer({
+        port: 0,
+        stateDir: dir,
+        env: {},
+        exec: async (cmd, args) => {
+          if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
+          if (args[0] === "api" && args[1] === "snapshot") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({
+                result: {
+                  snapshot: {
+                    agents: [
+                      {
+                        pane_id: "wK:p1",
+                        agent: "opencode",
+                        agent_status: "working",
+                        workspace_id: "wK",
+                        terminal_title_stripped: "OC | Resume factory issue #460",
+                      },
+                      {
+                        pane_id: "wK:p3",
+                        agent: "opencode",
+                        agent_status: "working",
+                        workspace_id: "wK",
+                      },
+                    ],
+                    workspaces: [{ workspace_id: "wK", label: "ExamDE" }],
+                  },
+                },
+              }),
+            };
+          }
+          throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
+        },
+        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+        detectModels: false,
+      });
+
+      const state = await fetch(`${server.url}/api/state`).then((r) => r.json());
+      const orch = state.agents.find((a) => a.paneId === "wK:p1");
+      assert.equal(orch.role, "orchestrator");
+      assert.equal(orch.orchestratingRunId, "sf-new-resume");
+      assert.equal(orch.assignment, null);
+
+      const html = await fetch(`${server.url}/`).then((r) => r.text());
+      assert.match(html, /isOrchestratingRun/);
+    } finally {
+      if (server) await server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("collects GitHub repository stats per project from run/workpackage URLs and git remotes", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-ghstats-"));
+    try {
+      const journal = createRunJournal({
+        runId: "sf-gh-stats",
+        base: { project: "examde", repo: "Gefolgwar/ExamDE", mode: "fix" },
+        dir,
+        now: () => new Date("2026-01-01T00:00:00.000Z"),
+      });
+      await journal.emit({
+        stage: "execute",
+        state: "running",
+        spec: { number: 460, title: "Restore", url: "https://github.com/Gefolgwar/ExamDE/issues/460" },
+      });
+
+      const base = "http://op.local";
+      const state = await buildLiveState({
+        env: { OPENPROJECT_BASE_URL: base, OPENPROJECT_API_TOKEN: "secret" },
+        stateDir: dir,
+        exec: async (cmd, args) => {
+          if (cmd === "herdr" && args[0] === "api" && args[1] === "snapshot") {
+            return { exitCode: 0, stderr: "", stdout: JSON.stringify({ result: { snapshot: { agents: [], workspaces: [] } } }) };
+          }
+          if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({
+                data: {
+                  repository: {
+                    nameWithOwner: "Gefolgwar/ExamDE",
+                    url: "https://github.com/Gefolgwar/ExamDE",
+                    openIssues: { totalCount: 7 },
+                    closedIssues: { totalCount: 415 },
+                    openPrs: { totalCount: 1 },
+                    mergedPrs: { totalCount: 44 },
+                  },
+                },
+              }),
+            };
+          }
+          throw new Error(`Unexpected exec: ${cmd} ${args.join(" ")}`);
+        },
+        fetch: async (url) => {
+          if (String(url).includes("/api/v3/projects?pageSize=100")) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ _embedded: { elements: [{ id: 4, identifier: "examde", name: "ExamDE" }] } }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({ _embedded: { elements: [] } }) };
+        },
+        detectModels: false,
+      });
+
+      assert.deepEqual(state.projects[0].github, {
+        repo: "Gefolgwar/ExamDE",
+        url: "https://github.com/Gefolgwar/ExamDE",
+        openIssues: 7,
+        closedIssues: 415,
+        openPrs: 1,
+        mergedPrs: 44,
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -382,6 +1144,33 @@ describe("live state aggregation", () => {
       assert.match(html, /EventSource/);
       assert.match(html, /renderWpRows/);
       assert.match(html, /toggleWp/);
+      assert.match(html, /<a href="\/docs">Docs<\/a>/);
+      assert.match(html, /class="card-head"/);
+      assert.match(html, /visibleRuns/);
+      assert.match(html, /id="run-projects"/);
+      assert.match(html, /id="run-agents"/);
+      assert.match(html, /class="tree-row/);
+      assert.match(html, /tree-title/);
+      assert.match(html, /tree-meta/);
+      assert.match(html, /Projects &amp; issues/);
+      assert.match(html, /Orchestrators &amp; subagents/);
+      assert.match(html, /run-panel/);
+      assert.match(html, /isActiveState/);
+      assert.match(html, /isActiveAgent/);
+      assert.match(html, /projectGithubMetaHtml/);
+      assert.doesNotMatch(html, /<span class="badge b-neutral">project<\/span>/);
+      assert.doesNotMatch(html, /<th>Task<\/th>/);
+
+      const docsResponse = await fetch(`${server.url}/docs`);
+      assert.equal(docsResponse.status, 200);
+      assert.match(docsResponse.headers.get("content-type"), /text\/html/);
+      const docs = await docsResponse.text();
+      assert.match(docs, /<html lang="en">/);
+      assert.match(docs, /Software Factory <span class="muted">Docs<\/span>/);
+      assert.match(docs, /factory-cli publish-plan/);
+      assert.match(docs, /\/factory --resume/);
+      assert.match(docs, /<a class="active" href="\/docs">Docs<\/a>/);
+      assert.doesNotMatch(docs, /[А-Яа-яІіЇїЄєҐґ]/);
 
       const controller = new AbortController();
       const response = await fetch(`${server.url}/events`, { signal: controller.signal });

@@ -21,7 +21,7 @@ Autonomous spec-driven software factory orchestrator for multi-harness agent poo
 
 See `docs/INSTALL.md` for full setup on a new machine (or run `scripts/setup.ps1`).
 
-Run `/factory [prompt]` for guided execution with a single human approval gate, `/factory --auto [prompt]` for unattended execution, or `/factory --resume #<spec-issue>` to resume idempotently from GitHub and OpenProject state. All CLI primitives are exposed via `factory-cli` (`bin/factory-cli.mjs`) emitting deterministic JSON on stdout (`herdr-pool`, `skills-list`, `preflight`, `grill`, `execute`, `quality-loop`, `finalize`, `run`).
+Run `/factory [prompt]` for guided execution with a single human approval gate, `/factory --auto [prompt]` for unattended execution, or `/factory --resume #<spec-issue>` to resume idempotently from GitHub and OpenProject state. The LLM orchestrator coordinates neighboring agent panes directly through native `herdr` (via `skills/herdr/SKILL.md`), while `factory-cli` (`bin/factory-cli.mjs`) handles deterministic utilities (`preflight`, `classify`, `spec-check`, `publish-plan`, `resume-state`, `github`, `openproject`, `worktree-*`, `finalize`, `skills-list`, `live`).
 
 ### Live panel
 

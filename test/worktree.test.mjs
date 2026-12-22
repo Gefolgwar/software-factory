@@ -251,4 +251,83 @@ describe("worktree & git branch manager", () => {
       rmSync(tempBase, { recursive: true, force: true });
     }
   });
+
+  it("verifies configured checks before and after merging when verify: true and rolls back on post-merge failure", async () => {
+    const repoDir = createTempRepo("main");
+    const tempBase = mkdtempSync(path.join(tmpdir(), "sf-wt-verify-"));
+    try {
+      const target = await resolveTargetBranch({
+        cwd: repoDir,
+        mode: "feat",
+        slug: "verified-merge",
+        defaultBranch: "main",
+      });
+
+      const wt = await createTicketWorktree({
+        cwd: repoDir,
+        targetBranch: target.branch,
+        issueNumber: 88,
+        tempBase,
+      });
+
+      writeFileSync(path.join(wt.worktreePath, "ok.txt"), "pass\n", "utf8");
+
+      const okMerge = await mergeTicketWorktree({
+        cwd: repoDir,
+        targetBranch: target.branch,
+        worktreePath: wt.worktreePath,
+        worktreeBranch: wt.branch,
+        title: "feat: verified change",
+        issueNumber: 88,
+        verify: true,
+        checks: { test: "node -e \"process.exit(0)\"", lint: "node -e \"process.exit(0)\"" },
+      });
+      assert.equal(okMerge.ok, true);
+      assert.match(okMerge.verification, /exit 0/);
+
+      await cleanupTicketWorktree({
+        cwd: repoDir,
+        worktreePath: wt.worktreePath,
+        worktreeBranch: wt.branch,
+      });
+
+      const beforeFailSha = git(repoDir, ["rev-parse", target.branch]);
+      const wt2 = await createTicketWorktree({
+        cwd: repoDir,
+        targetBranch: target.branch,
+        issueNumber: 89,
+        tempBase,
+      });
+      writeFileSync(path.join(wt2.worktreePath, "bad.txt"), "fail\n", "utf8");
+      git(wt2.worktreePath, ["add", "bad.txt"]);
+      git(wt2.worktreePath, ["commit", "-m", "bad change"]);
+
+      // Pass pre-merge in worktree (bad.txt exists, ok.txt exists) but fail in target repo after merge if bad.txt exists
+      const failMerge = await mergeTicketWorktree({
+        cwd: repoDir,
+        targetBranch: target.branch,
+        worktreePath: wt2.worktreePath,
+        worktreeBranch: wt2.branch,
+        title: "feat: failing post-merge",
+        issueNumber: 89,
+        verify: true,
+        checks: {
+          test: `node -e "const p = process.cwd().toLowerCase(); process.exit(p.includes('sf-git-repo-') ? 1 : 0)"`,
+        },
+      });
+      assert.equal(failMerge.ok, false);
+      assert.match(failMerge.error, /Post-merge verification failed/);
+      assert.equal(git(repoDir, ["rev-parse", target.branch]), beforeFailSha);
+      assert.equal(existsSync(path.join(repoDir, "bad.txt")), false);
+
+      await cleanupTicketWorktree({
+        cwd: repoDir,
+        worktreePath: wt2.worktreePath,
+        worktreeBranch: wt2.branch,
+      });
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+      rmSync(tempBase, { recursive: true, force: true });
+    }
+  });
 });
