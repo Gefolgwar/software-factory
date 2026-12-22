@@ -891,6 +891,12 @@ export async function buildLiveState({
       workspace.label ?? workspace.workspace_id,
     ])
   );
+  const tabLabels = new Map(
+    (herdr.tabs ?? []).map((tab) => {
+      const label = typeof tab.label === "string" && tab.label.trim() ? tab.label.trim() : null;
+      return [tab.tab_id, label];
+    })
+  );
   const overrides = await readModelOverrides(resolvedStateDir);
   const claudeSessions = detectModels ? await listClaudeSessions(env) : [];
   const agents = await Promise.all(
@@ -908,6 +914,8 @@ export async function buildLiveState({
       });
       return {
         paneId: agent.pane_id,
+        tabId: agent.tab_id ?? null,
+        tabLabel: (agent.tab_id && tabLabels.get(agent.tab_id)) ?? null,
         harness: agent.agent ?? null,
         status: agent.agent_status ?? "unknown",
         workspaceId: agent.workspace_id ?? null,
@@ -955,6 +963,8 @@ export async function buildLiveState({
       model: agent.model || info.model || null,
       modelSource: agent.modelSource || info.modelSource || null,
       providerPause: agent.providerPause || info.providerPause || null,
+      tabId: agent.tabId || info.tabId || null,
+      tabLabel: agent.tabLabel || info.tabLabel || null,
       workspaceId: agent.workspaceId || info.workspaceId || null,
       workspaceLabel: agent.workspaceLabel || info.workspaceLabel || null,
       title: agent.title || info.title || null,
@@ -1226,13 +1236,20 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   function stageBadge(stage) {
     return '<span class="badge b-neutral">' + esc(stageLabels[stage] || stage || "-") + '</span>';
   }
+  function agentPaneHtml(agent) {
+    if (!agent) return "-";
+    if (agent.tabLabel && agent.paneId && agent.tabLabel !== agent.paneId) {
+      return esc(agent.tabLabel) + ' <span class="muted">(' + esc(agent.paneId) + ')</span>';
+    }
+    return esc(agent.tabLabel || agent.paneId || "-");
+  }
   function agentText(agent) {
     if (!agent) return '<span class="muted">-</span>';
     var parts = [];
-    if (agent.paneId) parts.push(agent.paneId);
-    if (agent.harness) parts.push(agent.harness);
-    if (agent.model) parts.push(agent.model + (agent.modelSource === "buffer" ? " (buffer)" : ""));
-    return '<span class="agent">' + esc(parts.join(" | ") || "-") + '</span>';
+    if (agent.tabLabel || agent.paneId) parts.push(agentPaneHtml(agent));
+    if (agent.harness) parts.push(esc(agent.harness));
+    if (agent.model) parts.push(esc(agent.model + (agent.modelSource === "buffer" ? " (buffer)" : "")));
+    return '<span class="agent">' + (parts.join(" | ") || "-") + '</span>';
   }
   function timeText(ts) {
     if (!ts) return "-";
@@ -1411,6 +1428,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       if (a.active || a.state === "waiting_human" || a.state === "retrying") {
         return {
           paneId: agent.paneId,
+          tabLabel: agent.tabLabel,
           harness: agent.harness,
           model: agent.model,
           modelSource: agent.modelSource,
@@ -1621,7 +1639,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       return '<div class="tree-node">' +
         '<div class="tree-row' + (role === "orchestrator" ? " orchestrator" : "") + '">' +
         '<div class="tree-meta">' + roleBadge(role) + agentStateBadge(agent) +
-        '<span class="agent">' + esc(agent.paneId) + '</span>' +
+        '<span class="agent">' + agentPaneHtml(agent) + '</span>' +
         '<span class="badge b-neutral">' + esc(agent.harness || "-") + '</span>' +
         '<span class="small">' + model + '</span>' +
         (agent.workspaceLabel || agent.workspaceId ? '<span class="small muted">' + esc(agent.workspaceLabel || agent.workspaceId) + '</span>' : '') +
@@ -1649,7 +1667,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     var rows = agents.map(function (agent) {
       var a = agent.assignment;
       var task = a && a.task ? (a.task.title || ("Ticket #" + a.task.issueNumber)) : "";
-      return '<tr><td class="mono">' + esc(agent.paneId) + '</td>' +
+      return '<tr><td class="mono">' + agentPaneHtml(agent) + '</td>' +
         '<td>' + esc(agent.workspaceLabel || agent.workspaceId || "-") + '</td>' +
         '<td>' + esc(agent.harness || "-") + '</td>' +
         '<td>' + esc(agent.model || "-") + (agent.modelSource === "buffer" ? ' <span class="muted small">(buffer)</span>' : '') + '</td>' +

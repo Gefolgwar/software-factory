@@ -19,6 +19,7 @@ function createHerdrExec({ modelText = "Using claude-sonnet-4 for this task" } =
               agents: [
                 {
                   pane_id: "wX:p1",
+                  tab_id: "wX:t1",
                   agent: "opencode",
                   agent_status: "working",
                   workspace_id: "wX",
@@ -27,6 +28,7 @@ function createHerdrExec({ modelText = "Using claude-sonnet-4 for this task" } =
                   focused: true,
                 },
               ],
+              tabs: [{ tab_id: "wX:t1", workspace_id: "wX", label: "1o" }],
               workspaces: [{ workspace_id: "wX", label: "demo" }],
             },
           },
@@ -274,9 +276,12 @@ describe("live state aggregation", () => {
       assert.equal(run.tasks.length, 1);
       assert.equal(run.tasks[0].opKey, "OP#41");
       assert.equal(run.tasks[0].agent.paneId, "wX:p1");
+      assert.equal(run.tasks[0].agent.tabLabel, "1o");
 
       assert.equal(state.agents.length, 1);
       assert.equal(state.agents[0].paneId, "wX:p1");
+      assert.equal(state.agents[0].tabId, "wX:t1");
+      assert.equal(state.agents[0].tabLabel, "1o");
       assert.equal(state.agents[0].workspaceLabel, "demo");
       assert.equal(state.agents[0].model, "claude-sonnet-4");
       assert.equal(state.agents[0].modelSource, "buffer");
@@ -293,6 +298,7 @@ describe("live state aggregation", () => {
       assert.equal(wp.live.stage, "execute");
       assert.equal(wp.live.state, "running");
       assert.equal(wp.live.agent.paneId, "wX:p1");
+      assert.equal(wp.live.agent.tabLabel, "1o");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1157,6 +1163,7 @@ describe("live state aggregation", () => {
       assert.match(html, /run-panel/);
       assert.match(html, /isActiveState/);
       assert.match(html, /isActiveAgent/);
+      assert.match(html, /agentPaneHtml/);
       assert.match(html, /projectGithubMetaHtml/);
       assert.doesNotMatch(html, /<span class="badge b-neutral">project<\/span>/);
       assert.doesNotMatch(html, /<th>Task<\/th>/);
