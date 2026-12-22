@@ -2,11 +2,11 @@ import http from "node:http";
 import { open, readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { defaultExec } from "./shared.mjs";
+import { defaultExec, readWindowsUserEnvVar, refreshOpenProjectEnvOn401 } from "./shared.mjs";
 import { readRunEvents, resolveStateDir } from "./journal.mjs";
 import { renderDocsHtml } from "./commands.mjs";
 
-const TERMINAL_STATES = new Set(["done", "failed", "waiting_human"]);
+const TERMINAL_STATES = new Set(["done", "failed", "stopped", "waiting_human"]);
 const MODEL_CACHE_TTL_MS = 5_000;
 const GITHUB_CACHE_TTL_MS = 30_000;
 const STATUS_MODEL_PATTERNS = [
@@ -98,7 +98,7 @@ function inferOrchestratorPaneId(run, agents) {
   return matchingTitle?.paneId ?? null;
 }
 
-function reconcileLiveStatuses(runs, agents, closedOpKeys = new Set()) {
+function reconcileLiveStatuses(runs, agents, closedOpKeys = new Set(), { herdrAvailable = true } = {}) {
   const agentByPane = new Map(agents.map((agent) => [agent.paneId, agent]));
   const runsById = new Map(runs.map((run) => [run.runId, run]));
   for (const run of runs) {
@@ -155,11 +155,46 @@ function reconcileLiveStatuses(runs, agents, closedOpKeys = new Set()) {
       run.state = "running";
       run.detail = "Agent is still working in Herdr";
     }
+    if (herdrAvailable) {
+      const orchPaneId = run.orchestrator?.paneId ?? null;
+      const orchPane = orchPaneId ? agentByPane.get(orchPaneId) : null;
+      const hasWorkingAssignedAgent = agents.some(
+        (agent) =>
+          agent.assignment?.runId === run.runId &&
+          (agent.status === "working" || Boolean(agent.providerPause))
+      );
+      const hasLiveActivity =
+        orchPane?.status === "working" ||
+        hasWorkingAssignedAgent ||
+        Boolean(workingTask) ||
+        Boolean(pausedTask);
+      const hasHerdrAnchor = Boolean(
+        orchPaneId || run.agent?.paneId || run.tasks.some((task) => Boolean(task.agent?.paneId))
+      );
+      if (!hasLiveActivity && hasHerdrAnchor) {
+        if (!TERMINAL_STATES.has(run.state)) {
+          run.state = "stopped";
+          run.detail = "Stopped (no active Herdr panes)";
+        } else if (run.state === "waiting_human" && orchPaneId && !orchPane) {
+          run.state = "stopped";
+          run.detail = "Stopped (orchestrator pane closed)";
+        }
+        if (run.state !== "waiting_human") {
+          for (const task of run.tasks) {
+            if (!TERMINAL_STATES.has(task.state)) {
+              task.state = "stopped";
+              task.detail = "Stopped (no active Herdr panes)";
+            }
+          }
+        }
+      }
+    }
   }
   const activeRunByOrchestrator = new Map();
   for (const run of runs) {
     const orchPane = run.orchestrator?.paneId;
     if (!orchPane) continue;
+    if (TERMINAL_STATES.has(run.state) && run.state !== "waiting_human") continue;
     const prev = activeRunByOrchestrator.get(orchPane);
     if (!prev || String(run.updatedAt || "") > String(prev.updatedAt || "")) {
       activeRunByOrchestrator.set(orchPane, run);
@@ -190,6 +225,12 @@ function reconcileLiveStatuses(runs, agents, closedOpKeys = new Set()) {
       continue;
     }
     const run = runsById.get(assignment.runId);
+    if (run && run.state === "stopped" && !TERMINAL_STATES.has(String(assignment.state ?? ""))) {
+      assignment.state = "stopped";
+      assignment.active = false;
+      assignment.detail = "Stopped (no active Herdr panes)";
+      continue;
+    }
     if (!assignment.task && agent.status !== "working" && run && (run.tasks.length > 0 || TERMINAL_STATES.has(run.state))) {
       assignment.state = TERMINAL_STATES.has(run.state) ? run.state : "done";
       assignment.active = false;
@@ -444,9 +485,23 @@ export function nestWorkPackages(workPackages = []) {
   return roots;
 }
 
-async function readOpenProjectState({ env, fetch: fetchFn, cache }) {
-  const baseUrl = String(env?.OPENPROJECT_BASE_URL ?? "").trim().replace(/\/+$/, "");
-  const token = String(env?.OPENPROJECT_API_TOKEN ?? "").trim();
+async function readOpenProjectState({ env, exec, fetch: fetchFn, cache }) {
+  let baseUrl = String(env?.OPENPROJECT_BASE_URL ?? "").trim().replace(/\/+$/, "");
+  let token = String(env?.OPENPROJECT_API_TOKEN ?? "").trim();
+  if ((!baseUrl || !token) && process.platform === "win32" && env === process.env) {
+    const [regUrl, regToken] = await Promise.all([
+      baseUrl ? null : readWindowsUserEnvVar("OPENPROJECT_BASE_URL", exec),
+      token ? null : readWindowsUserEnvVar("OPENPROJECT_API_TOKEN", exec),
+    ]);
+    if (regUrl) {
+      baseUrl = regUrl.replace(/\/+$/, "");
+      env.OPENPROJECT_BASE_URL = baseUrl;
+    }
+    if (regToken) {
+      token = regToken;
+      env.OPENPROJECT_API_TOKEN = token;
+    }
+  }
   if (!baseUrl || !token) {
     return { ok: false, error: "OPENPROJECT_BASE_URL / OPENPROJECT_API_TOKEN are not set." };
   }
@@ -456,14 +511,21 @@ async function readOpenProjectState({ env, fetch: fetchFn, cache }) {
     return cache.value;
   }
 
-  const authHeader = `Basic ${Buffer.from(`apikey:${token}`).toString("base64")}`;
-  async function request(endpoint) {
+  const buildAuthHeader = () => `Basic ${Buffer.from(`apikey:${token}`).toString("base64")}`;
+  let authHeader = buildAuthHeader();
+  async function request(endpoint, allowRefresh = true) {
     const response = await fetchFn(`${baseUrl}${endpoint}`, {
       headers: {
         Authorization: authHeader,
         Accept: "application/json",
       },
     });
+    if (response.status === 401 && allowRefresh && (await refreshOpenProjectEnvOn401({ env, exec }))) {
+      baseUrl = String(env?.OPENPROJECT_BASE_URL ?? "").trim().replace(/\/+$/, "");
+      token = String(env?.OPENPROJECT_API_TOKEN ?? "").trim();
+      authHeader = buildAuthHeader();
+      return request(endpoint, false);
+    }
     if (!response.ok) {
       throw new Error(`OpenProject API ${endpoint} returned HTTP ${response.status}.`);
     }
@@ -478,8 +540,114 @@ async function readOpenProjectState({ env, fetch: fetchFn, cache }) {
     url: `${baseUrl}/projects/${project.identifier ?? project.id}`,
   }));
 
+  const boardsByProject = new Map();
+  const statusMap = new Map();
+  try {
+    const [gridsData, statusesData] = await Promise.all([
+      request("/api/v3/grids?pageSize=100").catch(() => null),
+      request("/api/v3/statuses").catch(() => null),
+    ]);
+    for (const status of statusesData?._embedded?.elements ?? []) {
+      const id = String(status?.id ?? "");
+      if (id) {
+        statusMap.set(id, {
+          id,
+          name: status.name ?? id,
+          isClosed: Boolean(status.isClosed),
+          color: status.color ?? null,
+        });
+      }
+    }
+
+    const boardGrids = (gridsData?._embedded?.elements ?? []).filter((grid) =>
+      /^\/projects\/([^/]+)\/boards(?:\/|$)/.test(String(grid?._links?.scope?.href ?? ""))
+    );
+    await Promise.all(
+      boardGrids.map(async (grid) => {
+        const scopeMatch = String(grid?._links?.scope?.href ?? "").match(
+          /^\/projects\/([^/]+)\/boards/
+        );
+        if (!scopeMatch) return;
+        const projectIdentifier = decodeURIComponent(scopeMatch[1]);
+        const widgets = [...(grid.widgets ?? [])]
+          .filter((w) => w?.identifier === "work_package_query" && w?.options?.queryId != null)
+          .sort((a, b) => (a.startRow - b.startRow) || (a.startColumn - b.startColumn));
+        const columns = await Promise.all(
+          widgets.map(async (widget) => {
+            const queryId = widget.options.queryId;
+            try {
+              const query = await request(
+                `/api/v3/queries/${encodeURIComponent(queryId)}?pageSize=100`
+              );
+              const results = query?._embedded?.results;
+              const items = (results?._embedded?.elements ?? []).map((wp) => ({
+                id: String(wp.id),
+                key: `OP#${wp.id}`,
+                subject: wp.subject ?? `Work package ${wp.id}`,
+                status: wp._links?.status?.title ?? "",
+                type: wp._links?.type?.title ?? "",
+                priority: wp._links?.priority?.title ?? "",
+                assignee: wp._links?.assignee?.title ?? null,
+                parentKey: extractParentKey(wp._links?.parent?.href),
+                parentTitle: wp._links?.parent?.title ?? null,
+                url: `${baseUrl}/work_packages/${wp.id}`,
+              }));
+              const statusFilter = (widget.options?.filters ?? []).find((f) => f?.status)?.status;
+              const statusId = Array.isArray(statusFilter?.values)
+                ? String(statusFilter.values[0] ?? "")
+                : statusFilter?.values != null
+                  ? String(statusFilter.values)
+                  : "";
+              const statusInfo = statusId ? statusMap.get(statusId) : null;
+              return {
+                widgetId: String(widget.id ?? queryId),
+                queryId: String(queryId),
+                name: query?.name ?? statusInfo?.name ?? `Column ${widget.startColumn ?? ""}`.trim(),
+                column: widget.startColumn ?? 0,
+                statusId: statusId || null,
+                statusColor: statusInfo?.color ?? null,
+                isClosed: statusInfo?.isClosed ?? false,
+                total: Number.isFinite(results?.total) ? results.total : items.length,
+                items,
+              };
+            } catch (err) {
+              return {
+                widgetId: String(widget.id ?? queryId),
+                queryId: String(queryId),
+                name: `Column ${widget.startColumn ?? ""}`.trim(),
+                column: widget.startColumn ?? 0,
+                statusId: null,
+                statusColor: null,
+                isClosed: false,
+                total: 0,
+                items: [],
+                error: err.message,
+              };
+            }
+          })
+        );
+        const list = boardsByProject.get(projectIdentifier) ?? [];
+        list.push({
+          id: String(grid.id),
+          name: grid.name || `Board #${grid.id}`,
+          url: `${baseUrl}/projects/${encodeURIComponent(projectIdentifier)}/boards/${grid.id}`,
+          columns,
+        });
+        boardsByProject.set(projectIdentifier, list);
+      })
+    );
+  } catch {
+    // Boards are optional; keep project work packages working if grids fail.
+  }
+
   const ghLinkCache = (cache.ghLinks ??= new Map());
-  async function readGithubIssue(wpId) {
+  async function readGithubIssue(wpId, descriptionRaw) {
+    const descMatch = String(descriptionRaw ?? "").match(
+      /GitHub:[^\n]*?(https?:\/\/[^\s)\]]+\/issues\/(\d+))/i
+    );
+    if (descMatch) {
+      return { number: Number(descMatch[2]), url: descMatch[1] };
+    }
     const at = nowMs;
     const cached = ghLinkCache.get(wpId);
     if (cached && at - cached.at < 60_000) return cached.value;
@@ -530,13 +698,15 @@ async function readOpenProjectState({ env, fetch: fetchFn, cache }) {
             parentKey: extractParentKey(wp._links?.parent?.href),
             updatedAt: wp.updatedAt ?? null,
             url: `${baseUrl}/work_packages/${wp.id}`,
-            ghIssue: await readGithubIssue(wp.id),
+            ghIssue: await readGithubIssue(wp.id, wp.description?.raw),
             live: null,
           }))
         );
-        return { ...project, workPackages };
+        const boards = boardsByProject.get(project.identifier) ?? boardsByProject.get(project.id) ?? [];
+        return { ...project, boards, workPackages };
       } catch (err) {
-        return { ...project, workPackages: [], error: err.message };
+        const boards = boardsByProject.get(project.identifier) ?? boardsByProject.get(project.id) ?? [];
+        return { ...project, boards, workPackages: [], error: err.message };
       }
     })
   );
@@ -879,8 +1049,10 @@ export async function buildLiveState({
   const assignments = collectAssignments(journalEvents);
 
   let herdr = { agents: [], workspaces: [] };
+  let herdrAvailable = false;
   try {
     herdr = await readHerdrSnapshot({ exec, env });
+    herdrAvailable = true;
   } catch (err) {
     warnings.push(`Herdr: ${err.message}`);
   }
@@ -942,6 +1114,7 @@ export async function buildLiveState({
   try {
     openProject = await readOpenProjectState({
       env,
+      exec,
       fetch: fetchFn,
       cache: openProjectCache,
     });
@@ -982,7 +1155,7 @@ export async function buildLiveState({
       }
     }
   }
-  reconcileLiveStatuses(runs, agents, closedOpKeys);
+  reconcileLiveStatuses(runs, agents, closedOpKeys, { herdrAvailable });
 
   const specByProject = new Map();
   for (const run of runs) {
@@ -1166,6 +1339,18 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   .badge.b-spec-bug { background:rgba(255,107,129,.16); color:#ff9aa9; border-color:rgba(255,107,129,.4); }
   .gh-ref { font-family:ui-monospace, SFMono-Regular, Consolas, monospace; font-size:11px; padding:1px 6px; border-radius:6px; border:1px solid rgba(142,155,184,.35); color:#c8d4ee; background:rgba(142,155,184,.1); white-space:nowrap; }
   a.gh-ref:hover { text-decoration:none; border-color:var(--accent); color:#fff; }
+  .boards { display:flex; flex-direction:column; gap:14px; }
+  .board-head { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:10px; }
+  .board-head h3 { margin:0; font-size:15px; }
+  .board-cols { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:10px; align-items:start; }
+  .board-col { background:rgba(11,16,32,.48); border:1px solid var(--line); border-radius:12px; padding:10px; min-width:0; }
+  .board-col-head { display:flex; align-items:center; justify-content:space-between; gap:8px; padding-bottom:8px; margin-bottom:8px; border-bottom:1px solid rgba(42,53,87,.75); }
+  .board-col-title { font-size:12px; font-weight:600; color:#dce6fa; overflow-wrap:anywhere; }
+  .board-col-dot { width:8px; height:8px; border-radius:50%; display:inline-block; flex:0 0 auto; }
+  .board-cards { display:flex; flex-direction:column; gap:8px; max-height:420px; overflow:auto; }
+  .board-card { background:rgba(20,27,49,.82); border:1px solid var(--line); border-radius:10px; padding:8px 10px; font-size:12.5px; }
+  .board-card-title { line-height:1.35; overflow-wrap:anywhere; }
+  .board-card-meta { margin-top:6px; display:flex; gap:5px; flex-wrap:wrap; align-items:center; }
   @media (max-width:900px) { .run-layout { grid-template-columns:1fr; } }
   @media (max-width:640px) { .grid { grid-template-columns:1fr; } main { padding:12px; } header { padding:12px; } }
 </style>
@@ -1195,6 +1380,8 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   </div>
   <h2>Herdr agents</h2>
   <div class="card scroll" id="agents"><div class="empty">Loading...</div></div>
+  <h2>OpenProject boards</h2>
+  <div class="boards" id="boards"><div class="empty">Loading...</div></div>
   <h2>OpenProject projects</h2>
   <div class="grid" id="projects"><div class="empty">Loading...</div></div>
 </main>
@@ -1202,7 +1389,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   var stateLabels = {
     running: "running", queued: "queued", waiting_agent: "waiting for agent",
     waiting_dependency: "waiting for dependency", waiting_human: "waiting for human",
-    retrying: "retrying", done: "done", failed: "failed", blocked: "blocked", unknown: "unknown"
+    retrying: "retrying", done: "done", failed: "failed", stopped: "stopped", blocked: "blocked", unknown: "unknown"
   };
   var stageLabels = {
     preflight: "preflight", classify: "classify", grilling: "grilling", plan: "spec + tickets",
@@ -1733,6 +1920,70 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     });
     return out;
   }
+  function collectWpMeta(projects) {
+    var map = {};
+    function walk(nodes) {
+      (nodes || []).forEach(function (wp) {
+        if (wp.key) map[wp.key] = wp;
+        walk(wp.children);
+      });
+    }
+    (projects || []).forEach(function (project) { walk(project.workPackages); });
+    return map;
+  }
+  function renderBoards(state) {
+    var el = document.getElementById("boards");
+    var projects = state.projects || [];
+    var wpMeta = collectWpMeta(projects);
+    var boardHtml = [];
+    projects.forEach(function (project) {
+      (project.boards || []).forEach(function (board) {
+        var colsHtml = (board.columns || []).map(function (col) {
+          var cardsHtml = (col.items || []).map(function (item) {
+            var meta = wpMeta[item.key];
+            var gh = meta && meta.ghIssue;
+            var live = meta && meta.live;
+            var ghBadge = gh && gh.number != null
+              ? (gh.url
+                ? '<a class="gh-ref" href="' + esc(gh.url) + '" target="_blank" rel="noreferrer">' + esc("GH#" + gh.number) + '</a>'
+                : '<span class="gh-ref">' + esc("GH#" + gh.number) + '</span>')
+              : "";
+            return '<div class="board-card">' +
+              '<div class="board-card-title"><a href="' + esc(item.url) + '" target="_blank" rel="noreferrer">' + esc(item.subject) + '</a></div>' +
+              '<div class="board-card-meta">' +
+              '<span class="badge b-neutral">' + esc(item.key) + '</span>' +
+              (item.type ? '<span class="badge b-neutral">' + esc(item.type) + '</span>' : '') +
+              ghBadge +
+              (live ? stateBadge(live.state) : '') +
+              (item.parentKey ? '<span class="small muted">parent ' + esc(item.parentKey) + '</span>' : '') +
+              '</div></div>';
+          }).join("");
+          var dot = col.statusColor
+            ? '<span class="board-col-dot" style="background:' + esc(col.statusColor) + '"></span>'
+            : '';
+          return '<div class="board-col">' +
+            '<div class="board-col-head"><span class="row">' + dot + '<span class="board-col-title">' + esc(col.name) + '</span></span>' +
+            '<span class="badge b-neutral">' + esc(col.total != null ? col.total : (col.items || []).length) + '</span></div>' +
+            (col.error ? '<div class="small warn">' + esc(col.error) + '</div>' : '') +
+            '<div class="board-cards">' + (cardsHtml || '<div class="empty small" style="padding:10px">Empty</div>') + '</div>' +
+            '</div>';
+        }).join("");
+        boardHtml.push('<div class="card">' +
+          '<div class="board-head"><h3><a href="' + esc(board.url) + '" target="_blank" rel="noreferrer">' + esc(board.name) + '</a></h3>' +
+          '<span class="badge b-neutral">' + esc(project.name || project.identifier) + '</span>' +
+          projectGithubMetaHtml(project) +
+          '</div>' +
+          (colsHtml ? '<div class="board-cols">' + colsHtml + '</div>' : '<div class="empty small">No board columns</div>') +
+          '</div>');
+      });
+    });
+    if (!boardHtml.length) {
+      var error = state.openproject && state.openproject.error ? state.openproject.error : "No OpenProject boards.";
+      el.innerHTML = '<div class="empty">' + esc(error) + '</div>';
+      return;
+    }
+    el.innerHTML = boardHtml.join("");
+  }
   function renderProjects(state) {
     var projects = state.projects || [];
     var el = document.getElementById("projects");
@@ -1766,6 +2017,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     renderRunProjects(state);
     renderRunAgents(state);
     renderAgents(state);
+    renderBoards(state);
     renderProjects(state);
   }
   function setConn(live, text) {

@@ -662,6 +662,107 @@ describe("live state aggregation", () => {
     }
   });
 
+  it("marks stale running runs, tasks, and assignments as stopped when all Herdr panes are idle or cleared", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-stopped-"));
+    try {
+      const runningJournal = createRunJournal({
+        runId: "sf-stopped-run",
+        base: { project: "examde", mode: "fix", orchestrator: { paneId: "wK:p1", workspaceId: "wK" } },
+        dir,
+        now: () => new Date("2026-01-01T00:00:00.000Z"),
+      });
+      await runningJournal.emit({
+        stage: "review",
+        state: "running",
+        spec: { number: 460, title: "Fix: Restore tests", url: "http://gh/460" },
+        opKey: "OP#46",
+      });
+      await runningJournal.emit({
+        stage: "review",
+        task: { issueNumber: 473, title: "Done finding", url: "http://gh/473", opKey: "OP#58" },
+        state: "done",
+        agent: { paneId: "wK:p4", harness: "opencode", model: null },
+        detail: "Finding fixed",
+      });
+      await runningJournal.emit({
+        stage: "review",
+        task: { issueNumber: 476, title: "Interrupted verification", url: "http://gh/476", opKey: "OP#61" },
+        state: "running",
+        agent: { paneId: "wK:p3", harness: "opencode", model: null },
+        agentReleased: true,
+        detail: "Agent finished; running verification checks",
+      });
+      await runningJournal.emit({
+        stage: "review",
+        task: { issueNumber: 477, title: "Cleared worker pane", url: "http://gh/477", opKey: "OP#62" },
+        state: "running",
+        agent: { paneId: "wK:p4", harness: "opencode", model: null },
+        detail: "Fixer agent is working",
+      });
+
+      const closedOrchJournal = createRunJournal({
+        runId: "sf-closed-orch",
+        base: { project: "examde", mode: "feat", orchestrator: { paneId: "wK:p9", workspaceId: "wK" } },
+        dir,
+        now: () => new Date("2026-01-01T00:01:00.000Z"),
+      });
+      await closedOrchJournal.emit({
+        stage: "awaiting_approval",
+        state: "waiting_human",
+        spec: { number: 461, title: "Closed pane approval", url: "http://gh/461" },
+        detail: "Approve spec?",
+      });
+
+      const state = await buildLiveState({
+        env: {},
+        stateDir: dir,
+        exec: async (cmd, args) => {
+          if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
+          if (args[0] === "api" && args[1] === "snapshot") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({
+                result: {
+                  snapshot: {
+                    agents: [
+                      { pane_id: "wK:p1", agent: "opencode", agent_status: "idle", workspace_id: "wK", terminal_title_stripped: "OpenCode" },
+                      { pane_id: "wK:p3", agent: "opencode", agent_status: "idle", workspace_id: "wK", terminal_title_stripped: "OpenCode" },
+                      { pane_id: "wK:p4", agent: "opencode", agent_status: "idle", workspace_id: "wK", terminal_title_stripped: "OpenCode" },
+                    ],
+                    workspaces: [{ workspace_id: "wK", label: "ExamDE" }],
+                  },
+                },
+              }),
+            };
+          }
+          throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
+        },
+        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+        detectModels: false,
+      });
+
+      const stoppedRun = state.runs.find((r) => r.runId === "sf-stopped-run");
+      assert.equal(stoppedRun.state, "stopped");
+      assert.equal(stoppedRun.tasks.find((t) => t.opKey === "OP#58").state, "done");
+      assert.equal(stoppedRun.tasks.find((t) => t.opKey === "OP#61").state, "stopped");
+      assert.equal(stoppedRun.tasks.find((t) => t.opKey === "OP#62").state, "stopped");
+
+      const orch = state.agents.find((a) => a.paneId === "wK:p1");
+      assert.equal(orch.role, null);
+      assert.equal(orch.orchestratingRunId, null);
+
+      const worker = state.agents.find((a) => a.paneId === "wK:p4");
+      assert.equal(worker.assignment.state, "stopped");
+      assert.equal(worker.assignment.active, false);
+
+      const closedOrchRun = state.runs.find((r) => r.runId === "sf-closed-orch");
+      assert.equal(closedOrchRun.state, "stopped");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("identifies the orchestrator pane from run.orchestrator and links subagents under it", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "sf-live-orch-"));
     try {
@@ -1145,9 +1246,11 @@ describe("live state aggregation", () => {
       const html = await fetch(`${server.url}/`).then((r) => r.text());
       assert.match(html, /<html lang="en">/);
       assert.match(html, /Software Factory/);
+      assert.match(html, /OpenProject boards/);
       assert.match(html, /OpenProject projects/);
       assert.doesNotMatch(html, /[А-Яа-яІіЇїЄєҐґ]/);
       assert.match(html, /EventSource/);
+      assert.match(html, /renderBoards/);
       assert.match(html, /renderWpRows/);
       assert.match(html, /toggleWp/);
       assert.match(html, /<a href="\/docs">Docs<\/a>/);
@@ -1193,6 +1296,229 @@ describe("live state aggregation", () => {
       controller.abort();
     } finally {
       if (server) await server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("loads OpenProject boards and columns with work packages per project", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-boards-"));
+    try {
+      const base = "http://op.local";
+      const wpFilters = encodeURIComponent(JSON.stringify([{ status: { operator: "*", values: [] } }]));
+      const wpSort = encodeURIComponent(JSON.stringify([["id", "desc"]]));
+      const responses = new Map([
+        [
+          `${base}/api/v3/projects?pageSize=100`,
+          { _embedded: { elements: [{ id: 4, identifier: "examde", name: "ExamDE" }] } },
+        ],
+        [
+          `${base}/api/v3/grids?pageSize=100`,
+          {
+            _embedded: {
+              elements: [
+                {
+                  id: 11,
+                  name: "ExamDE Board",
+                  _links: { scope: { href: "/projects/examde/boards" } },
+                  widgets: [
+                    {
+                      id: 47,
+                      identifier: "work_package_query",
+                      startRow: 1,
+                      startColumn: 2,
+                      options: { queryId: 33, filters: [{ status: { operator: "=", values: ["7"] } }] },
+                    },
+                    {
+                      id: 46,
+                      identifier: "work_package_query",
+                      startRow: 1,
+                      startColumn: 1,
+                      options: { queryId: 32, filters: [{ status: { operator: "=", values: ["1"] } }] },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+        [
+          `${base}/api/v3/statuses`,
+          {
+            _embedded: {
+              elements: [
+                { id: 1, name: "New", isClosed: false, color: "#1098AD" },
+                { id: 7, name: "In progress", isClosed: false, color: "#CC5DE8" },
+              ],
+            },
+          },
+        ],
+        [
+          `${base}/api/v3/queries/32?pageSize=100`,
+          {
+            id: 32,
+            name: "To Do (New)",
+            _embedded: {
+              results: {
+                total: 1,
+                _embedded: {
+                  elements: [
+                    {
+                      id: 62,
+                      subject: "Review finding",
+                      _links: {
+                        status: { title: "New" },
+                        type: { title: "Task" },
+                        parent: { href: "/api/v3/work_packages/46", title: "Spec #460" },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        ],
+        [
+          `${base}/api/v3/queries/33?pageSize=100`,
+          {
+            id: 33,
+            name: "In Progress",
+            _embedded: {
+              results: {
+                total: 1,
+                _embedded: {
+                  elements: [
+                    {
+                      id: 46,
+                      subject: "Spec #460",
+                      _links: { status: { title: "In progress" }, type: { title: "Feature" } },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        ],
+        [
+          `${base}/api/v3/projects/4/work_packages?pageSize=100&filters=${wpFilters}&sortBy=${wpSort}`,
+          {
+            _embedded: {
+              elements: [
+                {
+                  id: 46,
+                  subject: "Spec #460",
+                  _links: { status: { title: "In progress" }, type: { title: "Feature" } },
+                },
+                {
+                  id: 62,
+                  subject: "Review finding",
+                  description: { raw: "GitHub: https://github.com/Gefolgwar/ExamDE/issues/477" },
+                  _links: {
+                    status: { title: "New" },
+                    type: { title: "Task" },
+                    parent: { href: "/api/v3/work_packages/46" },
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      ]);
+
+      const state = await buildLiveState({
+        env: { OPENPROJECT_BASE_URL: base, OPENPROJECT_API_TOKEN: "secret" },
+        stateDir: dir,
+        exec: async (cmd, args) => {
+          if (cmd === "herdr" && args[0] === "api" && args[1] === "snapshot") {
+            return { exitCode: 0, stderr: "", stdout: JSON.stringify({ result: { snapshot: { agents: [], workspaces: [] } } }) };
+          }
+          return { exitCode: 1, stdout: "", stderr: "" };
+        },
+        fetch: async (url) => {
+          const data = responses.get(String(url));
+          if (!data) return { ok: false, status: 404, json: async () => ({}) };
+          return { ok: true, status: 200, json: async () => data };
+        },
+        detectModels: false,
+      });
+
+      assert.equal(state.openproject.ok, true);
+      assert.equal(state.projects[0].boards.length, 1);
+      const board = state.projects[0].boards[0];
+      assert.equal(board.id, "11");
+      assert.equal(board.name, "ExamDE Board");
+      assert.equal(board.url, "http://op.local/projects/examde/boards/11");
+      assert.deepEqual(
+        board.columns.map((c) => [c.column, c.name, c.statusColor, c.total]),
+        [
+          [1, "To Do (New)", "#1098AD", 1],
+          [2, "In Progress", "#CC5DE8", 1],
+        ]
+      );
+      assert.equal(board.columns[0].items[0].key, "OP#62");
+      assert.equal(board.columns[0].items[0].parentKey, "OP#46");
+      assert.equal(state.projects[0].workPackages[0].children[0].ghIssue.number, 477);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refreshes process OpenProject credentials from Windows User env on HTTP 401", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-401-refresh-"));
+    const prevToken = process.env.OPENPROJECT_API_TOKEN;
+    const prevUrl = process.env.OPENPROJECT_BASE_URL;
+    try {
+      process.env.OPENPROJECT_BASE_URL = "http://op.local";
+      process.env.OPENPROJECT_API_TOKEN = "stale-token";
+
+      let calls = 0;
+      const state = await buildLiveState({
+        env: process.env,
+        stateDir: dir,
+        exec: async (cmd, args) => {
+          if (cmd === "herdr" && args[0] === "api" && args[1] === "snapshot") {
+            return { exitCode: 0, stderr: "", stdout: JSON.stringify({ result: { snapshot: { agents: [], workspaces: [] } } }) };
+          }
+          if (cmd === "reg" && args.includes("OPENPROJECT_API_TOKEN")) {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: "HKEY_CURRENT_USER\\Environment\r\n    OPENPROJECT_API_TOKEN    REG_SZ    fresh-token\r\n",
+            };
+          }
+          if (cmd === "reg" && args.includes("OPENPROJECT_BASE_URL")) {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: "HKEY_CURRENT_USER\\Environment\r\n    OPENPROJECT_BASE_URL    REG_SZ    http://op.local\r\n",
+            };
+          }
+          return { exitCode: 1, stdout: "", stderr: "" };
+        },
+        fetch: async (url, options = {}) => {
+          calls += 1;
+          const auth = options?.headers?.Authorization;
+          const freshHeader = `Basic ${Buffer.from("apikey:fresh-token").toString("base64")}`;
+          if (auth !== freshHeader) {
+            return { ok: false, status: 401, json: async () => ({}) };
+          }
+          if (String(url).includes("/api/v3/projects?pageSize=100")) {
+            return { ok: true, status: 200, json: async () => ({ _embedded: { elements: [] } }) };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+        detectModels: false,
+      });
+
+      if (process.platform === "win32") {
+        assert.equal(state.openproject.ok, true);
+        assert.equal(process.env.OPENPROJECT_API_TOKEN, "fresh-token");
+        assert.ok(calls >= 2);
+      }
+    } finally {
+      if (prevToken === undefined) delete process.env.OPENPROJECT_API_TOKEN;
+      else process.env.OPENPROJECT_API_TOKEN = prevToken;
+      if (prevUrl === undefined) delete process.env.OPENPROJECT_BASE_URL;
+      else process.env.OPENPROJECT_BASE_URL = prevUrl;
       rmSync(dir, { recursive: true, force: true });
     }
   });

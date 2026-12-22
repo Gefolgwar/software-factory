@@ -98,6 +98,43 @@ export async function runConfiguredChecks(checks, cwd, env) {
   return { ok: true, results };
 }
 
+export async function readWindowsUserEnvVar(name, exec = defaultExec) {
+  if (process.platform !== "win32" || !name) return null;
+  try {
+    const res = await exec("reg", ["query", "HKCU\\Environment", "/v", name], {});
+    if (res.exitCode !== 0) return null;
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const match = String(res.stdout ?? "").match(
+      new RegExp(`^\\s*${escaped}\\s+REG_(?:SZ|EXPAND_SZ)\\s+(.+)$`, "im")
+    );
+    const value = match ? match[1].trim() : "";
+    return value || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function refreshOpenProjectEnvOn401({ env, exec = defaultExec } = {}) {
+  if (process.platform !== "win32" || env !== process.env) return false;
+  const currentToken = String(env.OPENPROJECT_API_TOKEN ?? "").trim();
+  const currentBaseUrl = String(env.OPENPROJECT_BASE_URL ?? "").trim().replace(/\/+$/, "");
+  if (!currentToken) return false;
+
+  const [freshToken, freshBaseUrl] = await Promise.all([
+    readWindowsUserEnvVar("OPENPROJECT_API_TOKEN", exec),
+    readWindowsUserEnvVar("OPENPROJECT_BASE_URL", exec),
+  ]);
+  const nextBaseUrl = freshBaseUrl ? freshBaseUrl.replace(/\/+$/, "") : currentBaseUrl;
+  const changed =
+    (freshToken && freshToken !== currentToken) ||
+    (nextBaseUrl && nextBaseUrl !== currentBaseUrl);
+  if (!changed || !freshToken) return false;
+
+  env.OPENPROJECT_API_TOKEN = freshToken;
+  if (nextBaseUrl) env.OPENPROJECT_BASE_URL = nextBaseUrl;
+  return true;
+}
+
 export function extractOpenProjectKey(input) {
   const text =
     typeof input === "string"

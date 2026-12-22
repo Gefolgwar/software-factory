@@ -1,3 +1,5 @@
+import { refreshOpenProjectEnvOn401 } from "./shared.mjs";
+
 function requireEnv(env) {
   const missing = ["OPENPROJECT_BASE_URL", "OPENPROJECT_API_TOKEN"].filter(
     (name) => typeof env[name] !== "string" || env[name].trim().length === 0
@@ -64,13 +66,13 @@ export function createOpenProjectClient({
     throw new Error("Valid config.openproject configuration is required.");
   }
 
-  const { baseUrl, authHeader } = requireEnv(env);
+  let { baseUrl, authHeader } = requireEnv(env);
   let cachedProject = null;
   let cachedTypes = null;
   let cachedStatuses = null;
   let cachedActivities = null;
 
-  async function request(endpoint, { method = "GET", body } = {}) {
+  async function request(endpoint, { method = "GET", body } = {}, allowRefresh = true) {
     const response = await fetchFn(`${baseUrl}${endpoint}`, {
       method,
       headers: {
@@ -80,6 +82,11 @@ export function createOpenProjectClient({
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
+
+    if (response.status === 401 && allowRefresh && (await refreshOpenProjectEnvOn401({ env }))) {
+      ({ baseUrl, authHeader } = requireEnv(env));
+      return request(endpoint, { method, body }, false);
+    }
 
     const rawText = typeof response.text === "function" ? await response.text() : "";
     let parsed = null;

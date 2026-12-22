@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { validateFactoryConfig } from "./config.mjs";
-import { defaultExec } from "./shared.mjs";
+import { defaultExec, refreshOpenProjectEnvOn401 } from "./shared.mjs";
 
 function checkHerdr(env) {
   if (env.HERDR_ENV === "1") {
@@ -62,7 +62,7 @@ async function checkConfig(cwd) {
   };
 }
 
-async function checkOpenProject(env, projectRef, fetchFn) {
+async function checkOpenProject(env, projectRef, fetchFn, exec) {
   const missing = ["OPENPROJECT_BASE_URL", "OPENPROJECT_API_TOKEN"].filter(
     (name) => typeof env[name] !== "string" || env[name].trim().length === 0
   );
@@ -77,23 +77,37 @@ async function checkOpenProject(env, projectRef, fetchFn) {
     };
   }
 
-  const baseUrl = env.OPENPROJECT_BASE_URL.trim().replace(/\/+$/, "");
-  const auth = Buffer.from(`apikey:${env.OPENPROJECT_API_TOKEN.trim()}`).toString("base64");
   const isNumeric = /^\d+$/.test(String(projectRef).trim());
-  const url = isNumeric
-    ? `${baseUrl}/api/v3/projects/${encodeURIComponent(projectRef)}`
-    : `${baseUrl}/api/v3/projects?filters=${encodeURIComponent(
-        JSON.stringify([{ name_and_identifier: { operator: "=", values: [String(projectRef).trim()] } }])
-      )}`;
+  const buildTarget = () => {
+    const baseUrl = env.OPENPROJECT_BASE_URL.trim().replace(/\/+$/, "");
+    const auth = Buffer.from(`apikey:${env.OPENPROJECT_API_TOKEN.trim()}`).toString("base64");
+    const url = isNumeric
+      ? `${baseUrl}/api/v3/projects/${encodeURIComponent(projectRef)}`
+      : `${baseUrl}/api/v3/projects?filters=${encodeURIComponent(
+          JSON.stringify([{ name_and_identifier: { operator: "=", values: [String(projectRef).trim()] } }])
+        )}`;
+    return { url, auth };
+  };
 
   try {
-    const response = await fetchFn(url, {
+    let { url, auth } = buildTarget();
+    let response = await fetchFn(url, {
       method: "GET",
       headers: {
         Authorization: `Basic ${auth}`,
         Accept: "application/json",
       },
     });
+    if (response.status === 401 && (await refreshOpenProjectEnvOn401({ env, exec }))) {
+      ({ url, auth } = buildTarget());
+      response = await fetchFn(url, {
+        method: "GET",
+        headers: {
+          Authorization: `Basic ${auth}`,
+          Accept: "application/json",
+        },
+      });
+    }
     if (!response.ok) {
       return {
         ok: false,
@@ -171,7 +185,7 @@ export async function runPreflight({
 
   const [gh, openproject, constitution, gitStatus] = await Promise.all([
     checkGh(exec, cwd, env),
-    checkOpenProject(env, projectRef, fetchFn),
+    checkOpenProject(env, projectRef, fetchFn, exec),
     checkConstitution(cwd),
     checkGitStatus(exec, cwd, env),
   ]);
