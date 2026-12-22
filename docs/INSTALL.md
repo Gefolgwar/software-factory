@@ -2,7 +2,7 @@
 
 This package is self-contained (zero npm dependencies) and bundles:
 - `bin/factory-cli.mjs` + `src/` — deterministic CLI & orchestration runtime
-- `skills/` — centralized **global** skill store (`factory`, `grilling`, `to-spec`, `to-tickets`, `tdd`, `code-review`, `architecture`, `security`, `pr`, `implement-herdr`)
+- `skills/` — centralized **global** skill store (`factory`, `herdr`, `grilling`, `to-spec`, `to-tickets`, `tdd`, `code-review`, `architecture`, `security`, `pr`)
 - `project-skills/` — centralized **project-specific** skill store (`project-skills/<project-name>/<skill-name>/SKILL.md`)
 - `deploy/` — Docker Compose for OpenProject 15 + config/constitution templates
 - `scripts/setup.ps1` — one-command Windows setup script
