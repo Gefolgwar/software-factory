@@ -3,6 +3,7 @@ import path from "node:path";
 import { createGitHubClient } from "./github.mjs";
 import { createOpenProjectClient } from "./openproject.mjs";
 import { createHerdrCoordinator } from "./herdr.mjs";
+import { createNullJournal, safeEmit } from "./journal.mjs";
 import { discoverSkills, formatSkillInstructions, selectRelevantSkills } from "./skills.mjs";
 import {
   defaultExec,
@@ -18,14 +19,17 @@ import {
   resolveTargetBranch,
 } from "./worktree.mjs";
 
-function buildImplementerPrompt(issue, targetBranch, workPath, checks, selectedSkills = [], useWorktree = true) {
+function buildImplementerPrompt(issue, targetBranch, workPath, checks, selectedSkills = [], useWorktree = true, spec = null) {
   const skillBlock = formatSkillInstructions(selectedSkills);
   return [
     `Implement Ticket #${issue.number}: ${issue.title}`,
     "",
     "Instructions:",
-    "- Follow /tdd (red -> green vertical slices) and docs/constitution.md.",
+    "- Follow the assigned TDD skill (red -> green vertical slices) and docs/constitution.md.",
     ...(skillBlock ? ["", skillBlock, ""] : []),
+    spec && (spec.body || spec.title)
+      ? `## Current Spec #${spec.number}: ${spec.title || ""}\n${spec.body || ""}\n\nIf the Spec was edited, follow the latest Spec text as authoritative over stale ticket wording.`
+      : null,
     useWorktree
       ? `- Worktree Path: \`${workPath}\`. Work strictly inside this isolated worktree directory.`
       : `- Working directory: \`${workPath}\`. Target branch: \`${targetBranch}\`.`,
@@ -33,6 +37,7 @@ function buildImplementerPrompt(issue, targetBranch, workPath, checks, selectedS
       ? `- Target branch is \`${targetBranch}\`. Before running final checks, merge the latest \`${targetBranch}\` tip into your worktree branch (\`git merge ${targetBranch}\`) so integrated changes are verified.`
       : `- Work directly on branch \`${targetBranch}\`.`,
     "- Do NOT write factory Markdown, HTML reports, or scan directories inside the repo.",
+    "- All code comments, documentation, commit messages, PR descriptions, and anything published to GitHub or OpenProject MUST be in English, regardless of the conversation language with the user.",
     `- Before finishing, ensure checks pass: test (\`${checks.test}\`), lint (\`${checks.lint}\`).`,
     "",
     issue.body || "",
@@ -57,12 +62,34 @@ export async function runFrontierExecutor({
   fetch: fetchFn = globalThis.fetch,
   exec,
   gitExec,
+  journal,
 } = {}) {
   if (!parentIssueNumber) {
     throw new Error("parentIssueNumber is required.");
   }
 
   const config = await loadConfig(cwd);
+  const project = config.openproject.project;
+  const live = journal || createNullJournal();
+  const reportedTaskStates = new Map();
+  async function emitTask(task, event) {
+    if (!live.enabled) return;
+    const key = String(task.opKey || task.issueNumber || task.id || task.title);
+    const signature = JSON.stringify({
+      state: event.state ?? null,
+      agent: event.agent ?? null,
+      detail: event.detail ?? "",
+    });
+    if (reportedTaskStates.get(key) === signature) return;
+    reportedTaskStates.set(key, signature);
+    await safeEmit(live, {
+      project,
+      mode,
+      stage: "execute",
+      task,
+      ...event,
+    });
+  }
   const useWorktree = (worktree !== undefined ? Boolean(worktree) : config.worktree) ?? true;
   const resolvedPoolOnly = poolOnly ?? config.herdr?.poolOnly ?? false;
   const resolvedWorkspaceId = workspaceId || (resolvedPoolOnly || reuseIdle ? env.HERDR_WORKSPACE_ID : undefined);
@@ -93,6 +120,7 @@ export async function runFrontierExecutor({
   });
 
   const targetBranch = branchInfo.branch;
+  const specIssue = await gh.getIssue(parentIssueNumber).catch(() => null);
   const completed = [];
   const failed = [];
   const inFlight = new Map();
@@ -108,10 +136,18 @@ export async function runFrontierExecutor({
   async function processTicket(issue) {
     const fullIssue = await gh.getIssue(issue.number);
     const openProjectKey = extractOpenProjectKey(fullIssue);
+    const task = {
+      issueNumber: issue.number,
+      title: fullIssue.title || issue.title || `Ticket #${issue.number}`,
+      url: fullIssue.html_url || issue.url || null,
+      opKey: openProjectKey,
+    };
     let wt = null;
     let pane = null;
+    let activeAgent = null;
 
     try {
+      await emitTask(task, { state: "running", detail: "Ticket picked from the ready frontier" });
       await gh.addLabels(issue.number, ["in-progress"]);
       if (openProjectKey) {
         await op.transitionWorkPackage(openProjectKey, "inProgress").catch(() => {});
@@ -130,6 +166,10 @@ export async function runFrontierExecutor({
 
       const workingDir = useWorktree ? wt.worktreePath : cwd;
 
+      await emitTask(task, {
+        state: "waiting_agent",
+        detail: "Waiting for a free Herdr pane",
+      });
       pane = await coordinator.acquireClaudePane({
         name: `sf-ticket-${issue.number}`,
         cwd: workingDir,
@@ -138,6 +178,17 @@ export async function runFrontierExecutor({
         poolOnly: resolvedPoolOnly,
         waitForIdleMs: resolvedPoolOnly ? timeoutMs : 0,
         excludePaneIds: () => [...inFlight.values()].map((entry) => entry.paneId).filter(Boolean),
+      });
+      activeAgent = {
+        paneId: pane.paneId,
+        harness: pane.agent ?? null,
+        model: null,
+        reused: Boolean(pane.reused),
+      };
+      await emitTask(task, {
+        state: "running",
+        agent: activeAgent,
+        detail: "Agent is implementing the ticket",
       });
       if (inFlight.has(issue.number)) {
         inFlight.get(issue.number).paneId = pane.paneId;
@@ -148,7 +199,7 @@ export async function runFrontierExecutor({
         defaults: ["tdd"],
         explicit: config.skills || [],
       });
-      const prompt = buildImplementerPrompt(fullIssue, targetBranch, workingDir, config.checks, selectedSkills, useWorktree);
+      const prompt = buildImplementerPrompt(fullIssue, targetBranch, workingDir, config.checks, selectedSkills, useWorktree, specIssue);
       await coordinator.sendPrompt(pane.paneId, prompt, { wait: true, timeoutMs });
       const waitRes = await coordinator.waitForCompletion(pane.paneId, { timeoutMs });
       if (!waitRes.ok) {
@@ -257,6 +308,11 @@ export async function runFrontierExecutor({
         targetBranch,
         verification: checkSummary,
       });
+      await emitTask(task, {
+        state: "done",
+        agent: activeAgent,
+        detail: `Integrated ${commitSha} into ${targetBranch}`,
+      });
     } catch (err) {
       await gh.removeLabel(issue.number, "in-progress").catch(() => {});
       await gh.addLabels(issue.number, ["ready-for-human"]).catch(() => {});
@@ -268,6 +324,11 @@ export async function runFrontierExecutor({
         issueNumber: issue.number,
         openProjectKey,
         error: err.message,
+      });
+      await emitTask(task, {
+        state: "waiting_human",
+        agent: activeAgent,
+        detail: err.message,
       });
     } finally {
       if (pane && !pane.reused) {
@@ -282,18 +343,68 @@ export async function runFrontierExecutor({
           env,
         }).catch(() => {});
       }
+      if (pane?.reused) {
+        coordinator.releasePane?.(pane.paneId);
+      }
       inFlight.delete(issue.number);
     }
+  }
+
+  async function loadFrontier() {
+    const excludeLabels = ["in-progress", "ready-for-human"];
+    if (!live.enabled) {
+      return {
+        frontier: await gh.getFrontier(parentIssueNumber, { excludeLabels }),
+        blocked: [],
+      };
+    }
+    const tree = await gh.getSpecTree(parentIssueNumber);
+    const excluded = new Set(excludeLabels);
+    return {
+      frontier: tree.frontier.filter((issue) => !issue.labels.some((label) => excluded.has(label))),
+      blocked: tree.subIssues.filter(
+        (issue) =>
+          issue.state === "open" &&
+          issue.openBlockers.length > 0 &&
+          !issue.labels.some((label) => excluded.has(label))
+      ),
+    };
   }
 
   try {
     while (true) {
       if (inFlight.size < concurrencyCap) {
-        const frontier = await gh.getFrontier(parentIssueNumber, {
-          excludeLabels: ["in-progress", "ready-for-human"],
-        });
+        const { frontier, blocked } = await loadFrontier();
+        for (const sub of blocked) {
+          await emitTask(
+            {
+              issueNumber: sub.number,
+              title: sub.title,
+              url: sub.url,
+              opKey: extractOpenProjectKey(sub),
+            },
+            {
+              state: "waiting_dependency",
+              detail: `Waiting for blocker(s): ${sub.openBlockers.map((n) => `#${n}`).join(", ")}`,
+            }
+          );
+        }
         for (const candidate of frontier) {
-          if (inFlight.size >= concurrencyCap) break;
+          if (inFlight.size >= concurrencyCap) {
+            await emitTask(
+              {
+                issueNumber: candidate.number,
+                title: candidate.title,
+                url: candidate.url,
+                opKey: extractOpenProjectKey(candidate),
+              },
+              {
+                state: "waiting_agent",
+                detail: "All Herdr panes are busy; the ticket is queued",
+              }
+            );
+            continue;
+          }
           if (inFlight.has(candidate.number) || attempted.has(candidate.number)) continue;
           attempted.add(candidate.number);
           const entry = { paneId: null, promise: null };

@@ -3,6 +3,7 @@ import path from "node:path";
 import { createGitHubClient } from "./github.mjs";
 import { createOpenProjectClient } from "./openproject.mjs";
 import { createHerdrCoordinator } from "./herdr.mjs";
+import { safeEmit } from "./journal.mjs";
 import { discoverSkills, formatSkillInstructions, selectRelevantSkills } from "./skills.mjs";
 import {
   defaultExec,
@@ -71,6 +72,7 @@ function buildFixerPrompt(finding, issueNumber, stageLabel, targetBranch, workPa
       ? `- Target branch is \`${targetBranch}\`. Merge the latest \`${targetBranch}\` tip (\`git merge ${targetBranch}\`) before running final checks.`
       : `- Work directly on branch \`${targetBranch}\`.`,
     "- Do NOT write factory Markdown, HTML reports, or scan directories inside the repo.",
+    "- All code comments, documentation, commit messages, PR descriptions, and anything published to GitHub or OpenProject MUST be in English, regardless of the conversation language with the user.",
     `- Ensure checks pass: test (\`${checks.test}\`), lint (\`${checks.lint}\`).`,
     "- Output lines starting with `ROOT_CAUSE:` and `CHANGES_MADE:` before finishing.",
     "",
@@ -117,12 +119,14 @@ export async function runFindingsEngine({
   fetch: fetchFn = globalThis.fetch,
   exec,
   gitExec,
+  journal,
 } = {}) {
   if (!parentIssueNumber) throw new Error("parentIssueNumber is required.");
   if (!targetBranch) throw new Error("targetBranch is required.");
 
   const stageLabel = mapStageToLabel(stage);
   const config = await loadConfig(cwd);
+  const project = config.openproject.project;
   const useWorktree = (worktree !== undefined ? Boolean(worktree) : config.worktree) ?? true;
   const resolvedPoolOnly = poolOnly ?? config.herdr?.poolOnly ?? false;
   const resolvedWorkspaceId = workspaceId || (resolvedPoolOnly || reuseIdle ? env.HERDR_WORKSPACE_ID : undefined);
@@ -198,6 +202,18 @@ export async function runFindingsEngine({
       if (op && rec.openProjectKey) {
         await op.transitionWorkPackage(rec.openProjectKey, "blocked");
       }
+      await safeEmit(journal, {
+        project,
+        stage,
+        task: {
+          issueNumber: rec.issueNumber,
+          title: rec.finding.title || `Finding #${rec.issueNumber}`,
+          url: rec.issueUrl,
+          opKey: rec.openProjectKey,
+        },
+        state: "waiting_human",
+        detail: `Rework cap exceeded (stage ${stagePass}/${maxStagePasses}, total ${totalPasses}/${maxTotalPasses})`,
+      });
       escalatedFindings.push({
         issueNumber: rec.issueNumber,
         openProjectKey: rec.openProjectKey,
@@ -219,7 +235,21 @@ export async function runFindingsEngine({
     for (const rec of createdRecords) {
       let wt = null;
       let pane = null;
+      let activeAgent = null;
+      const task = {
+        issueNumber: rec.issueNumber,
+        title: rec.finding.title || `Finding #${rec.issueNumber}`,
+        url: rec.issueUrl,
+        opKey: rec.openProjectKey,
+      };
       try {
+        await safeEmit(journal, {
+          project,
+          stage,
+          task,
+          state: "running",
+          detail: `Fixing ${stageLabel} finding`,
+        });
         await gh.addLabels(rec.issueNumber, ["in-progress"]);
         if (op && rec.openProjectKey) {
           await op.transitionWorkPackage(rec.openProjectKey, "inProgress").catch(() => {});
@@ -245,6 +275,20 @@ export async function runFindingsEngine({
           reuseIdle,
           poolOnly: resolvedPoolOnly,
           waitForIdleMs: resolvedPoolOnly ? timeoutMs : 0,
+        });
+        activeAgent = {
+          paneId: pane.paneId,
+          harness: pane.agent ?? null,
+          model: null,
+          reused: Boolean(pane.reused),
+        };
+        await safeEmit(journal, {
+          project,
+          stage,
+          task,
+          state: "running",
+          agent: activeAgent,
+          detail: "Fixer agent is working on the finding",
         });
 
         const selectedSkills = selectRelevantSkills(skillsCatalog, {
@@ -351,6 +395,14 @@ export async function runFindingsEngine({
           commitSha,
           fixReport: fixReportBody,
         });
+        await safeEmit(journal, {
+          project,
+          stage,
+          task,
+          state: "done",
+          agent: activeAgent,
+          detail: `Finding fixed at commit ${commitSha}`,
+        });
       } catch (err) {
         await gh.removeLabel(rec.issueNumber, "in-progress").catch(() => {});
         await gh.addLabels(rec.issueNumber, ["ready-for-human"]).catch(() => {});
@@ -364,6 +416,14 @@ export async function runFindingsEngine({
           stageLabel,
           reason: err.message,
         });
+        await safeEmit(journal, {
+          project,
+          stage,
+          task,
+          state: "waiting_human",
+          agent: activeAgent,
+          detail: err.message,
+        });
       } finally {
         if (pane && !pane.reused) {
           await coordinator.closePane(pane.paneId).catch(() => {});
@@ -376,6 +436,9 @@ export async function runFindingsEngine({
             ...(gitExec ? { exec: gitExec } : {}),
             env,
           }).catch(() => {});
+        }
+        if (pane?.reused) {
+          coordinator.releasePane?.(pane.paneId);
         }
       }
     }

@@ -6,6 +6,7 @@ This package is self-contained (zero npm dependencies) and bundles:
 - `project-skills/` — centralized **project-specific** skill store (`project-skills/<project-name>/<skill-name>/SKILL.md`)
 - `deploy/` — Docker Compose for OpenProject 15 + config/constitution templates
 - `scripts/setup.ps1` — one-command Windows setup script
+- `scripts/provision-live-link.ps1` — adds the `Factory Live` link to the OpenProject user profile
 
 ---
 
@@ -23,7 +24,7 @@ This package is self-contained (zero npm dependencies) and bundles:
 Extract or clone `software-factory`, then run from PowerShell:
 
 ```powershell
-# Basic setup: installs factory-cli globally and links ONLY /factory into ~/.claude/skills/factory
+# Basic setup: installs factory-cli globally and links ONLY /factory into ~/.claude/skills/factory and ~/.claude-five/skills/factory (when present)
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 
 # Full setup with local OpenProject in Docker (default port 18321) + project + 5-column Board + API token:
@@ -42,11 +43,14 @@ Restart your Herdr session / terminal afterwards so the new `OPENPROJECT_BASE_UR
    npm link
    ```
 2. Expose **only** the orchestrator `/factory` skill to Claude Code so worker panes and other harnesses do not load all skills into every context window:
+2. Expose **only** the orchestrator `/factory` skill to Claude Code so worker panes and other harnesses do not load all skills into every context window. Repeat for each profile you use (`~/.claude`, `~/.claude-five`):
    ```powershell
    New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.claude\skills" | Out-Null
    New-Item -ItemType Junction -Path "$env:USERPROFILE\.claude\skills\factory" -Target "<path-to-software-factory>\skills\factory"
+   New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.claude-five\skills" | Out-Null
+   New-Item -ItemType Junction -Path "$env:USERPROFILE\.claude-five\skills\factory" -Target "<path-to-software-factory>\skills\factory"
    ```
-   *(All other global skills remain inside `software-factory/skills/` and are injected by path into worker prompts only when needed.)*
+   *(All other global skills remain in the single `software-factory/skills/` store and are injected by path into worker prompts only when needed — they are read from the local `software-factory` skill store, not from a Claude Code plugin.)*
 
 ### B. Deploy OpenProject in Docker
 1. Copy `deploy/docker-compose.yml` to your OpenProject data folder (e.g. `D:\openproject\docker-compose.yml`).
@@ -65,6 +69,21 @@ Restart your Herdr session / terminal afterwards so the new `OPENPROJECT_BASE_UR
    - `OPENPROJECT_BASE_URL=http://localhost:18321`
    - `OPENPROJECT_API_TOKEN=<your-token>`
 6. Create a project (e.g. `software-factory`), enable modules (`Work package tracking`, `Time and costs`, `Boards`, `Activity`), enable types (`Feature`, `Task`, `Bug`), and create a 5-column Board matching statuses `New`, `In progress`, `In testing`, `Closed`, `On hold`.
+
+### C. Start the Live Panel and Link It in OpenProject
+1. Start one live panel for all OpenProject projects:
+   ```powershell
+   factory-cli live
+   # http://127.0.0.1:4173
+   ```
+   Use `--port`, `--host`, `--state-dir`, `--interval`, and `--no-model-detect` as needed. Keep it running in a dedicated Herdr pane or terminal.
+2. Add the link to the OpenProject user profile:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\scripts\provision-live-link.ps1 -Port 4173 -UserLogin gefolgwar
+   ```
+   The script is idempotent, removes old `Factory Live` project-overview widgets, creates a `Factory Live` user custom field, and sets its Markdown link value for the selected user. `scripts/setup.ps1 -WithOpenProject` runs it automatically.
+3. The panel reads the append-only journal in `~/.software-factory/runs/*.jsonl` (override with `FACTORY_STATE_DIR`), plus `herdr api snapshot` and the OpenProject API. If Herdr or OpenProject is temporarily unavailable, the panel keeps showing journal runs and a warning.
+4. Model names are best-effort detected from agent pane buffers. To pin one manually, add `{"<pane-id>": "<model>"}` to `~/.software-factory/agent-models.json` and restart the panel (or wait for the next refresh).
 
 ---
 

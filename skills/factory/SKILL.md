@@ -5,76 +5,66 @@ description: Autonomous spec-driven software factory orchestrator inside Herdr. 
 
 # Software Factory (`/factory`)
 
-Orchestrate the end-to-end spec-driven engineering lifecycle inside Herdr using `factory-cli` with **zero factory Markdown or report artifacts inside the target repository**.
+Run the whole spec-driven lifecycle in Herdr through `factory-cli`. The orchestrator (you) answers the Griller and executes `to-spec`/`to-tickets` directly; do not spawn a second grilling agent or a separate spec synthesizer.
 
-## Invocation Modes
+```powershell
+factory-cli run --cwd <repo> --prompt "<prompt>" [--auto] --pool-only --workspace "$HERDR_WORKSPACE_ID"
+factory-cli run --cwd <repo> --resume #<spec-issue> [--auto] --pool-only --workspace "$HERDR_WORKSPACE_ID"
+```
 
-- `/factory [prompt]` — Full pipeline from intake through verified implementation, pausing once for human approval before implementation starts.
-- `/factory --auto [prompt]` — Same pipeline, bypassing the single human approval gate (`Approve spec & tickets to start implementation?`).
-- `/factory --resume #<spec-issue>` (optionally with `--auto`) — Reconstructs state from GitHub Spec/sub-issues, OpenProject parent/child work packages, and current Git branch, resuming from the earliest incomplete phase without duplicating issues.
+- `/factory [prompt]` — starts the pipeline, pauses at the grilling questions, and later at **"Approve spec & tickets to start implementation?"**.
+- `/factory --auto [prompt]` — same pipeline, bypassing the approval gate.
+- `/factory --resume #<spec-issue>` — resume from existing GitHub/OpenProject state without duplicating issues.
 
-## Zero Factory Markdown Rule (Hard Invariant)
+## Hard Invariant — Zero Factory Markdown
+Never create or commit `.md`, `.specify/`, `.scratch/`, `jobs/`, `GLOSSARY.md`, `docs/adr/`, `docs/agents/`, `CLAUDE-SECURITY-*`, or HTML report files inside the target repository. Keep all ephemeral files in `os.tmpdir()` (Windows: `$env:TEMP`). Engineering state lives in GitHub Issues and OpenProject.
 
-- **NEVER** create, modify, or commit `.md`, `.specify/`, `.scratch/`, `jobs/`, `GLOSSARY.md`, `docs/adr/`, `docs/agents/`, `CLAUDE-SECURITY-*`, or HTML report files inside the target repository.
-- All ephemeral prompts, JSON plans, and Herdr output fallbacks must reside strictly in the OS temporary directory (`os.tmpdir()`).
-- GitHub Issues hold engineering state (Spec, `blocked_by` sub-issues, findings, Fix Reports); OpenProject holds project tracking, dependency relations, and time entries.
+## Language Policy
+- Converse with the user in the language of their latest message (Ukrainian, English, German, or any other language the user chooses).
+- Every artifact published to GitHub or OpenProject must be written exclusively in English: specs, tickets, issue/PR titles and bodies, comments, commit messages, work package text, findings, and summaries. This applies even when the conversation is in another language.
 
-## Orchestration Workflow
+## Orchestration Flow
 
-### 0. Discover Space Panes & Skill Catalog (No Context Bloat)
-Before starting work, inspect the current Herdr space pool and centralized skill store:
-- `factory-cli herdr-pool --workspace "$HERDR_WORKSPACE_ID"` — lists available non-focused agent panes (`claude`, `codex`, `gemini`, `opencode`, etc.) in the current Herdr space. The orchestrator stays in its own pane and dispatches work only across existing space panes (`--pool-only --workspace "$HERDR_WORKSPACE_ID"`), waiting when all panes are busy rather than spawning new panes.
-- `factory-cli skills-list --cwd <repo>` — returns a compact index of global skills (`skills/`) and project-specific skills (`project-skills/<project>/` and `<repo>/.agents/skills/`). Only pass the relevant `SKILL.md` paths into worker prompts (`execute`, `finding-run`, `quality-loop`, or manual `herdr-prompt`) instead of preloading all skills into every harness.
+1. **Start grilling**
+   ```powershell
+   factory-cli run --cwd <repo> --prompt "<prompt>" [--auto] --pool-only --workspace "$HERDR_WORKSPACE_ID"
+   ```
+   - `needs_classification` — ask the user to choose `feat` or `fix`, then re-run with `--mode`.
+   - `grilling_started` — a single Griller is waiting in the neighboring pane. Continue with step 2.
+   - `grilling_failed` — report the error and stop.
 
-### 1. Preflight Gate (Fail Fast)
-Run `factory-cli preflight --cwd <repo>` and inspect JSON on stdout. Halt immediately if any gate fails (`HERDR_ENV=1`, `gh auth status`, OpenProject project lookup, `.claude/factory.json`, `docs/constitution.md`, clean git tree).
+2. **Answer the Griller like the user would**
+   - Read `grilling.paneId` and `grilling.questions` from the JSON.
+   - Answer the current round:
+     `factory-cli herdr-prompt --pane <paneId> --prompt "<answers>" --wait --timeout 600000`
+   - Read the next round:
+     `factory-cli herdr-read --pane <paneId> --lines 400`
+   - Decide from the user prompt, `docs/constitution.md`, `CLAUDE.md`, and repository facts. The Griller looks up facts itself; only answer decisions. If a decision is genuinely the user's and cannot be inferred, ask the human once.
+   - Repeat until the Griller emits `FRONTIER_EMPTY` and asks the final confirmation ("did I understand you correctly / is everything settled?").
 
-### 2. Intake or Resume Reconstruction
-- **If `--resume #<spec-issue>` is present**:
-  Run `factory-cli resume-state --cwd <repo> --spec #<spec-issue>`.
-  Resume at `resumePhase` without recreating the Spec or existing sub-issues:
-  - `awaiting_approval`: ask the single approval gate unless `--auto` is set.
-  - `implement`: strip stale `in-progress` labels if needed and launch `factory-cli execute`.
-  - `quality_fix` / `quality_or_finalize`: proceed to the quality/finalization stage.
-  - `done`: report completion.
-- **Otherwise (fresh run)**:
-  Run `factory-cli classify --cwd <repo> --prompt "<prompt>"`.
-  If `ambiguous: true`, ask the user to choose `feat` or `fix` before continuing; do not guess silently.
+3. **Read the full dialog**
+   - Confirm: `Yes, everything is settled. Proceed.`
+   - Ask the Griller to write the complete dialog to a temp file (e.g. `$env:TEMP\sf-grill-<slug>.md`) and reply with the path. Read that file.
+   - If the file is missing, fall back to `factory-cli herdr-read --pane <paneId> --lines 1000`.
+   - Close the pane: `factory-cli herdr-cleanup --pane <paneId>`.
 
-### 3. Autonomous Grilling in Herdr
-Run `factory-cli grill --cwd <repo> --prompt "<prompt>" --pool-only --workspace "$HERDR_WORKSPACE_ID"` (uses idle non-focused agent panes of any harness in the current Herdr space; pass `--reuse-idle` without `--pool-only` only when fallback pane spawning is explicitly desired).
-- If `status === "needs_user_input"`, present the batched `[USER ACTION NEEDED]` items with recommended defaults to the user, collect answers, and continue until `FRONTIER_EMPTY`.
+4. **Execute `to-spec` and `to-tickets` yourself**
+   - Read `skills/to-spec/SKILL.md` and `skills/to-tickets/SKILL.md`.
+   - Synthesize the spec from the full dialog, then decompose it into vertical-slice tickets with `blockedBy` edges.
+   - Write `{ spec, tickets }` JSON to a temp file (never the repo).
+   - Validate: `factory-cli spec-check --cwd <repo> --plan-file <tmp-plan.json>`.
 
-### 4. In-Memory Spec-Kit Synthesis, Consistency Check & Publishing
-1. Synthesize `{ spec, tickets }` strictly in memory (or in a temp file under `os.tmpdir()`), grounded in `docs/constitution.md` and `CLAUDE.md` as the Constitution.
-2. Validate cross-artifact consistency (Constitution <-> Spec <-> Ticket DAG, acyclic `blockedBy`, story coverage, test criteria, Zero-Repo-MD compliance):
-   `factory-cli spec-check --cwd <repo> --plan-file <tmpdir-plan.json>`
-3. Publish Spec + native `blocked_by` sub-issues to GitHub and synced Parent + Child work packages (with `blocked` relations) to OpenProject:
-   `factory-cli publish-plan --cwd <repo> --mode <feat|fix> --plan-file <tmpdir-plan.json>`
+5. **Publish issues, sub-issues, and OpenProject tasks**
+   ```powershell
+   factory-cli run --cwd <repo> --mode <feat|fix> --plan-file <tmp-plan.json> [--auto] --pool-only --workspace "$HERDR_WORKSPACE_ID"
+   ```
+   - This creates the GitHub Spec issue, native sub-issues with `blocked_by` edges, and OpenProject parent/child work packages with `blocked` relations.
+   - `awaiting_approval` — ask **"Approve spec & tickets to start implementation?"** unless `--auto`/`--approved`, then re-run:
+     `factory-cli run --cwd <repo> --resume #<spec-issue> [--auto] --pool-only --workspace "$HERDR_WORKSPACE_ID"`
+   - `needs_plan` on resume — run `to-tickets` on the existing spec, write a temp plan, and re-run with `--plan-file`.
+   - `completed` — report the result. `quality_*` — report the findings/escalation.
 
-### 5. Single Human Approval Gate
-- Unless `--auto` was passed, pause and ask the user once:
-  **"Approve spec & tickets to start implementation?"**
-  Show the created GitHub Spec link, OpenProject parent key (`OP#<id>`), and ticket DAG summary.
-- When approved (or when `--auto` is set), label the Spec issue `approved` and proceed.
+## Pipeline Phases (handled by `factory-cli run` after the plan exists)
+Preflight -> classify -> interactive Griller (`skills/grilling/SKILL.md`) answered by the orchestrator -> orchestrator runs `skills/to-spec` + `skills/to-tickets` -> publish Spec/sub-issues + OpenProject -> approval gate -> frontier execution in idle Herdr panes (`--pool-only`, no spawning; `--reuse-idle` only as explicit fallback) -> 3-stage quality loop (Code Review, Architecture, Security Audit) -> findings via `factory-cli finding-run` (Finding -> Fix -> Report; rework cap 2/stage, 3 total) -> `factory-cli finalize` (feat PR or fix summary).
 
-### 6. Frontier Execution
-Launch the frontier executor across the available panes in the current Herdr space (reusing idle workspace panes of any harness, resetting context, using isolated temporary Git worktrees when `worktree: true` or sequential in-place execution on the target branch when `worktree: false`, and attaching only the relevant `SKILL.md` paths for each ticket):
-`factory-cli execute --cwd <repo> --parent <spec-issue> --mode <feat|fix> --slug <slug> --pool-only --workspace "$HERDR_WORKSPACE_ID"`
-
-### 7. 3-Stage Headless Quality Loop
-After all implementation tickets close, run the sequential headless quality loop across the available panes in the current Herdr space:
-`factory-cli quality-loop --cwd <repo> --parent <spec-issue> --op-parent <OP#ID> --target-branch <branch> --pool-only --workspace "$HERDR_WORKSPACE_ID"`
-
-1. **Stage 1 — Code Review**: Dual-axis Standards (`docs/constitution.md` + Fowler smell baseline) and Spec compliance against the GitHub Spec, emitting structured JSON findings.
-2. **Stage 2 — Architecture & Code Quality**: Scoped strictly to touched files/modules using `codebase-design` vocabulary (module, interface, depth, seam, adapter, leverage, locality, deletion test), emitting structured JSON findings without opening a browser or writing HTML files.
-3. **Stage 3 — Security Audit**: Diff-scoped vulnerability audit emitting structured JSON findings without writing `CLAUDE-SECURITY-*` directories or auto-patching outside the Finding -> Fix -> Report engine.
-4. Any actionable findings feed into `factory-cli finding-run` (`runFindingsEngine`) — tagged `factory:review`, `factory:architecture`, or `factory:security` — and re-verify within the rework cap (`2` per stage, `3` total across the pipeline), escalating unresolved blockers to `ready-for-human` / OpenProject `blocked`.
-
-### 8. Finalization
-Once all 3 quality stages pass, finalize delivery:
-`factory-cli finalize --cwd <repo> --mode <feat|fix> --parent <spec-issue> --op-parent <OP#ID> --target-branch <branch>`
-- `feat`: opens a `/pr`-formatted GitHub PR (`Closes #<spec-issue>`) and moves OpenProject to `inReview`.
-- `fix`: posts a Final Factory Summary comment, closes the Spec issue immediately, and moves OpenProject to `done`.
-
-For full headless execution in one call when a temp plan file is ready, `factory-cli run` executes Preflight -> Intake/Resume -> Grilling -> Spec-Check -> Publish -> Approval Gate -> Frontier Execution -> 3-Stage Quality Loop -> Finalization and emits structured JSON on stdout.
+Individual phases remain available as `factory-cli preflight|grill|spec-check|publish-plan|execute|quality-loop|finding-run|finalize`. Discover panes with `factory-cli herdr-pool` and skills with `factory-cli skills-list --cwd <repo>`.

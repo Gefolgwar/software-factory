@@ -100,10 +100,7 @@ describe("3-stage headless quality loop", () => {
           return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: args[args.indexOf("--pane") + 1] } } }), stderr: "" };
         }
         if (args[0] === "agent" && args[1] === "prompt") {
-          const instruction = args[3] || "";
-          const match = instruction.match(/at\s+(.+)$/);
-          const promptContent = match ? readFileSync(match[1].trim(), "utf8") : instruction;
-          capturedPrompts.push({ paneId: args[2], prompt: promptContent });
+          capturedPrompts.push({ paneId: args[2], prompt: args[3] || "" });
           return { exitCode: 0, stdout: JSON.stringify({ result: { status: "idle" } }), stderr: "" };
         }
         if (args[0] === "agent" && args[1] === "list") {
@@ -454,8 +451,7 @@ describe("3-stage headless quality loop", () => {
             const match = instr.match(/to ([^\s"]+)/i);
             writeFileSync(match[1], JSON.stringify({ standards: [], spec: [], summary: "Fallback clean" }), "utf8");
           } else {
-            const match = instr.match(/at ([^\s"]+)/);
-            if (match) capturedPrompts.push(readFileSync(match[1], "utf8"));
+            capturedPrompts.push(instr);
           }
           return { exitCode: 0, stdout: JSON.stringify({ result: { status: "idle" } }), stderr: "" };
         }

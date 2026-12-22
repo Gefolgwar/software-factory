@@ -5,11 +5,12 @@ description: In-memory Spec-Kit synthesis grounded in docs/constitution.md and C
 
 # Headless Spec Synthesis (`/to-spec`)
 
-Synthesize a complete specification in memory (or in `os.tmpdir()`) from the user prompt and grilling summary, ready for GitHub Issue publishing via `factory-cli publish-plan`.
+Synthesize a complete specification in memory (or in `os.tmpdir()`) from the user prompt and the **full grilling dialog** the orchestrator collected. The orchestrator runs this skill directly; do not spawn a separate spec agent.
 
 ## Rules
 
 - **Zero Repo Markdown:** NEVER write `.md`, `.specify/`, `.scratch/`, `jobs/`, `GLOSSARY.md`, or `docs/adr/` files into the target repository.
+- **English artifacts only:** write the entire spec (`title`, `problem`, `solution`, `userStories`, `testingDecisions`, and any other published text) in English, even when the conversation was in another language.
 - Ground every decision in `docs/constitution.md` and `CLAUDE.md` as the Constitution.
 - Define `title`, `problem`, `solution`, non-empty `userStories` (`US-1`, `US-2`, ...), and `testingDecisions` targeting the highest public seams (external behavior only).
 - Validate consistency via `factory-cli spec-check --cwd <repo> --plan-file <tmpdir-plan.json>`.

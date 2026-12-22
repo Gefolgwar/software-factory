@@ -213,11 +213,10 @@ describe("parallel frontier executor", () => {
       }
       if (args[0] === "agent" && args[1] === "prompt") {
         const paneId = args[2];
-        const instruction = args[3];
-        const match = instruction.match(/at ([^\s"]+)/);
-        const promptBody = match ? readFileSync(match[1], "utf8") : instruction;
+        const promptBody = args[3];
         const issueMatch = promptBody.match(/Ticket #(\d+)/);
         const issueNum = Number(issueMatch[1]);
+        assert.match(promptBody, /MUST be in English/);
         dispatchOrder.push(issueNum);
 
         activeCount += 1;
@@ -248,6 +247,13 @@ describe("parallel frontier executor", () => {
     };
 
     const mockFetch = createOpenProjectMockFetch({ transitions: opTransitions, worklogs: opWorklogs });
+    const journalEvents = [];
+    const journal = {
+      enabled: true,
+      async emit(event) {
+        journalEvents.push(event);
+      },
+    };
 
     try {
       const result = await runFrontierExecutor({
@@ -264,6 +270,7 @@ describe("parallel frontier executor", () => {
           OPENPROJECT_API_TOKEN: "secret",
         },
         fetch: mockFetch,
+        journal,
         exec: async (cmd, args, opts) => {
           if (cmd === "gh") return mockGhExec(cmd, args, opts);
           if (cmd === "herdr") return mockHerdrExec(cmd, args, opts);
@@ -286,6 +293,29 @@ describe("parallel frontier executor", () => {
       assert.equal(git(repoDir, ["rev-parse", "--abbrev-ref", "HEAD"]), "feat/demo-run");
       const lastCommit = git(repoDir, ["log", "-1", "--pretty=%s"]);
       assert.match(lastCommit, /\(#1[0-3], OP#1[0-3]\)/);
+
+      assert.ok(journalEvents.length > 0);
+      assert.ok(
+        journalEvents.some(
+          (event) =>
+            event.task?.issueNumber === 10 &&
+            event.state === "running" &&
+            event.agent?.paneId?.startsWith("w1:p")
+        ),
+        JSON.stringify(journalEvents.map((e) => [e.task, e.state, e.agent]))
+      );
+      assert.ok(
+        journalEvents.some(
+          (event) => event.task?.issueNumber === 12 && event.state === "running" && event.agent?.paneId
+        ),
+        JSON.stringify(journalEvents.map((e) => [e.task?.issueNumber, e.state, e.agent?.paneId]))
+      );
+      const doneTasks = new Set(
+        journalEvents.filter((event) => event.state === "done").map((event) => event.task?.issueNumber)
+      );
+      for (const issueNumber of [10, 11, 12, 13]) {
+        assert.ok(doneTasks.has(issueNumber), `Expected journal done event for #${issueNumber}`);
+      }
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
       rmSync(tempBase, { recursive: true, force: true });
@@ -350,17 +380,13 @@ describe("parallel frontier executor", () => {
       }
       if (args[0] === "agent" && args[1] === "prompt") {
         promptCalls.push({ pane: args[2], arg: args[3] });
-        const match = args[3].match(/at ([^\s"]+)/);
-        if (match) {
-          const body = readFileSync(match[1], "utf8");
-          if (body.includes("Ticket #21")) {
-            return { exitCode: 0, stdout: JSON.stringify({ result: { status: "blocked" } }), stderr: "" };
-          }
+        if ((args[3] || "").includes("Ticket #21")) {
+          return { exitCode: 0, stdout: JSON.stringify({ result: { status: "blocked" } }), stderr: "" };
         }
         return { exitCode: 0, stdout: JSON.stringify({ result: { status: "idle" } }), stderr: "" };
       }
       if (args[0] === "agent" && args[1] === "list") {
-        const isTicket21 = promptCalls.some((c) => c.arg.includes("sf-prompt") && issues.get(20).state === "closed");
+        const isTicket21 = promptCalls.some((c) => c.arg.includes("Ticket #21") && issues.get(20).state === "closed");
         return {
           exitCode: 0,
           stdout: JSON.stringify({
@@ -370,7 +396,7 @@ describe("parallel frontier executor", () => {
         };
       }
       if (args[0] === "agent" && args[1] === "get") {
-        const isTicket21 = promptCalls.some((c) => c.arg.includes("sf-prompt") && issues.get(20).state === "closed");
+        const isTicket21 = promptCalls.some((c) => c.arg.includes("Ticket #21") && issues.get(20).state === "closed");
         return {
           exitCode: 0,
           stdout: JSON.stringify({
@@ -454,7 +480,7 @@ describe("parallel frontier executor", () => {
     const capturedPrompts = [];
 
     const issues = new Map([
-      [1, { id: 1001, number: 1, title: "Spec: Post-merge check", state: "open", labels: [{ name: "spec" }] }],
+      [1, { id: 1001, number: 1, title: "Spec: Post-merge check", state: "open", labels: [{ name: "spec" }], body: "## Solution\nEdited spec requirement: verify unicode." }],
       [10, { id: 1010, number: 10, title: "Replace UTF-8 parser", state: "open", labels: [{ name: "ready-for-agent" }], body: "Context mentions OP#5\nOpenProject: OP#99" }],
     ]);
 
@@ -496,8 +522,7 @@ describe("parallel frontier executor", () => {
         return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: "w1:p1" } } }), stderr: "" };
       }
       if (args[0] === "agent" && args[1] === "prompt") {
-        const match = args[3].match(/at ([^\s"]+)/);
-        if (match) capturedPrompts.push(readFileSync(match[1], "utf8"));
+        capturedPrompts.push(args[3] || "");
         writeFileSync(path.join(paneWorktrees.get("w1:p1"), "parser.mjs"), "export const utf = 8;\n", "utf8");
         return { exitCode: 0, stdout: JSON.stringify({ result: { status: "idle" } }), stderr: "" };
       }
@@ -568,6 +593,8 @@ describe("parallel frontier executor", () => {
       assert.equal(result.completed[0].openProjectKey, "OP#99");
       assert.match(capturedPrompts[0], /git merge feat\/post-merge/);
       assert.match(capturedPrompts[0], /sf-exec-postmerge/);
+      assert.match(capturedPrompts[0], /Edited spec requirement: verify unicode/);
+      assert.match(capturedPrompts[0], /skills[\\/]tdd[\\/]SKILL\.md/);
       assert.ok(loggedCwds.some((c) => path.resolve(c) === path.resolve(repoDir)), "expected post-merge checks on targetBranch repoDir");
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
@@ -638,8 +665,7 @@ describe("parallel frontier executor", () => {
         return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: "w1:p1" } } }), stderr: "" };
       }
       if (args[0] === "agent" && args[1] === "prompt") {
-        const match = args[3].match(/at ([^\s"]+)/);
-        if (match) capturedPrompts.push(readFileSync(match[1], "utf8"));
+        capturedPrompts.push(args[3] || "");
         writeFileSync(path.join(repoDir, "inplace.mjs"), "export const inPlace = true;\n", "utf8");
         return { exitCode: 0, stdout: JSON.stringify({ result: { status: "idle" } }), stderr: "" };
       }

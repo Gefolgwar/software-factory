@@ -3,18 +3,16 @@ import path from "node:path";
 import { createGitHubClient } from "./github.mjs";
 import { createOpenProjectClient } from "./openproject.mjs";
 import { runPreflight } from "./preflight.mjs";
-import { runGrillingLoop } from "./grilling.mjs";
-import { createHerdrCoordinator } from "./herdr.mjs";
+import { startGrillingSession } from "./grilling.mjs";
 import { runFrontierExecutor } from "./executor.mjs";
 import { runFindingsEngine } from "./findings.mjs";
 import { runQualityLoop } from "./quality.mjs";
 import { runFinalize } from "./finalize.mjs";
+import { createNullJournal, safeEmit } from "./journal.mjs";
 import { slugify } from "./worktree.mjs";
-import { discoverSkills, formatSkillInstructions, selectRelevantSkills } from "./skills.mjs";
 import {
   defaultExec,
   extractOpenProjectKey,
-  extractJsonObject,
   loadConfig,
   QUALITY_STAGE_ORDER,
   readConstitutionDoc,
@@ -668,70 +666,6 @@ export async function reconstructResumeState({
   };
 }
 
-async function synthesizePlanInHerdr({
-  prompt,
-  mode,
-  grillSummary,
-  cwd,
-  workspaceId,
-  reuseIdle,
-  poolOnly = false,
-  timeoutMs,
-  exec,
-  env,
-  tempDir,
-  pollIntervalMs,
-}) {
-  const constitutionDoc = await readConstitutionDoc(cwd);
-  const claudeDoc = await readOptionalText(path.join(cwd, "CLAUDE.md"));
-  const skillsCatalog = await discoverSkills({ cwd }).catch(() => ({ all: [] }));
-  const synthSkills = selectRelevantSkills(skillsCatalog, { defaults: ["to-spec", "to-tickets"] });
-  const synthSkillHint = formatSkillInstructions(synthSkills);
-  const coordinator = createHerdrCoordinator({ exec, env, tempDir, pollIntervalMs });
-
-  const synthPrompt = [
-    "Synthesize a Spec-Kit specification and vertical-slice ticket DAG in strict JSON.",
-    "Do NOT write any .md, .specify/, .scratch/, jobs/, GLOSSARY.md, or docs/adr/ files into the repository.",
-    'Return ONLY JSON matching: {"spec":{"title","problem","solution","userStories":[],"testingDecisions"},"tickets":[{"id","title","body","storyRefs":[],"acceptanceCriteria":[],"blockedBy":[]}]}',
-    "",
-    `Mode: ${mode}`,
-    `User Prompt: ${prompt}`,
-    synthSkillHint,
-    grillSummary ? `Grilling Summary:\n${grillSummary}` : "",
-    constitutionDoc.content ? `${constitutionDoc.path}:\n${constitutionDoc.content}` : "",
-    claudeDoc ? `CLAUDE.md:\n${claudeDoc}` : "",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
-
-  try {
-    const pane = await coordinator.acquireClaudePane({
-      name: `sf-speckit-${Math.random().toString(36).slice(2, 6)}`,
-      cwd,
-      workspaceId,
-      reuseIdle,
-      poolOnly,
-      waitForIdleMs: poolOnly ? timeoutMs : 0,
-      direction: "right",
-    });
-    await coordinator.sendPrompt(pane.paneId, synthPrompt, { wait: true, timeoutMs });
-    const waitRes = await coordinator.waitForCompletion(pane.paneId, { timeoutMs });
-    if (!waitRes.ok) {
-      throw new Error(`Spec-Kit synthesis pane stopped with ${waitRes.reason}`);
-    }
-    const readRes = await coordinator.readOutput(pane.paneId, {
-      lines: 200,
-      fallbackIfMissing: /"spec"/,
-    });
-    return extractJsonObject(
-      readRes.text,
-      "Headless Spec-Kit synthesis did not return valid JSON { spec, tickets }."
-    );
-  } finally {
-    await coordinator.cleanup().catch(() => {});
-  }
-}
-
 function buildFinalEvidence({ spec, execution, quality, tickets = [] }) {
   const closedCount = execution?.completed?.length ?? tickets.length;
   const beforeEvidence = `Spec #${spec?.number ?? "?"} (${spec?.title ?? "feature"}) — ${closedCount} ticket(s) pending implementation and verification.`;
@@ -757,6 +691,7 @@ function buildFinalEvidence({ spec, execution, quality, tickets = [] }) {
 async function runExecuteQualityFinalize({
   cwd,
   repo,
+  project,
   mode,
   specIssue,
   opParent,
@@ -783,14 +718,28 @@ async function runExecuteQualityFinalize({
   fetchFn,
   exec,
   gitExec,
+  journal,
   runExecutor,
   runQuality,
   runFinalizer,
 }) {
+  const live = journal || createNullJournal();
+  const specRef = {
+    number: specIssue?.number ?? null,
+    title: specIssue?.title ?? null,
+    url: specIssue?.url ?? null,
+  };
+  const liveBase = { project, mode, spec: specRef, opKey: opParentKey || null };
   let execution = null;
   let targetBranch = explicitTargetBranch;
 
   if (!skipExecute) {
+    await safeEmit(live, {
+      ...liveBase,
+      stage: "execute",
+      state: "running",
+      detail: "Executing the ready ticket frontier",
+    });
     execution = await runExecutor({
       cwd,
       parentIssueNumber: specIssue.number,
@@ -809,9 +758,16 @@ async function runExecuteQualityFinalize({
       fetch: fetchFn,
       exec,
       gitExec,
+      journal: live,
     });
 
     if (!execution.ok) {
+      await safeEmit(live, {
+        ...liveBase,
+        stage: "execute",
+        state: "failed",
+        detail: `${execution.failed?.length ?? 0} ticket(s) failed and need a human`,
+      });
       return {
         ok: false,
         ...(resumed ? { resumed: true } : {}),
@@ -825,6 +781,12 @@ async function runExecuteQualityFinalize({
       };
     }
     targetBranch = execution.targetBranch;
+    await safeEmit(live, {
+      ...liveBase,
+      stage: "execute",
+      state: "done",
+      detail: `${execution.completed?.length ?? 0} ticket(s) integrated into ${targetBranch}`,
+    });
   }
 
   const resolvedTicketNumbers =
@@ -832,6 +794,12 @@ async function runExecuteQualityFinalize({
       ? ticketNumbers
       : (execution?.completed || []).map((c) => c.issueNumber).filter(Boolean);
 
+  await safeEmit(live, {
+    ...liveBase,
+    stage: "quality",
+    state: "running",
+    detail: `Quality loop starting at ${startStage}`,
+  });
   const quality = await runQuality({
     cwd,
     parentIssueNumber: specIssue.number,
@@ -850,9 +818,18 @@ async function runExecuteQualityFinalize({
     fetch: fetchFn,
     exec,
     gitExec,
+    journal: live,
   });
 
   if (!quality.ok) {
+    await safeEmit(live, {
+      ...liveBase,
+      stage: quality.failedStage || "quality",
+      state: quality.escalated ? "waiting_human" : "failed",
+      detail: quality.escalated
+        ? "Quality loop escalated to ready-for-human"
+        : "Quality loop failed",
+    });
     return {
       ok: false,
       ...(resumed ? { resumed: true } : {}),
@@ -868,7 +845,20 @@ async function runExecuteQualityFinalize({
     };
   }
 
+  await safeEmit(live, {
+    ...liveBase,
+    stage: "quality",
+    state: "done",
+    detail: `Quality loop passed with ${quality.totalPasses ?? 0} rework pass(es)`,
+  });
+
   const evidence = buildFinalEvidence({ spec: specIssue, execution, quality, tickets });
+  await safeEmit(live, {
+    ...liveBase,
+    stage: "finalize",
+    state: "running",
+    detail: mode === "feat" ? "Pushing branch and opening the pull request" : "Closing the spec and marking it done",
+  });
   const finalization = await runFinalizer({
     cwd,
     mode,
@@ -881,6 +871,17 @@ async function runExecuteQualityFinalize({
     fetch: fetchFn,
     exec,
     gitExec,
+  });
+
+  await safeEmit(live, {
+    ...liveBase,
+    stage: "done",
+    state: finalization.ok ? "done" : "failed",
+    detail: finalization.ok
+      ? mode === "feat"
+        ? `Pull request ready: ${finalization.pr?.url || "created"}`
+        : "Spec closed and OpenProject marked done"
+      : "Finalization failed",
   });
 
   return {
@@ -909,6 +910,7 @@ async function handleResumeFlow({
   gh,
   cwd,
   repo,
+  project,
   maxConcurrency,
   workspaceId,
   reuseIdle,
@@ -921,6 +923,7 @@ async function handleResumeFlow({
   fetchFn,
   exec,
   gitExec,
+  journal,
   runExecutor,
   runFindings,
   runQuality,
@@ -954,27 +957,23 @@ async function handleResumeFlow({
   });
 
   if (resumeState.resumePhase === "decompose_tickets") {
-    const resolvedPlan =
-      plan ||
-      (await synthesizePlanInHerdr({
-        prompt: resumeState.spec?.body || resumeState.spec?.title,
+    if (!plan) {
+      return {
+        ok: true,
+        resumed: true,
+        status: "needs_plan",
         mode: resolvedMode,
-        grillSummary: "",
-        cwd,
-        workspaceId,
-        reuseIdle,
-        timeoutMs,
-        exec,
-        env,
-        tempDir: tempBase,
-        pollIntervalMs,
-      }));
+        resumeState,
+        message:
+          "The Spec exists but has no sub-issues. Run the to-tickets skill on this spec, write { spec, tickets } to a temp plan file, and re-run with --plan-file.",
+      };
+    }
     const published = await publishPlan({
       cwd,
       repo,
       mode: resolvedMode,
-      spec: resolvedPlan.spec,
-      tickets: resolvedPlan.tickets,
+      spec: plan.spec,
+      tickets: plan.tickets,
       existingSpecIssue: resumeState.spec,
       existingOpParentKey: resumeState.opParentKey,
       env,
@@ -1025,6 +1024,7 @@ async function handleResumeFlow({
     return runExecuteQualityFinalize({
       cwd,
       repo,
+      project,
       mode: resolvedMode,
       specIssue: resumeState.spec,
       opParent: resumeState.opParent,
@@ -1044,6 +1044,7 @@ async function handleResumeFlow({
       fetchFn,
       exec,
       gitExec,
+      journal,
       runExecutor,
       runQuality,
       runFinalizer,
@@ -1115,6 +1116,7 @@ async function handleResumeFlow({
     return runExecuteQualityFinalize({
       cwd,
       repo,
+      project,
       mode: resolvedMode,
       specIssue: resumeState.spec,
       opParent: resumeState.opParent,
@@ -1140,6 +1142,7 @@ async function handleResumeFlow({
       fetchFn,
       exec,
       gitExec,
+      journal,
       runExecutor,
       runQuality,
       runFinalizer,
@@ -1166,7 +1169,6 @@ export async function runFactoryPipeline({
   mode: explicitMode,
   slug,
   plan,
-  initialAnswers,
   runExecutor = runFrontierExecutor,
   runFindings = runFindingsEngine,
   runQuality = runQualityLoop,
@@ -1185,17 +1187,34 @@ export async function runFactoryPipeline({
   fetch: fetchFn = globalThis.fetch,
   exec,
   gitExec,
+  journal,
 } = {}) {
   const parsed = parseFactoryArgs(args);
   const auto = explicitAuto ?? parsed.auto;
   const resumeSpecNumber = explicitResume ?? parsed.resumeSpecNumber;
   const prompt = explicitPrompt ?? parsed.prompt;
+  const live = journal || createNullJournal();
+  const config = await loadConfig(cwd).catch(() => null);
+  const project = config?.openproject?.project ?? null;
+
+  await safeEmit(live, {
+    project,
+    stage: "preflight",
+    state: "running",
+    detail: "Running preflight gates",
+  });
 
   const preflight = await runPreflight({
     cwd,
     env,
     fetch: fetchFn,
     ...(exec ? { exec } : {}),
+  });
+  await safeEmit(live, {
+    project,
+    stage: "preflight",
+    state: preflight.ok ? "done" : "failed",
+    detail: preflight.ok ? "Preflight gates passed" : "Preflight gates failed",
   });
   if (!preflight.ok) {
     return {
@@ -1206,11 +1225,16 @@ export async function runFactoryPipeline({
   }
 
   const gh = createGitHubClient({ repo, cwd, env, ...(exec ? { exec } : {}) });
-  const config = await loadConfig(cwd).catch(() => null);
   const resolvedPoolOnly = poolOnly ?? config?.herdr?.poolOnly ?? false;
   const resolvedWorkspaceId = workspaceId || (resolvedPoolOnly || reuseIdle ? env.HERDR_WORKSPACE_ID : undefined);
 
   if (resumeSpecNumber) {
+    await safeEmit(live, {
+      project,
+      stage: "resume",
+      state: "running",
+      detail: `Resuming spec #${resumeSpecNumber}`,
+    });
     return handleResumeFlow({
       resumeSpecNumber,
       auto,
@@ -1221,6 +1245,7 @@ export async function runFactoryPipeline({
       gh,
       cwd,
       repo,
+      project,
       maxConcurrency,
       workspaceId: resolvedWorkspaceId,
       reuseIdle,
@@ -1233,6 +1258,7 @@ export async function runFactoryPipeline({
       fetchFn,
       exec,
       gitExec,
+      journal: live,
       runExecutor,
       runFindings,
       runQuality,
@@ -1244,6 +1270,12 @@ export async function runFactoryPipeline({
   if (!mode) {
     const classification = await classifyPrompt({ prompt, cwd });
     if (classification.ambiguous) {
+      await safeEmit(live, {
+        project,
+        stage: "classify",
+        state: "waiting_human",
+        detail: "Prompt intent is ambiguous; a human must choose feat or fix",
+      });
       return {
         ok: true,
         status: "needs_classification",
@@ -1253,65 +1285,86 @@ export async function runFactoryPipeline({
     mode = classification.mode;
   }
 
-  const grillResult = await runGrillingLoop({
-    prompt,
-    cwd,
-    timeoutMs,
-    workspaceId: resolvedWorkspaceId,
-    reuseIdle,
-    poolOnly: resolvedPoolOnly,
-    initialAnswers,
-    exec,
-    env,
-    tempDir: tempBase,
-    pollIntervalMs,
-  });
-
-  if (!grillResult.ok) {
-    return {
-      ok: false,
-      status: "grilling_failed",
+  if (!plan) {
+    await safeEmit(live, {
+      project,
       mode,
-      grillResult,
-    };
-  }
-  if (grillResult.status === "needs_user_input") {
-    return {
-      ok: true,
-      status: "needs_user_input",
-      mode,
-      grillResult,
-    };
-  }
-
-  const resolvedPlan =
-    plan ||
-    (await synthesizePlanInHerdr({
+      stage: "grilling",
+      state: "running",
+      detail: "Starting the grilling session",
+    });
+    const grilling = await startGrillingSession({
       prompt,
-      mode,
-      grillSummary: grillResult.summary,
       cwd,
+      timeoutMs,
       workspaceId: resolvedWorkspaceId,
       reuseIdle,
       poolOnly: resolvedPoolOnly,
-      timeoutMs,
       exec,
       env,
       tempDir: tempBase,
       pollIntervalMs,
-    }));
+      journal: live,
+      project,
+      mode,
+    });
+    if (!grilling.ok) {
+      await safeEmit(live, {
+        project,
+        mode,
+        stage: "grilling",
+        state: grilling.status === "blocked" || grilling.status === "timeout" ? "waiting_human" : "failed",
+        agent: grilling.paneId
+          ? { paneId: grilling.paneId, harness: grilling.agent ?? null, model: null }
+          : null,
+        detail: grilling.error || "Grilling failed",
+      });
+      return {
+        ok: false,
+        status: "grilling_failed",
+        mode,
+        grilling,
+      };
+    }
+    await safeEmit(live, {
+      project,
+      mode,
+      stage: "grilling",
+      state: "waiting_human",
+      agent: {
+        paneId: grilling.paneId ?? null,
+        harness: grilling.agent ?? null,
+        model: null,
+        reused: Boolean(grilling.reused),
+      },
+      detail: grilling.questions || "Griller is waiting for human answers",
+    });
+    return {
+      ok: true,
+      status: "grilling_started",
+      mode,
+      grilling,
+    };
+  }
 
   const published = await publishPlan({
     cwd,
     repo,
     mode,
-    spec: resolvedPlan.spec,
-    tickets: resolvedPlan.tickets,
+    spec: plan.spec,
+    tickets: plan.tickets,
     env,
     fetch: fetchFn,
     exec,
   });
   if (!published.ok) {
+    await safeEmit(live, {
+      project,
+      mode,
+      stage: "plan",
+      state: "failed",
+      detail: published.error || "Spec-Kit consistency check failed",
+    });
     return {
       ok: false,
       status: "spec_check_failed",
@@ -1320,7 +1373,51 @@ export async function runFactoryPipeline({
     };
   }
 
+  const specRef = {
+    number: published.specIssue?.number ?? null,
+    title: published.specIssue?.title ?? null,
+    url: published.specIssue?.url ?? null,
+  };
+  await safeEmit(live, {
+    project,
+    mode,
+    stage: "plan",
+    state: "done",
+    spec: specRef,
+    opKey: published.opParent?.key ?? null,
+    detail: `Published spec and ${published.tickets?.length ?? 0} ticket(s)`,
+  });
+  for (const ticket of published.tickets || []) {
+    await safeEmit(live, {
+      project,
+      mode,
+      spec: specRef,
+      task: {
+        id: ticket.id,
+        issueNumber: ticket.issueNumber,
+        title: ticket.title,
+        url: ticket.url,
+        opKey: ticket.openProjectKey,
+        blockedBy: ticket.blockedBy || [],
+      },
+      stage: "plan",
+      state: ticket.blockedBy?.length ? "waiting_dependency" : "queued",
+      detail: ticket.blockedBy?.length
+        ? `Waiting for blocker(s): ${ticket.blockedBy.join(", ")}`
+        : "Ticket is ready in the frontier",
+    });
+  }
+
   if (!auto && !approved) {
+    await safeEmit(live, {
+      project,
+      mode,
+      stage: "awaiting_approval",
+      state: "waiting_human",
+      spec: specRef,
+      opKey: published.opParent?.key ?? null,
+      detail: APPROVAL_PROMPT,
+    });
     return {
       ok: true,
       status: "awaiting_approval",
@@ -1335,10 +1432,11 @@ export async function runFactoryPipeline({
 
   await gh.addLabels(published.specIssue.number, ["approved"]).catch(() => {});
 
-  const resolvedSlug = slug || slugify(resolvedPlan.spec?.title || prompt || `spec-${published.specIssue.number}`);
+  const resolvedSlug = slug || slugify(plan.spec?.title || prompt || `spec-${published.specIssue.number}`);
   return runExecuteQualityFinalize({
     cwd,
     repo,
+    project,
     mode,
     specIssue: published.specIssue,
     opParent: published.opParent,
@@ -1356,6 +1454,7 @@ export async function runFactoryPipeline({
     fetchFn,
     exec,
     gitExec,
+    journal: live,
     runExecutor,
     runQuality,
     runFinalizer,

@@ -1,9 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, readdirSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { runGrillingLoop } from "../src/grilling.mjs";
+import { startGrillingSession } from "../src/grilling.mjs";
 
 function createProjectFixture() {
   const dir = mkdtempSync(path.join(tmpdir(), "sf-grilling-"));
@@ -13,19 +13,20 @@ function createProjectFixture() {
   return dir;
 }
 
-function createMockHerdrEnv({ grillerTurns, expertTurns }) {
+function createMockHerdrEnv({ output, idle = true } = {}) {
   const tempBase = mkdtempSync(path.join(tmpdir(), "sf-grill-herdr-"));
   let nextPane = 10;
   const paneRole = new Map();
   const paneOutputs = new Map();
   const closedPanes = [];
   const promptsDelivered = [];
-  let grillerIdx = 0;
-  let expertIdx = 0;
+  let splitCount = 0;
+  const turnOutput = output ?? "❓ **Q1** - **Storage**: Which database?\n\n➡️ Postgres\n\n---";
 
   const exec = async (cmd, args) => {
     if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
     if (args[0] === "pane" && args[1] === "split") {
+      splitCount += 1;
       const paneId = `w1:p${nextPane++}`;
       return { exitCode: 0, stdout: JSON.stringify({ result: { pane: { pane_id: paneId } } }), stderr: "" };
     }
@@ -37,24 +38,16 @@ function createMockHerdrEnv({ grillerTurns, expertTurns }) {
     }
     if (args[0] === "agent" && args[1] === "prompt") {
       const paneId = args[2];
-      const instruction = args[3];
-      const match = instruction.match(/at ([^\s"]+)/);
-      const body = match ? readFileSync(match[1], "utf8") : instruction;
-      const role = paneRole.get(paneId) ?? paneId;
-      promptsDelivered.push({ role, paneId, body });
-
-      if (role.includes("griller")) {
-        paneOutputs.set(paneId, grillerTurns[grillerIdx++] ?? "FRONTIER_EMPTY\nShared understanding reached.");
-      } else if (role.includes("expert")) {
-        paneOutputs.set(paneId, expertTurns[expertIdx++] ?? "No open items.");
-      }
+      const body = args[3];
+      promptsDelivered.push({ paneId, role: paneRole.get(paneId), body });
+      paneOutputs.set(paneId, typeof turnOutput === "function" ? turnOutput(promptsDelivered.length) : turnOutput);
       return { exitCode: 0, stdout: JSON.stringify({ result: { status: "idle" } }), stderr: "" };
     }
     if (args[0] === "agent" && args[1] === "list") {
       const agents = [...paneRole.keys()].map((paneId) => ({
         pane_id: paneId,
-        agent: "claude",
-        agent_status: "idle",
+        agent: "opencode",
+        agent_status: idle ? "idle" : "working",
       }));
       return { exitCode: 0, stdout: JSON.stringify({ result: { agents } }), stderr: "" };
     }
@@ -62,7 +55,9 @@ function createMockHerdrEnv({ grillerTurns, expertTurns }) {
       const paneId = args[2];
       return {
         exitCode: 0,
-        stdout: JSON.stringify({ result: { agent: { pane_id: paneId, agent: "claude", agent_status: "idle" } } }),
+        stdout: JSON.stringify({
+          result: { agent: { pane_id: paneId, agent: "opencode", agent_status: idle ? "idle" : "working" } },
+        }),
         stderr: "",
       };
     }
@@ -78,51 +73,39 @@ function createMockHerdrEnv({ grillerTurns, expertTurns }) {
     throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
   };
 
-  return { exec, tempBase, closedPanes, promptsDelivered };
+  return { exec, tempBase, closedPanes, promptsDelivered, splitCount: () => splitCount };
 }
 
-describe("grilling loop", () => {
-  it("routes technical questions from Griller to Codebase Expert, escalates batched [USER ACTION NEEDED] items to human, stops on empty frontier, and cleans up panes", async () => {
+describe("grilling session", () => {
+  it("starts one Griller in a neighboring pane, asks the orchestrator, and leaves the pane open for answers", async () => {
     const repoDir = createProjectFixture();
-    const humanRounds = [];
-    const mock = createMockHerdrEnv({
-      grillerTurns: [
-        "Q1: Which module format does the repo use?\nQ2: Should /factory allow overriding branch names?",
-        "FRONTIER_EMPTY\nSummary: ESM confirmed by repo; branch overrides disabled by user.",
-      ],
-      expertTurns: [
-        "ANSWER Q1: Repo uses zero-dependency Node.js ESM per docs/contribution.md.\n[USER ACTION NEEDED] Q2 - Allow branch name overrides?\nRecommendation: No, enforce feat/<slug>.",
-      ],
-    });
+    const mock = createMockHerdrEnv();
 
     try {
-      const result = await runGrillingLoop({
+      const result = await startGrillingSession({
         prompt: "Add factory orchestrator",
         cwd: repoDir,
         exec: mock.exec,
         tempDir: mock.tempBase,
         pollIntervalMs: 1,
-        onUserActionNeeded: async (items) => {
-          humanRounds.push(items);
-          return "Q2: Yes, enforce feat/<slug>.";
-        },
       });
 
       assert.equal(result.ok, true);
-      assert.equal(result.rounds, 1);
-      assert.equal(humanRounds.length, 1);
-      assert.match(humanRounds[0][0], /Allow branch name overrides/);
-      assert.match(result.summary, /ESM confirmed/);
+      assert.equal(result.status, "questioning");
+      assert.equal(result.paneId, "w1:p10");
+      assert.match(result.questions, /Which database/);
+      assert.match(result.answerCommand, /herdr-prompt --pane w1:p10/);
+      assert.equal(mock.splitCount(), 1, "expected exactly one Griller pane");
+      assert.equal(mock.promptsDelivered.length, 1, "expected one initial Griller prompt, no Expert prompt");
+      assert.equal(mock.closedPanes.length, 0, "grilling pane must stay open for orchestrator answers");
 
-      // Grounding check: both contribution.md and CLAUDE.md injected into initial prompts
-      const grillerPrompt = mock.promptsDelivered.find((p) => p.role.includes("griller"));
-      const expertPrompt = mock.promptsDelivered.find((p) => p.role.includes("expert"));
+      const grillerPrompt = mock.promptsDelivered[0];
+      assert.match(grillerPrompt.body, /Add factory orchestrator/);
       assert.match(grillerPrompt.body, /Use ESM/);
       assert.match(grillerPrompt.body, /Simplicity first/);
-      assert.match(expertPrompt.body, /Use ESM/);
-
-      // Cleanup check: both panes closed, no files written inside repoDir
-      assert.equal(mock.closedPanes.length, 2);
+      assert.match(grillerPrompt.body, /skills[\\/]grilling[\\/]SKILL\.md/);
+      assert.match(grillerPrompt.body, /FRONTIER_EMPTY/);
+      assert.doesNotMatch(grillerPrompt.body, /Codebase Expert/);
       assert.deepEqual(readdirSync(repoDir).sort(), ["CLAUDE.md", "docs"]);
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
@@ -130,16 +113,16 @@ describe("grilling loop", () => {
     }
   });
 
-  it("pauses with needsUserInput when [USER ACTION NEEDED] items exist and no interactive responder is provided", async () => {
+  it("reports confirmation status when the Griller reaches FRONTIER_EMPTY and asks for final confirmation", async () => {
     const repoDir = createProjectFixture();
     const mock = createMockHerdrEnv({
-      grillerTurns: ["Q1: Which pricing tier should be default?"],
-      expertTurns: ["[USER ACTION NEEDED] Q1 - Default pricing tier?\nRecommendation: Free tier."],
+      output:
+        "FRONTIER_EMPTY\n\nSynthesis: Use Postgres.\n\n❓ **Final check** - **Did I understand you correctly?**: Is everything settled?\n\n➡️ Yes, proceed.",
     });
 
     try {
-      const result = await runGrillingLoop({
-        prompt: "Add billing settings",
+      const result = await startGrillingSession({
+        prompt: "Add storage",
         cwd: repoDir,
         exec: mock.exec,
         tempDir: mock.tempBase,
@@ -147,47 +130,50 @@ describe("grilling loop", () => {
       });
 
       assert.equal(result.ok, true);
-      assert.equal(result.status, "needs_user_input");
-      assert.equal(result.userActionNeeded.length, 1);
-      assert.match(result.userActionNeeded[0], /Default pricing tier/);
-      assert.equal(mock.closedPanes.length, 2);
+      assert.equal(result.status, "confirmation");
+      assert.match(result.questions, /Did I understand you correctly/);
+      assert.equal(mock.closedPanes.length, 0);
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
       rmSync(mock.tempBase, { recursive: true, force: true });
     }
   });
 
-  it("continues multi-round grilling via initialAnswers when resuming after needs_user_input", async () => {
+  it("closes a newly spawned pane and reports timeout when the Griller never becomes idle", async () => {
     const repoDir = createProjectFixture();
-    const mock = createMockHerdrEnv({
-      grillerTurns: [
-        "Q1: Default pricing tier?",
-        "FRONTIER_EMPTY\nSummary: Pro tier confirmed.",
-      ],
-      expertTurns: [
-        "[USER ACTION NEEDED] Q1 - Default pricing tier?\nRecommendation: Free tier.",
-      ],
-    });
+    const mock = createMockHerdrEnv({ idle: false });
 
     try {
-      const result = await runGrillingLoop({
-        prompt: "Add billing settings",
+      const result = await startGrillingSession({
+        prompt: "Add storage",
         cwd: repoDir,
-        initialAnswers: "Q1: Use Pro tier.",
         exec: mock.exec,
         tempDir: mock.tempBase,
         pollIntervalMs: 1,
+        timeoutMs: 5,
       });
 
-      assert.equal(result.ok, true);
-      assert.equal(result.status, "completed");
-      assert.match(result.summary, /Pro tier confirmed/);
-      const grillerPrompts = mock.promptsDelivered.filter((p) => p.role.includes("griller"));
-      assert.equal(grillerPrompts.length, 2);
-      assert.match(grillerPrompts[1].body, /Q1: Use Pro tier\./);
+      assert.equal(result.ok, false);
+      assert.equal(result.status, "timeout");
+      assert.deepEqual(mock.closedPanes, ["w1:p10"]);
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
       rmSync(mock.tempBase, { recursive: true, force: true });
     }
+  });
+
+  it("rejects an empty prompt without touching Herdr", async () => {
+    let called = false;
+    const result = await startGrillingSession({
+      prompt: "   ",
+      exec: async () => {
+        called = true;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.status, "invalid_prompt");
+    assert.equal(called, false);
   });
 });

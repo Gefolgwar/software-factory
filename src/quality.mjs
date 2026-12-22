@@ -3,6 +3,7 @@ import path from "node:path";
 import { createGitHubClient } from "./github.mjs";
 import { createHerdrCoordinator } from "./herdr.mjs";
 import { runFindingsEngine } from "./findings.mjs";
+import { safeEmit } from "./journal.mjs";
 import { discoverSkills, formatSkillInstructions, selectRelevantSkills } from "./skills.mjs";
 import {
   defaultExec,
@@ -182,6 +183,7 @@ function buildStagePrompt(stage, { spec, constitutionDoc, claudeDoc, scope, sele
     "CRITICAL GUARDRAILS:",
     "- Do NOT edit files, auto-patch, or run git commit. Report findings only as structured JSON.",
     "- Do NOT create any Markdown, HTML, .scratch/, jobs/, GLOSSARY.md, docs/adr/, or CLAUDE-SECURITY-* artifacts in the repo.",
+    "- Write every finding title, description, recommendation, and summary in English; they are published to GitHub and OpenProject.",
     "- Do NOT open a browser.",
     ...(skillBlock ? ["", skillBlock] : []),
   ].join("\n");
@@ -256,6 +258,8 @@ async function runAuditStageInPane({
   poolOnly,
   timeoutMs,
   coordinator,
+  journal,
+  project,
 }) {
   const pane = await coordinator.acquireClaudePane({
     name: `sf-qual-${stage}-${Math.random().toString(36).slice(2, 6)}`,
@@ -265,6 +269,19 @@ async function runAuditStageInPane({
     poolOnly,
     waitForIdleMs: poolOnly ? timeoutMs : 0,
     direction: "right",
+  });
+  const agent = {
+    paneId: pane.paneId,
+    harness: pane.agent ?? null,
+    model: null,
+    reused: Boolean(pane.reused),
+  };
+  await safeEmit(journal, {
+    project,
+    stage,
+    state: "running",
+    agent,
+    detail: `Auditor pane assigned for ${stage}`,
   });
 
   try {
@@ -278,13 +295,35 @@ async function runAuditStageInPane({
       lines: 200,
       fallbackIfMissing: STAGE_JSON_MARKER[stage] || /"findings"\s*:/,
     });
+    const parsed = parseQualityFindings(stage, readRes.text);
+    await safeEmit(journal, {
+      project,
+      stage,
+      state: parsed.findings.length > 0 ? "running" : "done",
+      agent,
+      detail:
+        parsed.findings.length > 0
+          ? `${parsed.findings.length} finding(s) reported; starting findings engine`
+          : `${stage} audit passed with no findings`,
+    });
     return {
       paneId: pane.paneId,
-      ...parseQualityFindings(stage, readRes.text),
+      ...parsed,
     };
+  } catch (err) {
+    await safeEmit(journal, {
+      project,
+      stage,
+      state: "waiting_human",
+      agent,
+      detail: err.message,
+    });
+    throw err;
   } finally {
     if (!pane.reused) {
       await coordinator.closePane(pane.paneId).catch(() => {});
+    } else {
+      coordinator.releasePane?.(pane.paneId);
     }
   }
 }
@@ -311,6 +350,7 @@ export async function runQualityLoop({
   exec,
   gitExec = defaultExec,
   findingsRunner = runFindingsEngine,
+  journal,
 } = {}) {
   if (!parentIssueNumber) throw new Error("parentIssueNumber is required.");
   if (!targetBranch) throw new Error("targetBranch is required.");
@@ -321,6 +361,7 @@ export async function runQualityLoop({
   }
 
   const config = await loadConfig(cwd);
+  const project = config.openproject.project;
   const resolvedPoolOnly = poolOnly ?? config.herdr?.poolOnly ?? false;
   const resolvedWorkspaceId = workspaceId || (resolvedPoolOnly || reuseIdle ? env.HERDR_WORKSPACE_ID : undefined);
   const skillsCatalog = await discoverSkills({
@@ -357,6 +398,12 @@ export async function runQualityLoop({
       const stageFindingsResolved = [];
 
       while (true) {
+        await safeEmit(journal, {
+          project,
+          stage,
+          state: "running",
+          detail: `Quality stage ${stage} (pass ${stagePass + 1})`,
+        });
         const scope = await collectChangeScope({
           cwd,
           baseBranch: resolvedBase,
@@ -384,6 +431,8 @@ export async function runQualityLoop({
           poolOnly: resolvedPoolOnly,
           timeoutMs,
           coordinator,
+          journal,
+          project,
         });
 
         if (audit.findings.length === 0) {
@@ -393,6 +442,12 @@ export async function runQualityLoop({
             passes: stagePass,
             resolved: stageFindingsResolved,
             summary: audit.summary,
+          });
+          await safeEmit(journal, {
+            project,
+            stage,
+            state: "done",
+            detail: `${stage} audit passed after ${stagePass} rework pass(es)`,
           });
           break;
         }
@@ -422,6 +477,7 @@ export async function runQualityLoop({
           fetch: fetchFn,
           exec,
           gitExec,
+          journal,
         });
 
         stageFindingsResolved.push(...(engineRes.resolved || []));
@@ -434,6 +490,12 @@ export async function runQualityLoop({
             passes: stagePass,
             resolved: stageFindingsResolved,
             escalatedFindings: engineRes.escalatedFindings || [],
+          });
+          await safeEmit(journal, {
+            project,
+            stage,
+            state: "waiting_human",
+            detail: `Rework cap exceeded at ${stage}; escalated to ready-for-human`,
           });
           return {
             ok: false,

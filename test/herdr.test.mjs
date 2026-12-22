@@ -89,11 +89,10 @@ describe("herdr coordinator", () => {
     assert.equal(status.status, "working");
   });
 
-  it("spawns sibling claude pane with --no-focus and --cwd, delivers slash/multiline prompt via temp file, and cleans up pane and temp file", async () => {
+  it("spawns sibling claude pane with --no-focus and --cwd, delivers slash/multiline prompt directly, and cleans up pane", async () => {
     const tempBase = mkdtempSync(path.join(tmpdir(), "sf-herdr-test-"));
     const calls = [];
     let observedPromptText = null;
-    let capturedPromptPath = null;
 
     const mockExec = async (cmd, args, opts) => {
       calls.push({ cmd, args, env: opts?.env });
@@ -114,12 +113,7 @@ describe("herdr coordinator", () => {
         };
       }
       if (cmd === "herdr" && args[0] === "agent" && args[1] === "prompt") {
-        const promptArg = args[3];
-        const match = promptArg.match(/at ([^\s"]+)/);
-        if (match) {
-          capturedPromptPath = match[1];
-          observedPromptText = readFileSync(capturedPromptPath, "utf8");
-        }
+        observedPromptText = args[3];
         return {
           exitCode: 0,
           stdout: JSON.stringify({ result: { status: "idle" } }),
@@ -151,10 +145,12 @@ describe("herdr coordinator", () => {
       const rawPrompt = "/grilling\nLine 2 with \"quotes\" and 'single' and $VARS";
       await coordinator.sendPrompt("w1:p9", rawPrompt, { wait: true, timeoutMs: 5000 });
 
-      assert.ok(capturedPromptPath, "expected temp file path in dispatched prompt");
-      assert.ok(capturedPromptPath.startsWith(tempBase));
       assert.equal(observedPromptText, rawPrompt);
-      assert.equal(existsSync(capturedPromptPath), false, "temp prompt file should be cleaned up after dispatch");
+      assert.equal(
+        calls.some((c) => c.args.some((a) => String(a).includes("sf-prompt"))),
+        false,
+        "prompt must be sent directly without a temp file"
+      );
       assert.equal(
         calls.some((c) => c.args.includes("send-keys")),
         false,
@@ -282,6 +278,54 @@ describe("herdr coordinator", () => {
     }
   });
 
+  it("claims distinct idle panes for concurrent acquisitions and allows reuse after releasePane", async () => {
+    const tempBase = mkdtempSync(path.join(tmpdir(), "sf-herdr-concurrent-"));
+    const mockExec = async (cmd, args) => {
+      if (cmd === "herdr" && args[0] === "pane" && args[1] === "list") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            result: {
+              panes: [
+                { pane_id: "w8:p1", workspace_id: "w8", agent: "claude", agent_status: "idle", focused: false, cwd: "/repo" },
+                { pane_id: "w8:p2", workspace_id: "w8", agent: "claude", agent_status: "idle", focused: false, cwd: "/repo" },
+              ],
+            },
+          }),
+          stderr: "",
+        };
+      }
+      if (cmd === "herdr" && args[0] === "agent" && args[1] === "prompt") {
+        return { exitCode: 0, stdout: JSON.stringify({ result: { status: "idle" } }), stderr: "" };
+      }
+      throw new Error(`Unexpected command: ${cmd} ${args.join(" ")}`);
+    };
+
+    try {
+      const coordinator = createHerdrCoordinator({ exec: mockExec, tempDir: tempBase });
+      const [first, second] = await Promise.all([
+        coordinator.acquireClaudePane({ cwd: "/repo", workspaceId: "w8", poolOnly: true }),
+        coordinator.acquireClaudePane({ cwd: "/repo", workspaceId: "w8", poolOnly: true }),
+      ]);
+      assert.notEqual(first.paneId, second.paneId);
+      assert.deepEqual([first.paneId, second.paneId].sort(), ["w8:p1", "w8:p2"]);
+
+      await assert.rejects(
+        () => coordinator.acquireClaudePane({ cwd: "/repo", workspaceId: "w8", poolOnly: true }),
+        /poolOnly mode does not spawn new panes/
+      );
+
+      coordinator.releasePane(first.paneId);
+      const reacquired = await coordinator.acquireClaudePane({ cwd: "/repo", workspaceId: "w8", poolOnly: true });
+      assert.equal(reacquired.paneId, first.paneId);
+
+      await coordinator.sendPrompt(first.paneId, "hello after release");
+      coordinator.releasePane(first.paneId);
+    } finally {
+      rmSync(tempBase, { recursive: true, force: true });
+    }
+  });
+
   it("creates tempDir lazily when missing, matches cwd on reuseIdle (or locks worktree path), and ignores idle panes with mismatched cwd", async () => {
     const tempParent = mkdtempSync(path.join(tmpdir(), "sf-herdr-mkdir-"));
     const nestedTemp = path.join(tempParent, "nested", "prompts");
@@ -326,9 +370,8 @@ describe("herdr coordinator", () => {
 
     try {
       const coordinator = createHerdrCoordinator({ exec: mockExec, tempDir: nestedTemp });
-      // sendPrompt into non-existent nestedTemp must succeed without ENOENT
+      // sendPrompt delivers directly without touching tempDir
       await coordinator.sendPrompt("w3:match", "hello world");
-      assert.equal(existsSync(nestedTemp), true);
 
       // readOutput fallback into non-existent nestedTemp subdirectory must succeed
       const nestedFallback = path.join(tempParent, "nested2", "out");

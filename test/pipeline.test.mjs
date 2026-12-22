@@ -911,6 +911,99 @@ describe("factory pipeline", () => {
       }
     });
 
+    it("starts a single Griller session and returns grilling_started when no plan is supplied", async () => {
+      const dir = setupPipelineRepo();
+      const tempBase = mkdtempSync(path.join(tmpdir(), "sf-pipe-grill-"));
+      const prompts = [];
+      const closed = [];
+
+      const mockExec = async (cmd, args) => {
+        if (cmd === "gh" && args[0] === "auth" && args[1] === "status") {
+          return { exitCode: 0, stdout: "Logged in", stderr: "" };
+        }
+        if (cmd === "git" && args[0] === "status") {
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        if (cmd === "herdr") {
+          if (args[0] === "pane" && args[1] === "split") {
+            return { exitCode: 0, stdout: JSON.stringify({ result: { pane: { pane_id: "w1:p21" } } }), stderr: "" };
+          }
+          if (args[0] === "agent" && args[1] === "start") {
+            return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: "w1:p21" } } }), stderr: "" };
+          }
+          if (args[0] === "agent" && args[1] === "prompt") {
+            prompts.push(args[3] || "");
+            return { exitCode: 0, stdout: JSON.stringify({ result: { status: "idle" } }), stderr: "" };
+          }
+          if (args[0] === "agent" && args[1] === "list") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ result: { agents: [{ pane_id: "w1:p21", agent: "claude", agent_status: "idle" }] } }),
+              stderr: "",
+            };
+          }
+          if (args[0] === "agent" && args[1] === "get") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ result: { agent: { pane_id: args[2], agent: "claude", agent_status: "idle" } } }),
+              stderr: "",
+            };
+          }
+          if (args[0] === "agent" && args[1] === "read") {
+            return { exitCode: 0, stdout: "❓ **Q1** - **Auth**: Which provider?\n\n➡️ OAuth2", stderr: "" };
+          }
+          if (args[0] === "pane" && args[1] === "close") {
+            closed.push(args[2]);
+            return { exitCode: 0, stdout: JSON.stringify({ result: { closed: true } }), stderr: "" };
+          }
+        }
+        throw new Error(`Unexpected exec: ${cmd} ${args.join(" ")}`);
+      };
+
+      const mockFetch = async (url) => {
+        if (url.includes("/api/v3/projects?filters=")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ _embedded: { elements: [{ id: 7, identifier: "software-factory" }] } }),
+          };
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      };
+
+      try {
+        const res = await runFactoryPipeline({
+          cwd: dir,
+          repo: "Gefolgwar/software-factory",
+          args: "Implement OAuth2 login flow and session middleware",
+          tempBase,
+          pollIntervalMs: 1,
+          env: {
+            ...process.env,
+            HERDR_ENV: "1",
+            OPENPROJECT_BASE_URL: "https://openproject.example.com",
+            OPENPROJECT_API_TOKEN: "secret",
+          },
+          exec: mockExec,
+          fetch: mockFetch,
+        });
+
+        assert.equal(res.ok, true);
+        assert.equal(res.status, "grilling_started");
+        assert.equal(res.mode, "feat");
+        assert.equal(res.grilling.paneId, "w1:p21");
+        assert.equal(res.grilling.status, "questioning");
+        assert.match(res.grilling.questions, /Which provider/);
+        assert.equal(prompts.length, 1, "only the initial Griller prompt should be sent");
+        assert.doesNotMatch(prompts[0], /Codebase Expert/);
+        assert.equal(closed.length, 0, "grilling pane must stay open for orchestrator answers");
+        assert.deepEqual(readdirSync(dir).sort(), [".claude", ".git", "docs", "index.mjs"]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(tempBase, { recursive: true, force: true });
+      }
+    });
+
     it("resumes via --resume #<spec-issue> at the open frontier without creating duplicate Spec or ticket issues", async () => {
       const dir = setupPipelineRepo();
       const createdPosts = [];
@@ -1267,7 +1360,25 @@ describe("factory pipeline", () => {
         let capturedQualOpts = null;
         let capturedFinOpts = null;
 
-        // 1. Resume when Spec #600 has 0 sub-issues -> decompose_tickets, pauses at approval
+        // 1a. Resume when Spec #600 has 0 sub-issues and no plan was supplied -> needs_plan
+        const needsPlan = await runFactoryPipeline({
+          cwd: dir,
+          repo: "Gefolgwar/software-factory",
+          args: "--resume #600",
+          env: {
+            ...process.env,
+            HERDR_ENV: "1",
+            OPENPROJECT_BASE_URL: "https://openproject.example.com",
+            OPENPROJECT_API_TOKEN: "secret",
+          },
+          exec: mockExec,
+          fetch: mockFetch,
+        });
+        assert.equal(needsPlan.ok, true);
+        assert.equal(needsPlan.status, "needs_plan");
+        assert.equal(createdSubIssues.length, 0);
+
+        // 1b. Resume when Spec #600 has 0 sub-issues -> decompose_tickets, pauses at approval
         const decomposedPaused = await runFactoryPipeline({
           cwd: dir,
           repo: "Gefolgwar/software-factory",

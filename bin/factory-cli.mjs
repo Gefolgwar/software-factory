@@ -9,7 +9,7 @@ import { createGitHubClient } from "../src/github.mjs";
 import { createOpenProjectClient } from "../src/openproject.mjs";
 import { runPreflight } from "../src/preflight.mjs";
 import { createHerdrCoordinator } from "../src/herdr.mjs";
-import { runGrillingLoop } from "../src/grilling.mjs";
+import { startGrillingSession } from "../src/grilling.mjs";
 import {
   cleanupTicketWorktree,
   createTicketWorktree,
@@ -20,6 +20,8 @@ import { runFrontierExecutor } from "../src/executor.mjs";
 import { runFindingsEngine } from "../src/findings.mjs";
 import { runQualityLoop } from "../src/quality.mjs";
 import { runFinalize } from "../src/finalize.mjs";
+import { createNullJournal, createRunJournal, safeEmit } from "../src/journal.mjs";
+import { startLiveServer } from "../src/live.mjs";
 import { loadConfig } from "../src/shared.mjs";
 import { discoverSkills, formatSkillCatalog, selectRelevantSkills } from "../src/skills.mjs";
 import {
@@ -52,6 +54,15 @@ async function resolveOptionalFileText(inlineArg, fileArg) {
 
 function parseIntOpt(value) {
   return value ? Number.parseInt(value, 10) : undefined;
+}
+
+function createCliJournal(deps, base = {}) {
+  if (deps?.journal) return deps.journal;
+  if (!deps?.enableJournal) return createNullJournal();
+  return createRunJournal({
+    base,
+    env: deps?.env || process.env,
+  });
 }
 
 async function handlePreflight(rest, deps) {
@@ -360,27 +371,30 @@ async function handleGrill(rest, deps) {
       cwd: { type: "string" },
       prompt: { type: "string" },
       "prompt-file": { type: "string" },
-      answers: { type: "string" },
-      "answers-file": { type: "string" },
-      "max-rounds": { type: "string" },
       timeout: { type: "string" },
       workspace: { type: "string" },
       "reuse-idle": { type: "boolean" },
       "pool-only": { type: "boolean" },
+      direction: { type: "string" },
+      lines: { type: "string" },
     },
     strict: true,
   });
   const promptText = await resolveOptionalFileText(values.prompt, values["prompt-file"]);
-  const initialAnswers = await resolveOptionalFileText(values.answers, values["answers-file"]);
-  const result = await runGrillingLoop({
+  const cwd = values.cwd || process.cwd();
+  const journal = createCliJournal(deps, { cwd });
+  const config = await loadConfig(cwd).catch(() => null);
+  const result = await startGrillingSession({
     prompt: promptText,
-    cwd: values.cwd || process.cwd(),
-    maxRounds: parseIntOpt(values["max-rounds"]),
+    cwd,
     timeoutMs: parseIntOpt(values.timeout),
     workspaceId: values.workspace,
     reuseIdle: Boolean(values["reuse-idle"]),
     ...(values["pool-only"] !== undefined ? { poolOnly: Boolean(values["pool-only"]) } : {}),
-    ...(initialAnswers ? { initialAnswers } : {}),
+    direction: values.direction || "right",
+    lines: parseIntOpt(values.lines),
+    journal,
+    project: config?.openproject?.project ?? null,
     ...deps,
   });
   return { exitCode: result.ok ? 0 : 1, payload: result };
@@ -512,6 +526,11 @@ async function handleExecute(rest, deps) {
     ...(values["no-worktree"] ? { worktree: false } : {}),
     timeoutMs: parseIntOpt(values.timeout),
     ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
+    journal: createCliJournal(deps, {
+      cwd: values.cwd || process.cwd(),
+      repo: values.repo || null,
+      mode: values.mode || "feat",
+    }),
     ...deps,
   });
   return { exitCode: result.ok ? 0 : 1, payload: result };
@@ -559,6 +578,10 @@ async function handleFindingRun(rest, deps) {
     ...(values["no-worktree"] ? { worktree: false } : {}),
     timeoutMs: parseIntOpt(values.timeout),
     ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
+    journal: createCliJournal(deps, {
+      cwd: values.cwd || process.cwd(),
+      repo: values.repo || null,
+    }),
     ...deps,
   });
   return { exitCode: result.ok ? 0 : 1, payload: result };
@@ -600,6 +623,10 @@ async function handleQualityLoop(rest, deps) {
     ...(values["pool-only"] !== undefined ? { poolOnly: Boolean(values["pool-only"]) } : {}),
     timeoutMs: parseIntOpt(values.timeout),
     ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
+    journal: createCliJournal(deps, {
+      cwd: values.cwd || process.cwd(),
+      repo: values.repo || null,
+    }),
     ...deps,
   });
   return { exitCode: result.ok ? 0 : 1, payload: result };
@@ -639,6 +666,11 @@ async function handleFinalize(rest, deps) {
       ...(values.door ? { door: values.door } : {}),
       ...(values["blast-radius"] ? { blastRadius: values["blast-radius"] } : {}),
     },
+    journal: createCliJournal(deps, {
+      cwd: values.cwd || process.cwd(),
+      repo: values.repo || null,
+      mode: values.mode,
+    }),
     ...deps,
   });
   return { exitCode: result.ok ? 0 : 1, payload: result };
@@ -688,14 +720,53 @@ async function handlePublishPlan(rest, deps) {
     return { exitCode: 1, payload: { ok: false, error: "Missing required --plan-file option." } };
   }
   const plan = JSON.parse(await readFile(values["plan-file"], "utf8"));
+  const cwd = values.cwd || process.cwd();
+  const journal = createCliJournal(deps, { cwd, repo: values.repo || null });
   const result = await publishPlan({
-    cwd: values.cwd || process.cwd(),
+    cwd,
     repo: values.repo,
     mode: values.mode || "feat",
     spec: plan.spec,
     tickets: plan.tickets,
     ...deps,
   });
+  if (result.ok && journal.enabled) {
+    const config = await loadConfig(cwd).catch(() => null);
+    const specRef = {
+      number: result.specIssue?.number ?? null,
+      title: result.specIssue?.title ?? null,
+      url: result.specIssue?.url ?? null,
+    };
+    await safeEmit(journal, {
+      project: config?.openproject?.project ?? null,
+      mode: values.mode || "feat",
+      stage: "plan",
+      state: "done",
+      spec: specRef,
+      opKey: result.opParent?.key ?? null,
+      detail: `Published spec and ${result.tickets?.length ?? 0} ticket(s)`,
+    });
+    for (const ticket of result.tickets || []) {
+      await safeEmit(journal, {
+        project: config?.openproject?.project ?? null,
+        mode: values.mode || "feat",
+        spec: specRef,
+        task: {
+          id: ticket.id,
+          issueNumber: ticket.issueNumber,
+          title: ticket.title,
+          url: ticket.url,
+          opKey: ticket.openProjectKey,
+          blockedBy: ticket.blockedBy || [],
+        },
+        stage: "plan",
+        state: ticket.blockedBy?.length ? "waiting_dependency" : "queued",
+        detail: ticket.blockedBy?.length
+          ? `Waiting for blocker(s): ${ticket.blockedBy.join(", ")}`
+          : "Ticket is ready in the frontier",
+      });
+    }
+  }
   return { exitCode: result.ok ? 0 : 1, payload: result };
 }
 
@@ -756,14 +827,15 @@ async function handleSkillsList(rest) {
     }
   }
   const catalog = await discoverSkills({ cwd, projectName });
+  const skills = catalog.all;
   const matched = values.query ? selectRelevantSkills(catalog, { text: values.query }) : [];
   return {
     exitCode: 0,
     payload: {
       ok: true,
       projectName: catalog.projectName,
-      total: catalog.all.length,
-      skills: catalog.all,
+      total: skills.length,
+      skills,
       ...(values.query ? { matched } : {}),
       catalogText: formatSkillCatalog(catalog),
     },
@@ -778,8 +850,6 @@ async function handleRun(rest, deps) {
       repo: { type: "string" },
       prompt: { type: "string" },
       "prompt-file": { type: "string" },
-      answers: { type: "string" },
-      "answers-file": { type: "string" },
       "plan-file": { type: "string" },
       mode: { type: "string" },
       slug: { type: "string" },
@@ -799,9 +869,6 @@ async function handleRun(rest, deps) {
   const promptText = values.prompt || values["prompt-file"]
     ? await resolveOptionalFileText(values.prompt, values["prompt-file"])
     : undefined;
-  const initialAnswers = values.answers || values["answers-file"]
-    ? await resolveOptionalFileText(values.answers, values["answers-file"])
-    : undefined;
   const plan = values["plan-file"]
     ? JSON.parse(await readFile(values["plan-file"], "utf8"))
     : undefined;
@@ -813,7 +880,6 @@ async function handleRun(rest, deps) {
     cwd: values.cwd || process.cwd(),
     repo: values.repo,
     prompt: promptText,
-    ...(initialAnswers ? { initialAnswers } : {}),
     plan,
     mode: values.mode,
     slug: values.slug,
@@ -827,9 +893,59 @@ async function handleRun(rest, deps) {
     maxConcurrency: parseIntOpt(values["max-concurrency"]),
     timeoutMs: parseIntOpt(values.timeout),
     ...(values["temp-base"] ? { tempBase: values["temp-base"] } : {}),
+    journal: createCliJournal(deps, {
+      cwd: values.cwd || process.cwd(),
+      repo: values.repo || null,
+      mode: values.mode || null,
+    }),
     ...deps,
   });
   return { exitCode: result.ok ? 0 : 1, payload: result };
+}
+
+async function handleLive(rest, deps = {}) {
+  const { values } = parseArgs({
+    args: rest,
+    options: {
+      port: { type: "string" },
+      host: { type: "string" },
+      "state-dir": { type: "string" },
+      interval: { type: "string" },
+      "no-model-detect": { type: "boolean" },
+    },
+    strict: true,
+  });
+  const server = await startLiveServer({
+    port: parseIntOpt(values.port) ?? Number(process.env.FACTORY_LIVE_PORT || 4173),
+    ...(values.host ? { host: values.host } : {}),
+    ...(values["state-dir"] ? { stateDir: values["state-dir"] } : {}),
+    ...(values.interval ? { pollIntervalMs: parseIntOpt(values.interval) } : {}),
+    ...(values["no-model-detect"] ? { detectModels: false } : {}),
+    ...deps,
+  });
+  process.stdout.write(
+    `${JSON.stringify(
+      {
+        ok: true,
+        url: server.url,
+        message: "Software Factory live panel is running. Press Ctrl+C to stop.",
+      },
+      null,
+      2
+    )}\n`
+  );
+
+  return new Promise((resolve) => {
+    let stopping = false;
+    const stop = async () => {
+      if (stopping) return;
+      stopping = true;
+      await server.close().catch(() => {});
+      resolve({ exitCode: 0, payload: { ok: true, stopped: true } });
+    };
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+  });
 }
 
 const COMMAND_HANDLERS = {
@@ -857,6 +973,8 @@ const COMMAND_HANDLERS = {
   "publish-plan": handlePublishPlan,
   "resume-state": handleResumeState,
   run: handleRun,
+  live: handleLive,
+  dashboard: handleLive,
 };
 
 export async function runCliCommand(argv, deps = {}) {
@@ -888,7 +1006,7 @@ const isEntrypoint = (() => {
 })();
 
 if (isEntrypoint) {
-  runCliCommand(process.argv.slice(2))
+  runCliCommand(process.argv.slice(2), { enableJournal: true })
     .then(({ exitCode, payload }) => writeJson(payload, exitCode))
     .catch((err) => writeJson({ ok: false, error: err?.message ?? String(err) }, 1));
 }

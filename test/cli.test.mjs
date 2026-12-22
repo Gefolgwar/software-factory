@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, readdirSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readdirSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -164,7 +164,9 @@ describe("factory-cli entrypoint", () => {
       );
       assert.equal(grillRes.exitCode, 0);
       assert.equal(grillRes.payload.ok, true);
-      assert.equal(grillRes.payload.status, "completed");
+      assert.equal(grillRes.payload.status, "confirmation");
+      assert.equal(grillRes.payload.paneId, "w1:p3");
+      assert.match(grillRes.payload.answerCommand, /herdr-prompt --pane w1:p3/);
     } finally {
       rmSync(tempBase, { recursive: true, force: true });
     }
@@ -734,7 +736,7 @@ describe("factory-cli entrypoint", () => {
     }
   });
 
-  it("forwards deps into openproject and github subcommands and supports --answers / --answers-file in grill and run", async () => {
+  it("forwards deps into openproject and github subcommands and starts a single grilling session without answer flags", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "sf-cli-deps-"));
     mkdirSync(path.join(dir, ".claude"), { recursive: true });
     mkdirSync(path.join(dir, "docs"), { recursive: true });
@@ -752,8 +754,6 @@ describe("factory-cli entrypoint", () => {
       "utf8"
     );
     writeFileSync(path.join(dir, "docs", "constitution.md"), "# Constitution\n", "utf8");
-    const answersFile = path.join(dir, "..", `sf-answers-${Date.now()}.txt`);
-    writeFileSync(answersFile, "Q1: Use Postgres.", "utf8");
 
     const env = {
       OPENPROJECT_BASE_URL: "https://openproject.example.com",
@@ -776,8 +776,7 @@ describe("factory-cli entrypoint", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     };
 
-    let grillerTurn = 0;
-    let capturedSecondPrompt = "";
+    let capturedGrillerPrompt = "";
     const paneRole = new Map();
     const mockExec = async (cmd, args) => {
       if (cmd === "gh" && args[1] === "repos/Gefolgwar/software-factory/issues/5/comments") {
@@ -793,10 +792,9 @@ describe("factory-cli entrypoint", () => {
           return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: paneId } } }), stderr: "" };
         }
         if (args[0] === "agent" && args[1] === "prompt") {
-          const match = (args[3] || "").match(/at ([^\s"]+)/);
-          if (match && paneRole.get(args[2])?.includes("griller")) {
-            const text = readFileSync(match[1], "utf8");
-            if (text.includes("Human Decisions")) capturedSecondPrompt = text;
+          const text = args[3] || "";
+          if (paneRole.get(args[2])?.includes("griller")) {
+            capturedGrillerPrompt = text;
           }
           return { exitCode: 0, stdout: JSON.stringify({ result: { status: "idle" } }), stderr: "" };
         }
@@ -808,14 +806,11 @@ describe("factory-cli entrypoint", () => {
           return { exitCode: 0, stdout: JSON.stringify({ result: { agent: { pane_id: args[2], agent: "claude", agent_status: "idle" } } }), stderr: "" };
         }
         if (args[0] === "agent" && args[1] === "read") {
-          grillerTurn += 1;
-          if (grillerTurn === 1) {
-            return { exitCode: 0, stdout: "Q1: Which database?", stderr: "" };
-          }
-          if (grillerTurn === 2) {
-            return { exitCode: 0, stdout: "[USER ACTION NEEDED] Q1 - Database?\nRecommendation: SQLite.", stderr: "" };
-          }
-          return { exitCode: 0, stdout: "FRONTIER_EMPTY\nSummary: Postgres selected.", stderr: "" };
+          return {
+            exitCode: 0,
+            stdout: "❓ **Q1** - **Storage**: Which database?\n\n➡️ Postgres",
+            stderr: "",
+          };
         }
         if (args[0] === "pane" && args[1] === "close") {
           return { exitCode: 0, stdout: JSON.stringify({ result: { closed: true } }), stderr: "" };
@@ -840,15 +835,15 @@ describe("factory-cli entrypoint", () => {
       assert.equal(ghRes.payload.data.id, 99);
 
       const grillRes = await runCliCommand(
-        ["grill", "--cwd", dir, "--prompt", "Add storage", "--answers-file", answersFile],
+        ["grill", "--cwd", dir, "--prompt", "Add storage"],
         { exec: mockExec, tempDir: dir, pollIntervalMs: 1 }
       );
       assert.equal(grillRes.exitCode, 0);
-      assert.equal(grillRes.payload.status, "completed");
-      assert.match(capturedSecondPrompt, /Q1: Use Postgres\./);
+      assert.equal(grillRes.payload.status, "questioning");
+      assert.match(capturedGrillerPrompt, /Add storage/);
+      assert.doesNotMatch(capturedGrillerPrompt, /Human Decisions/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
-      rmSync(answersFile, { force: true });
     }
   });
 });

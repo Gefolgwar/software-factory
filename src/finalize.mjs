@@ -1,5 +1,6 @@
 import { createGitHubClient } from "./github.mjs";
 import { createOpenProjectClient } from "./openproject.mjs";
+import { safeEmit } from "./journal.mjs";
 import { defaultExec, loadConfig } from "./shared.mjs";
 
 function extractFixReports(comments) {
@@ -137,6 +138,7 @@ export async function runFinalize({
   fetch: fetchFn = globalThis.fetch,
   exec,
   gitExec = defaultExec,
+  journal,
 } = {}) {
   if (mode !== "feat" && mode !== "fix") {
     throw new Error(`Invalid mode "${mode}". Expected "feat" or "fix".`);
@@ -146,6 +148,15 @@ export async function runFinalize({
   }
 
   const config = await loadConfig(cwd);
+  const project = config.openproject.project;
+  await safeEmit(journal, {
+    project,
+    mode,
+    stage: "finalize",
+    state: "running",
+    opKey: opParentKey || null,
+    detail: mode === "feat" ? "Preparing the pull request" : "Preparing the final factory summary",
+  });
   const gh = createGitHubClient({ repo, cwd, env, ...(exec ? { exec } : {}) });
   const op = opParentKey ? createOpenProjectClient({ env, config, fetch: fetchFn }) : null;
 
@@ -193,6 +204,15 @@ export async function runFinalize({
       openProjectStatus = transitioned.status;
     }
 
+    await safeEmit(journal, {
+      project,
+      mode,
+      stage: "done",
+      state: "done",
+      opKey: opParentKey || null,
+      detail: `Pull request created: ${pr?.url || "created"}`,
+    });
+
     return {
       ok: true,
       mode: "feat",
@@ -222,6 +242,15 @@ export async function runFinalize({
     const transitioned = await op.transitionWorkPackage(opParentKey, "done");
     openProjectStatus = transitioned.status;
   }
+
+  await safeEmit(journal, {
+    project,
+    mode,
+    stage: "done",
+    state: "done",
+    opKey: opParentKey || null,
+    detail: "Spec closed and OpenProject marked done",
+  });
 
   return {
     ok: true,

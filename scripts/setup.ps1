@@ -6,6 +6,7 @@ param(
   [string]$ProjectName = "Software Factory",
   [string]$UserLogin = "",
   [string]$TargetRepo = "",
+  [int]$LivePort = 4173,
   [switch]$LinkOrchestratorOnly = $true
 )
 
@@ -21,19 +22,26 @@ try {
 }
 
 Write-Host "==> 2. Configuring Claude orchestrator skill (/factory only)"
-$claudeSkillsDir = Join-Path $env:USERPROFILE ".claude\skills"
-New-Item -ItemType Directory -Force -Path $claudeSkillsDir | Out-Null
+$claudeProfileDirs = @(
+  (Join-Path $env:USERPROFILE ".claude"),
+  (Join-Path $env:USERPROFILE ".claude-five")
+)
+foreach ($profileDir in $claudeProfileDirs) {
+  if (-not (Test-Path $profileDir)) { continue }
+  $claudeSkillsDir = Join-Path $profileDir "skills"
+  New-Item -ItemType Directory -Force -Path $claudeSkillsDir | Out-Null
 
-$factorySkillLink = Join-Path $claudeSkillsDir "factory"
-if (-not (Test-Path $factorySkillLink)) {
-  New-Item -ItemType Junction -Path $factorySkillLink -Target (Join-Path $RepoRoot "skills\factory") | Out-Null
-}
+  $factorySkillLink = Join-Path $claudeSkillsDir "factory"
+  if (-not (Test-Path $factorySkillLink)) {
+    New-Item -ItemType Junction -Path $factorySkillLink -Target (Join-Path $RepoRoot "skills\factory") | Out-Null
+  }
 
-if ($LinkOrchestratorOnly) {
-  Get-ChildItem $claudeSkillsDir -ErrorAction SilentlyContinue | Where-Object {
-    $_.LinkType -eq "Junction" -and $_.Name -ne "factory" -and $_.Target -like (Join-Path $RepoRoot "skills\*")
-  } | ForEach-Object {
-    Remove-Item $_.FullName -Force
+  if ($LinkOrchestratorOnly) {
+    Get-ChildItem $claudeSkillsDir -ErrorAction SilentlyContinue | Where-Object {
+      $_.LinkType -eq "Junction" -and $_.Name -ne "factory" -and $_.Target -like (Join-Path $RepoRoot "skills\*")
+    } | ForEach-Object {
+      Remove-Item $_.FullName -Force
+    }
   }
 }
 
@@ -141,10 +149,22 @@ puts "API_TOKEN=#{token.plain_value}"
     $env:OPENPROJECT_API_TOKEN = $token
     Write-Host "Saved OPENPROJECT_BASE_URL=http://localhost:$Port and OPENPROJECT_API_TOKEN to User env."
   }
+
+  Write-Host "==> 5. Adding the Factory Live link to the OpenProject user profile"
+  try {
+    $provisionArgs = @{ Port = $LivePort; Container = "openproject" }
+    if ($UserLogin) { $provisionArgs["UserLogin"] = $UserLogin }
+    & (Join-Path $PSScriptRoot "provision-live-link.ps1") @provisionArgs
+    [Environment]::SetEnvironmentVariable("FACTORY_LIVE_PORT", "$LivePort", "User")
+    $env:FACTORY_LIVE_PORT = "$LivePort"
+  } catch {
+    Write-Warning "Could not add the Factory Live link automatically: $($_.Exception.Message)"
+    Write-Warning "Run scripts\provision-live-link.ps1 later, or add the link manually to the user profile."
+  }
 }
 
 if ($TargetRepo) {
-  Write-Host "==> 5. Initializing target repository at $TargetRepo"
+  Write-Host "==> 6. Initializing target repository at $TargetRepo"
   $claudeDir = Join-Path $TargetRepo ".claude"
   $docsDir = Join-Path $TargetRepo "docs"
   New-Item -ItemType Directory -Force -Path $claudeDir, $docsDir | Out-Null
