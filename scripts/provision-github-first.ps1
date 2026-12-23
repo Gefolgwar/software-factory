@@ -1,5 +1,6 @@
 param(
   [string]$Container = "openproject",
+  [string]$UserLogin = "",
   [switch]$SkipBackfill
 )
 
@@ -256,9 +257,32 @@ if ($updates.Count -eq 0) {
 $updatesJson = ConvertTo-Json -InputObject @($updates) -Compress -Depth 5
 $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($updatesJson))
 
+$resolvedUserLogin = $UserLogin.Trim()
+if (-not $resolvedUserLogin) {
+  $opBase = $env:OPENPROJECT_BASE_URL
+  $opTok = $env:OPENPROJECT_API_TOKEN
+  if (-not $opBase) { $opBase = [Environment]::GetEnvironmentVariable("OPENPROJECT_BASE_URL", "User") }
+  if (-not $opTok) { $opTok = [Environment]::GetEnvironmentVariable("OPENPROJECT_API_TOKEN", "User") }
+  if ($opBase -and $opTok) {
+    try {
+      $b64Auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("apikey:$($opTok.Trim())"))
+      $me = Invoke-RestMethod "$($opBase.Trim().TrimEnd('/'))/api/v3/users/me" -Headers @{ Authorization = "Basic $b64Auth"; Accept = "application/json" } -TimeoutSec 5
+      if ($me.login) { $resolvedUserLogin = [string]$me.login }
+    } catch {}
+  }
+}
+$escapedUserLogin = $resolvedUserLogin.Replace("'", "\\'")
+
 $applyRuby = @"
 require 'json'
 require 'base64'
+actor_login = '$escapedUserLogin'
+actor = if !actor_login.empty?
+          User.find_by(login: actor_login)
+        end
+actor ||= User.where(admin: true, status: User.statuses[:active]).where.not(login: 'admin').order(:id).first
+actor ||= User.find_by(login: 'admin')
+User.current = actor if actor
 updates = JSON.parse(Base64.decode64('$b64'))
 types_by_name = Type.all.each_with_object({}) { |t, h| h[t.name.downcase] = t }
 archived_status = Status.find_by('LOWER(name) = ?', 'archived')
@@ -285,7 +309,7 @@ updates.each do |u|
     changed += 1
   end
 end
-puts "BACKFILL_OK updated=#{changed} total=#{updates.length}"
+puts "BACKFILL_OK updated=#{changed} total=#{updates.length} actor=#{User.current&.login}"
 "@
 
 $applyRuby | docker exec -i $Container bundle exec rails runner -

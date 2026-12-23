@@ -5,7 +5,15 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 import { createRunJournal } from "../src/journal.mjs";
-import { buildLiveState, detectModelFromText, detectProviderPause, nestWorkPackages, renderDashboardHtml, startLiveServer } from "../src/live.mjs";
+import {
+  buildLiveState,
+  detectFactorySkillInSessionJsonl,
+  detectModelFromText,
+  detectProviderPause,
+  nestWorkPackages,
+  renderDashboardHtml,
+  startLiveServer,
+} from "../src/live.mjs";
 
 function createHerdrExec({ modelText = "Using claude-sonnet-4 for this task" } = {}) {
   return async (cmd, args) => {
@@ -750,7 +758,7 @@ describe("live state aggregation", () => {
       assert.equal(stoppedRun.tasks.find((t) => t.opKey === "OP#62").state, "stopped");
 
       const orch = state.agents.find((a) => a.paneId === "wK:p1");
-      assert.equal(orch.role, null);
+      assert.equal(orch.role, "worker");
       assert.equal(orch.orchestratingRunId, null);
 
       const worker = state.agents.find((a) => a.paneId === "wK:p4");
@@ -1640,7 +1648,7 @@ describe("live state aggregation", () => {
       assert.match(rendered, /tab 1o/);
       assert.match(rendered, /pane wK:p1/);
       assert.match(rendered, /#477 Active finding task/);
-      assert.match(rendered, /expert/);
+      assert.match(rendered, /worker/);
       assert.match(rendered, /tab 2o/);
       assert.match(rendered, /pane wK:p3/);
       assert.match(rendered, /opencode \| deepseek-v4\.1-flash/);
@@ -2021,6 +2029,443 @@ describe("live state aggregation", () => {
       assert.match(projectsHtml, /no GitHub link/);
       assert.doesNotMatch(projectsHtml, /Finished slice under closed spec/);
       assert.doesNotMatch(projectsHtml, /Closed spec/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("detects /factory skill invocations in Claude session JSONL and resets on /clear", () => {
+    const withCommand = [
+      JSON.stringify({
+        type: "user",
+        message: { role: "user", content: "<command-message>factory</command-message>\n<command-name>/factory</command-name>\n<command-args>fix login</command-args>" },
+      }),
+    ].join("\n");
+    assert.equal(detectFactorySkillInSessionJsonl(withCommand), true);
+
+    const withSkillTool = [
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", name: "Skill", input: { skill: "factory", args: "spec" } }],
+        },
+      }),
+    ].join("\n");
+    assert.equal(detectFactorySkillInSessionJsonl(withSkillTool), true);
+
+    const clearedAfterFactory = [
+      withCommand,
+      JSON.stringify({
+        type: "user",
+        message: { role: "user", content: "<command-name>/clear</command-name>\n<command-message>clear</command-message>" },
+      }),
+    ].join("\n");
+    assert.equal(detectFactorySkillInSessionJsonl(clearedAfterFactory), false);
+
+    const plainMention = [
+      JSON.stringify({
+        type: "user",
+        message: { role: "user", content: "How does /factory work in src/live.mjs?" },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        message: { role: "assistant", content: [{ type: "text", text: "Let's inspect /factory and orchestrator code." }] },
+      }),
+    ].join("\n");
+    assert.equal(detectFactorySkillInSessionJsonl(plainMention), false);
+  });
+
+  it("marks only agents using /factory (or active run orchestrator) as orchestrator and all others as worker, ignoring title keywords", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-factory-role-"));
+    const homeDir = mkdtempSync(path.join(tmpdir(), "sf-live-claude-home-"));
+    const repoCwd = path.join(dir, "software-factory");
+    mkdirSync(repoCwd, { recursive: true });
+    try {
+      const profileDir = path.join(homeDir, ".claude");
+      const sessionsDir = path.join(profileDir, "sessions");
+      const projectSlug = repoCwd.replace(/[^a-zA-Z0-9-]/g, "-");
+      const projectsDir = path.join(profileDir, "projects", projectSlug);
+      mkdirSync(sessionsDir, { recursive: true });
+      mkdirSync(projectsDir, { recursive: true });
+
+      // Session 1: invoked /factory
+      writeFileSync(
+        path.join(sessionsDir, "1001.json"),
+        JSON.stringify({
+          pid: process.pid,
+          sessionId: "sess-orch",
+          cwd: repoCwd,
+          name: "My chat title",
+          updatedAt: Date.now(),
+        })
+      );
+      writeFileSync(
+        path.join(projectsDir, "sess-orch.jsonl"),
+        `${JSON.stringify({
+          type: "user",
+          message: { role: "user", content: "<command-name>/factory</command-name>\n<command-args>build feature</command-args>" },
+        })}\n`
+      );
+
+      // Session 2: regular chat whose title mentions "factory" and "resume" — must stay worker
+      writeFileSync(
+        path.join(sessionsDir, "1002.json"),
+        JSON.stringify({
+          pid: process.pid,
+          sessionId: "sess-worker",
+          cwd: repoCwd,
+          name: "Resume factory orchestrator bug",
+          updatedAt: Date.now(),
+        })
+      );
+      writeFileSync(
+        path.join(projectsDir, "sess-worker.jsonl"),
+        `${JSON.stringify({
+          type: "user",
+          message: { role: "user", content: "Discuss the factory orchestrator code" },
+        })}\n`
+      );
+
+      const state = await buildLiveState({
+        env: { USERPROFILE: homeDir, HOME: homeDir },
+        stateDir: dir,
+        exec: async (cmd, args) => {
+          if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
+          if (args[0] === "api" && args[1] === "snapshot") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({
+                result: {
+                  snapshot: {
+                    agents: [
+                      {
+                        pane_id: "wX:p1",
+                        agent: "claude",
+                        agent_status: "idle",
+                        workspace_id: "wX",
+                        cwd: repoCwd,
+                        terminal_title_stripped: "My chat title",
+                      },
+                      {
+                        pane_id: "wX:p2",
+                        agent: "claude",
+                        agent_status: "working",
+                        workspace_id: "wX",
+                        cwd: repoCwd,
+                        terminal_title_stripped: "Resume factory orchestrator bug",
+                      },
+                      {
+                        pane_id: "wX:p3",
+                        agent: "opencode",
+                        agent_status: "idle",
+                        workspace_id: "wX",
+                        cwd: repoCwd,
+                        terminal_title_stripped: "OC | Resume factory spec #460",
+                      },
+                    ],
+                    workspaces: [{ workspace_id: "wX", label: "software-factory" }],
+                  },
+                },
+              }),
+            };
+          }
+          throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
+        },
+        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+        detectModels: false,
+      });
+
+      assert.equal(state.agents.find((a) => a.paneId === "wX:p1").role, "orchestrator");
+      assert.equal(state.agents.find((a) => a.paneId === "wX:p2").role, "worker");
+      assert.equal(state.agents.find((a) => a.paneId === "wX:p3").role, "worker");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it("merges all OpenProject boards into one unified board with canonical column order, project badges, active-project filter, and empty-board handling", async () => {
+    const html = renderDashboardHtml();
+    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch);
+    const elements = new Map();
+    const getEl = (id) => {
+      if (!elements.has(id)) elements.set(id, { innerHTML: "", textContent: "", className: "", href: "" });
+      return elements.get(id);
+    };
+    const sandbox = {
+      document: { getElementById: getEl },
+      setInterval: () => {},
+      fetch: async () => ({ json: async () => ({}) }),
+      Date,
+    };
+    vm.runInNewContext(scriptMatch[1], sandbox);
+
+    const state = {
+      generatedAt: "2026-01-01T00:00:00.000Z",
+      openproject: { ok: true, baseUrl: "http://op.local", error: null },
+      runs: [],
+      agents: [],
+      warnings: [],
+      projects: [
+        {
+          id: "4",
+          identifier: "examde",
+          name: "ExamDE",
+          url: "http://op.local/projects/examde",
+          boards: [
+            {
+              id: "11",
+              name: "ExamDE Board",
+              url: "http://op.local/projects/examde/boards/11",
+              columns: [
+                {
+                  name: "open",
+                  statusId: "1",
+                  statusColor: "#1098AD",
+                  isClosed: false,
+                  items: [
+                    {
+                      id: "61",
+                      key: "OP#61",
+                      subject: "ExamDE open task",
+                      type: "task",
+                      ghType: "task",
+                      ghState: "open",
+                      updatedAt: "2026-01-01T01:00:00.000Z",
+                      url: "http://op.local/work_packages/61",
+                      ghIssue: { number: 101, url: "https://github.com/Gefolgwar/ExamDE/issues/101" },
+                      project: { id: "4", identifier: "examde", name: "ExamDE", url: "http://op.local/projects/examde" },
+                    },
+                  ],
+                },
+                {
+                  name: "blocked",
+                  statusId: "13",
+                  statusColor: "#FFC078",
+                  isClosed: false,
+                  items: [],
+                },
+                {
+                  name: "in-review",
+                  statusId: "9",
+                  statusColor: "#22B8CF",
+                  isClosed: false,
+                  items: [],
+                },
+                {
+                  name: "closed",
+                  statusId: "12",
+                  statusColor: "#DEE2E6",
+                  isClosed: true,
+                  items: [],
+                },
+                {
+                  name: "in-progress",
+                  statusId: "7",
+                  statusColor: "#CC5DE8",
+                  isClosed: false,
+                  items: [
+                    {
+                      id: "62",
+                      key: "OP#62",
+                      subject: "ExamDE active task",
+                      type: "task",
+                      ghType: "task",
+                      ghState: "in-progress",
+                      updatedAt: "2026-01-01T02:00:00.000Z",
+                      url: "http://op.local/work_packages/62",
+                      project: { id: "4", identifier: "examde", name: "ExamDE", url: "http://op.local/projects/examde" },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          id: "3",
+          identifier: "software-factory",
+          name: "Software Factory",
+          url: "http://op.local/projects/software-factory",
+          boards: [
+            {
+              id: "10",
+              name: "Software Factory Board",
+              url: "http://op.local/projects/software-factory/boards/10",
+              columns: [
+                {
+                  name: "open",
+                  statusId: "1",
+                  statusColor: "#1098AD",
+                  isClosed: false,
+                  items: [
+                    {
+                      id: "80",
+                      key: "OP#80",
+                      subject: "SF newer open task",
+                      type: "feat",
+                      ghType: "feat",
+                      ghState: "open",
+                      updatedAt: "2026-01-01T03:00:00.000Z",
+                      url: "http://op.local/work_packages/80",
+                      project: { id: "3", identifier: "software-factory", name: "Software Factory", url: "http://op.local/projects/software-factory" },
+                    },
+                    // Duplicate card on another column/board simulation shouldn't duplicate within same column
+                  ],
+                },
+                {
+                  name: "blocked",
+                  statusId: "13",
+                  statusColor: "#FFC078",
+                  isClosed: false,
+                  items: [],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          id: "9",
+          identifier: "finished-proj",
+          name: "Finished Project",
+          url: "http://op.local/projects/finished-proj",
+          boards: [
+            {
+              id: "19",
+              name: "Finished Board",
+              url: "http://op.local/projects/finished-proj/boards/19",
+              columns: [
+                { name: "open", statusId: "1", isClosed: false, items: [] },
+                { name: "closed", statusId: "12", isClosed: true, items: [] },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    sandbox.render(state);
+    const boardsHtml = getEl("boards").innerHTML;
+
+    // Single merged board card with source links
+    assert.match(boardsHtml, /All OpenProject Boards/);
+    assert.match(boardsHtml, /ExamDE Board/);
+    assert.match(boardsHtml, /Software Factory Board/);
+
+    // Canonical column order: open -> in-progress -> blocked -> in-review -> closed
+    const colTitles = [...boardsHtml.matchAll(/class="board-col-title">([^<]+)</g)].map((m) => m[1]);
+    assert.deepEqual(colTitles, ["open", "in-progress", "blocked", "in-review", "closed"]);
+
+    // Filter shows All and only projects with visible board tasks (excludes Finished Project)
+    assert.match(boardsHtml, />All \(3\)</);
+    assert.match(boardsHtml, />ExamDE \(2\)</);
+    assert.match(boardsHtml, />Software Factory \(1\)</);
+    assert.doesNotMatch(boardsHtml, /Finished Project \(/);
+
+    // Each card shows its project badge, and open column sorts newer updatedAt first (#80 before #101)
+    assert.match(boardsHtml, /class="board-proj"[^>]*href="http:\/\/op\.local\/projects\/examde"[^>]*>ExamDE</);
+    assert.match(boardsHtml, /class="board-proj"[^>]*href="http:\/\/op\.local\/projects\/software-factory"[^>]*>Software Factory</);
+    assert.ok(boardsHtml.indexOf("SF newer open task") < boardsHtml.indexOf("ExamDE open task"));
+
+    // Filtering by ExamDE hides Software Factory tasks and updates column counts
+    sandbox.selectBoardProject("examde");
+    const filteredHtml = getEl("boards").innerHTML;
+    assert.match(filteredHtml, /ExamDE open task/);
+    assert.match(filteredHtml, /ExamDE active task/);
+    assert.doesNotMatch(filteredHtml, /SF newer open task/);
+
+    // Empty boards still show the merged column grid without project filter pills
+    sandbox.render({
+      ...state,
+      projects: [
+        {
+          id: "4",
+          identifier: "examde",
+          name: "ExamDE",
+          url: "http://op.local/projects/examde",
+          boards: [
+            {
+              id: "11",
+              name: "ExamDE Board",
+              url: "http://op.local/projects/examde/boards/11",
+              columns: [
+                { name: "open", statusId: "1", isClosed: false, items: [] },
+                { name: "in-progress", statusId: "7", isClosed: false, items: [] },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    const emptyBoardsHtml = getEl("boards").innerHTML;
+    assert.match(emptyBoardsHtml, /All OpenProject Boards/);
+    assert.match(emptyBoardsHtml, /board-col-title">open</);
+    assert.doesNotMatch(emptyBoardsHtml, /class="board-filters"/);
+  });
+
+  it("includes current OpenProject user in live state and renders it next to the OpenProject header link", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "factory-live-op-user-"));
+    try {
+      const base = "http://op.local";
+      const fetchFn = async (url) => {
+        if (url === `${base}/api/v3/users/me`) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return { id: 5, login: "gefolgwar", name: "gefolgwar" };
+            },
+          };
+        }
+        if (url === `${base}/api/v3/projects?pageSize=100`) {
+          return { ok: true, status: 200, async json() { return { _embedded: { elements: [] } }; } };
+        }
+        return { ok: false, status: 404, async json() { return {}; } };
+      };
+
+      const state = await buildLiveState({
+        env: { OPENPROJECT_BASE_URL: base, OPENPROJECT_API_TOKEN: "secret" },
+        stateDir: dir,
+        fetch: fetchFn,
+        exec: async () => ({ exitCode: 1, stdout: "", stderr: "unavailable" }),
+        detectModels: false,
+      });
+
+      assert.deepEqual(state.openproject.user, {
+        id: "5",
+        login: "gefolgwar",
+        name: "gefolgwar",
+      });
+
+      const html = renderDashboardHtml();
+      assert.match(html, /id="op-user"[^>]*><\/span>\s*<a id="op-link"/);
+
+      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+      assert.ok(scriptMatch);
+      const elements = new Map();
+      const getEl = (id) => {
+        if (!elements.has(id)) elements.set(id, { innerHTML: "", textContent: "", className: "", href: "" });
+        return elements.get(id);
+      };
+      const sandbox = {
+        document: { getElementById: getEl },
+        setInterval: () => {},
+        fetch: async () => ({ json: async () => ({}) }),
+        Date,
+      };
+      vm.runInNewContext(scriptMatch[1], sandbox);
+
+      sandbox.render(state);
+      assert.equal(getEl("op-user").textContent, "OpenProject user:gefolgwar");
+
+      sandbox.render({
+        ...state,
+        openproject: { ok: false, baseUrl: base, user: null, error: "offline" },
+      });
+      assert.equal(getEl("op-user").textContent, "");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

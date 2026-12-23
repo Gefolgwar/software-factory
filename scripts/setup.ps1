@@ -160,7 +160,9 @@ puts "API_TOKEN=#{token.plain_value}"
 
   Write-Host "==> 5. Provisioning GitHub-first types, statuses, and boards in OpenProject"
   try {
-    & (Join-Path $PSScriptRoot "provision-github-first.ps1") -Container "openproject"
+    $ghFirstArgs = @{ Container = "openproject" }
+    if ($UserLogin) { $ghFirstArgs["UserLogin"] = $UserLogin }
+    & (Join-Path $PSScriptRoot "provision-github-first.ps1") @ghFirstArgs
   } catch {
     Write-Warning "Could not provision GitHub-first OpenProject schema automatically: $($_.Exception.Message)"
     Write-Warning "Run scripts\provision-github-first.ps1 later."

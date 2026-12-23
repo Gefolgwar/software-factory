@@ -94,25 +94,10 @@ function isPaneAssignedToTask(pane, run, task) {
   return assignment.task?.key === task.key;
 }
 
-function inferOrchestratorPaneId(run, agents) {
-  if (run?.orchestrator?.paneId) return run.orchestrator.paneId;
-  const projectKey = String(run?.project || "").toLowerCase();
-  const matchingTitle = agents.find(
-    (a) =>
-      /\b(factory|orchestrat|resume)\b/i.test(String(a.title || "")) &&
-      (!projectKey || String(a.workspaceLabel || a.cwd || "").toLowerCase().includes(projectKey))
-  );
-  return matchingTitle?.paneId ?? null;
-}
-
 function reconcileLiveStatuses(runs, agents, closedOpKeys = new Set(), { herdrAvailable = true } = {}) {
   const agentByPane = new Map(agents.map((agent) => [agent.paneId, agent]));
   const runsById = new Map(runs.map((run) => [run.runId, run]));
   for (const run of runs) {
-    if (!run.orchestrator?.paneId) {
-      const paneId = inferOrchestratorPaneId(run, agents);
-      if (paneId) run.orchestrator = { paneId };
-    }
     let workingTask = null;
     let pausedTask = null;
     for (const task of run.tasks) {
@@ -220,8 +205,10 @@ function reconcileLiveStatuses(runs, agents, closedOpKeys = new Set(), { herdrAv
       ) {
         agent.assignment = null;
       }
-    } else if (/\b(factory|orchestrat|resume)\b/i.test(String(agent.title || ""))) {
+    } else if (agent.factorySkillUsed) {
       agent.role = "orchestrator";
+    } else {
+      agent.role = "worker";
     }
     const assignment = agent.assignment;
     if (!assignment) continue;
@@ -539,7 +526,18 @@ async function readOpenProjectState({ env, exec, fetch: fetchFn, cache }) {
     return response.json();
   }
 
-  const collection = await request("/api/v3/projects?pageSize=100");
+  const [collection, me] = await Promise.all([
+    request("/api/v3/projects?pageSize=100"),
+    request("/api/v3/users/me").catch(() => null),
+  ]);
+  const user =
+    me && typeof me === "object" && (me.login || me.name)
+      ? {
+          id: me.id != null ? String(me.id) : null,
+          login: me.login ?? null,
+          name: me.name ?? me.login ?? null,
+        }
+      : null;
   const projects = (collection?._embedded?.elements ?? []).map((project) => ({
     id: String(project.id),
     identifier: project.identifier ?? String(project.id),
@@ -597,6 +595,7 @@ async function readOpenProjectState({ env, exec, fetch: fetchFn, cache }) {
                 assignee: wp._links?.assignee?.title ?? null,
                 parentKey: extractParentKey(wp._links?.parent?.href),
                 parentTitle: wp._links?.parent?.title ?? null,
+                updatedAt: wp.updatedAt ?? null,
                 url: `${baseUrl}/work_packages/${wp.id}`,
               }));
               const statusFilter = (widget.options?.filters ?? []).find((f) => f?.status)?.status;
@@ -724,7 +723,7 @@ async function readOpenProjectState({ env, exec, fetch: fetchFn, cache }) {
     })
   );
 
-  const value = { ok: true, baseUrl, projects: withWorkPackages };
+  const value = { ok: true, baseUrl, user, projects: withWorkPackages };
   cache.at = nowMs;
   cache.value = value;
   return value;
@@ -858,7 +857,7 @@ async function listClaudeSessions(env) {
   return sessions;
 }
 
-async function resolveClaudeSessionModel(agent, claudeSessions) {
+function findClaudeSessionForAgent(agent, claudeSessions) {
   if ((agent.agent ?? null) !== "claude" || !agent.cwd || !claudeSessions.length) return null;
   const cwdKey = normalizeFsPath(agent.cwd);
   const matchingCwd = claudeSessions.filter((s) => s.cwdKey === cwdKey);
@@ -875,9 +874,84 @@ async function resolveClaudeSessionModel(agent, claudeSessions) {
   if (!target && matchingCwd.length === 1) {
     target = matchingCwd[0];
   }
-  if (!target) return null;
+  return target;
+}
 
+function claudeSessionJsonlPath({ profileDir, cwd, sessionId }) {
+  if (!sessionId) return null;
+  const projectSlug = String(cwd || "").replace(/[^a-zA-Z0-9-]/g, "-");
+  return path.join(profileDir, "projects", projectSlug, `${sessionId}.jsonl`);
+}
+
+export function detectFactorySkillInSessionJsonl(text) {
+  const source = String(text ?? "");
+  if (!source) return false;
+  let active = false;
+  for (const line of source.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    if (
+      !line.includes("/clear") &&
+      !line.includes("/factory") &&
+      !line.includes('"Skill"') &&
+      !line.includes('"factory"')
+    ) {
+      continue;
+    }
+    try {
+      const entry = JSON.parse(line);
+      if (entry?.type === "user" && typeof entry?.message?.content === "string") {
+        const content = entry.message.content;
+        if (content.includes("<command-name>/clear</command-name>")) {
+          active = false;
+        }
+        if (/<command-name>\s*\/factory\s*<\/command-name>/i.test(content)) {
+          active = true;
+        }
+      } else if (entry?.type === "assistant" && Array.isArray(entry?.message?.content)) {
+        for (const block of entry.message.content) {
+          if (
+            block?.type === "tool_use" &&
+            block?.name === "Skill" &&
+            /^\/?factory$/i.test(String(block?.input?.skill ?? "").trim())
+          ) {
+            active = true;
+          }
+        }
+      } else if (
+        entry?.type === "call-started" &&
+        entry?.name === "Skill" &&
+        /^\/?factory$/i.test(String(entry?.input?.skill ?? "").trim())
+      ) {
+        active = true;
+      }
+    } catch {
+      // Ignore malformed JSONL lines.
+    }
+  }
+  return active;
+}
+
+async function readClaudeSessionFactorySkill(session) {
+  const jsonlPath = claudeSessionJsonlPath(session);
+  if (!jsonlPath) return false;
+  try {
+    const raw = await readFile(jsonlPath, "utf8");
+    return detectFactorySkillInSessionJsonl(raw);
+  } catch {
+    return false;
+  }
+}
+
+async function resolveClaudeSessionModel(agent, claudeSessions) {
+  const target = findClaudeSessionForAgent(agent, claudeSessions);
+  if (!target) return null;
   return readClaudeSessionModel(target);
+}
+
+async function resolveClaudeSessionFactorySkill(agent, claudeSessions) {
+  const target = findClaudeSessionForAgent(agent, claudeSessions);
+  if (!target) return false;
+  return readClaudeSessionFactorySkill(target);
 }
 
 async function readAgentBuffer({ exec, env, paneId }) {
@@ -1254,20 +1328,23 @@ export async function buildLiveState({
     })
   );
   const overrides = await readModelOverrides(resolvedStateDir);
-  const claudeSessions = detectModels ? await listClaudeSessions(env) : [];
+  const claudeSessions = await listClaudeSessions(env);
   const agents = await Promise.all(
     (herdr.agents ?? []).map(async (agent) => {
       const assignment = assignments.get(agent.pane_id) || null;
-      const signals = await resolveAgentSignals({
-        agent,
-        overrides,
-        claudeSessions,
-        cache: modelCache,
-        exec,
-        env,
-        detectModels,
-        now,
-      });
+      const [signals, factorySkillUsed] = await Promise.all([
+        resolveAgentSignals({
+          agent,
+          overrides,
+          claudeSessions,
+          cache: modelCache,
+          exec,
+          env,
+          detectModels,
+          now,
+        }),
+        resolveClaudeSessionFactorySkill(agent, claudeSessions),
+      ]);
       return {
         paneId: agent.pane_id,
         tabId: agent.tab_id ?? null,
@@ -1279,7 +1356,8 @@ export async function buildLiveState({
         cwd: agent.cwd ?? null,
         title: agent.terminal_title_stripped ?? agent.terminal_title ?? null,
         focused: Boolean(agent.focused),
-        role: null,
+        role: "worker",
+        factorySkillUsed,
         orchestratingRunId: null,
         model: signals.model,
         modelSource: signals.modelSource,
@@ -1569,6 +1647,13 @@ export async function buildLiveState({
             return {
               ...item,
               subject: stripGithubPrefix(ghNode?.title || item.subject),
+              updatedAt: item.updatedAt ?? wp?.updatedAt ?? null,
+              project: {
+                id: project.id,
+                identifier: project.identifier,
+                name: project.name,
+                url: project.url,
+              },
               ghIssue,
               ghType,
               ghState,
@@ -1691,6 +1776,7 @@ export async function buildLiveState({
     openproject: {
       ok: openProject.ok,
       baseUrl: openProject.baseUrl ?? String(env?.OPENPROJECT_BASE_URL ?? "").replace(/\/+$/, ""),
+      user: openProject.user ?? null,
       error: openProject.error ?? null,
     },
     projects,
@@ -1790,6 +1876,12 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   .boards { display:flex; flex-direction:column; gap:14px; }
   .board-head { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:10px; }
   .board-head h3 { margin:0; font-size:15px; }
+  .board-filters { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  .board-filter { appearance:none; border:1px solid var(--line); background:rgba(142,155,184,.08); color:var(--muted); border-radius:999px; padding:3px 10px; font:inherit; font-size:12px; cursor:pointer; }
+  .board-filter:hover { color:var(--text); border-color:rgba(110,168,254,.5); }
+  .board-filter.active { background:rgba(110,168,254,.18); color:#dce9ff; border-color:rgba(110,168,254,.55); font-weight:600; }
+  .board-proj { font-size:11px; font-weight:600; padding:1px 7px; border-radius:999px; border:1px solid rgba(110,168,254,.38); background:rgba(110,168,254,.12); color:#bcd7ff; white-space:nowrap; }
+  a.board-proj:hover { text-decoration:none; border-color:var(--accent); color:#fff; }
   .board-cols { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:10px; align-items:start; }
   .board-col { background:rgba(11,16,32,.48); border:1px solid var(--line); border-radius:12px; padding:10px; min-width:0; }
   .board-col-head { display:flex; align-items:center; justify-content:space-between; gap:8px; padding-bottom:8px; margin-bottom:8px; border-bottom:1px solid rgba(42,53,87,.75); }
@@ -1810,6 +1902,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   <span class="row"><span id="conn-dot" class="dot"></span><span id="conn-text" class="small muted">connecting...</span></span>
   <span class="spacer"></span>
   <span id="updated" class="small muted"></span>
+  <span id="op-user" class="small muted"></span>
   <a id="op-link" class="small" href="#" target="_blank" rel="noreferrer">OpenProject</a>
 </header>
 <main>
@@ -1924,16 +2017,8 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       '<div class="stat"><span class="muted small">Agents working</span><b>' + working + '</b></div>' +
       '<div class="stat"><span class="muted small">Tasks waiting for agent</span><b>' + waitingAgents + '</b></div>';
   }
-  var EXPERT_STAGES = { quality: true, review: true, architecture: true, security: true };
   function agentRole(agent) {
-    if (agent.role) return agent.role;
-    var stage = agent.assignment && agent.assignment.stage;
-    if (stage === "execute" && agent.assignment.task) return "worker";
-    if (stage && EXPERT_STAGES[stage]) return "expert";
-    if (stage) return "orchestrator";
-    if (/\\b(factory|orchestrat|resume)\\b/i.test(String(agent.title || ""))) return "orchestrator";
-    if (agent.status === "working") return "worker";
-    return "idle";
+    return agent && agent.role === "orchestrator" ? "orchestrator" : "worker";
   }
   function roleBadge(role) {
     var cls = role === "orchestrator" ? "b-spec-feat" : "b-neutral";
@@ -2340,7 +2425,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
         parentOf[agent.paneId] = parent.paneId;
       }
     });
-    var rank = { orchestrator: 0, worker: 1, expert: 2, idle: 3 };
+    var rank = { orchestrator: 0, worker: 1 };
     function nodeRank(agent) {
       var role = roleOf[agent.paneId];
       var active = isActiveAgent(agent);
@@ -2408,7 +2493,15 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     el.innerHTML = '<table><thead><tr><th>Pane</th><th>Workspace</th><th>Harness</th><th>Model</th><th>Herdr</th><th>Current work</th></tr></thead><tbody>' + rows + '</tbody></table>';
   }
   var collapsed = {};
+  var selectedBoardProject = "all";
   var lastState = null;
+  function selectBoardProject(target) {
+    var projectKey = typeof target === "string"
+      ? target
+      : (target && target.getAttribute ? target.getAttribute("data-project") : "all");
+    selectedBoardProject = projectKey || "all";
+    if (lastState) renderBoards(lastState);
+  }
   function isWpCollapsed(projectId, key) {
     return collapsed[projectId + "|" + key] === true;
   }
@@ -2449,64 +2542,239 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     });
     return out;
   }
+  var BOARD_COLUMN_ORDER = {
+    open: 0,
+    "new": 0,
+    "to do (new)": 0,
+    "in-progress": 1,
+    "in progress": 1,
+    blocked: 2,
+    "on hold": 2,
+    "blocked (on hold)": 2,
+    "in-review": 3,
+    "in review": 3,
+    "in testing": 3,
+    "in review (in testing)": 3,
+    closed: 4,
+    done: 4,
+    "done (closed)": 4
+  };
+  function canonicalColumnKey(col) {
+    var rawName = String((col && col.name) || "").trim().toLowerCase();
+    var normalized = rawName.replace(/\\s+/g, " ");
+    if (normalized === "new" || normalized === "to do (new)") return "open";
+    if (normalized === "in progress") return "in-progress";
+    if (normalized === "on hold" || normalized === "blocked (on hold)") return "blocked";
+    if (normalized === "in review" || normalized === "in testing" || normalized === "in review (in testing)") return "in-review";
+    if (normalized === "done" || normalized === "done (closed)") return "closed";
+    if (normalized) return normalized;
+    if (col && col.statusId) return "status:" + String(col.statusId);
+    return "col:" + String((col && col.column) || "");
+  }
+  function columnOrderRank(col) {
+    var key = canonicalColumnKey(col);
+    if (Object.prototype.hasOwnProperty.call(BOARD_COLUMN_ORDER, key)) return BOARD_COLUMN_ORDER[key];
+    return 100 + (Number(col && col.column) || 0);
+  }
+  function itemSortValue(item) {
+    if (item && item.updatedAt) {
+      var ts = Date.parse(item.updatedAt);
+      if (!isNaN(ts)) return ts;
+    }
+    var idNum = Number(item && item.id);
+    if (!isNaN(idNum) && idNum > 0) return idNum;
+    var keyMatch = String((item && item.key) || "").match(/(\d+)/);
+    return keyMatch ? Number(keyMatch[1]) : 0;
+  }
+  function projectColorStyle(projectKey) {
+    var str = String(projectKey || "");
+    var hash = 0;
+    for (var i = 0; i < str.length; i += 1) {
+      hash = ((hash * 31) + str.charCodeAt(i)) % 360;
+    }
+    var hue = (hash * 47 + 205) % 360;
+    return "border-color:hsla(" + hue + ",75%,65%,.42);background:hsla(" + hue + ",75%,55%,.14);color:hsl(" + hue + ",88%,82%)";
+  }
   function renderBoards(state) {
     var el = document.getElementById("boards");
     var projects = state.projects || [];
-    var boardHtml = [];
+    var hasAnyBoard = false;
+    var boardLinks = [];
+    var seenBoardUrl = {};
+    var colMap = {};
+    var colOrder = [];
+    var activeProjectsMap = {};
+    var activeProjectsOrder = [];
+    var totalVisibleItems = 0;
+
     projects.forEach(function (project) {
+      var pKey = String(project.identifier || project.id || project.name || "");
+      var pName = project.name || project.identifier || pKey;
+      var pUrl = project.url || null;
       (project.boards || []).forEach(function (board) {
-        var colsHtml = (board.columns || []).map(function (col) {
-          var cardsHtml = (col.items || []).map(function (item) {
-            var gh = item.ghIssue;
-            var parentGh = item.parentGhIssue;
-            var live = item.live;
-            var titleHtml = gh && gh.number != null
-              ? issueLink(gh.number, item.subject, gh.url)
-              : '<a href="' + esc(item.url) + '" target="_blank" rel="noreferrer">' + esc(item.subject) + '</a>';
-            var parentHtml = "";
-            if (parentGh && parentGh.number != null) {
-              var parentPrimary = parentGh.url
-                ? '<a href="' + esc(parentGh.url) + '" target="_blank" rel="noreferrer">#' + esc(parentGh.number) + '</a>'
-                : '#' + esc(parentGh.number);
-              parentHtml = '<span class="small muted">parent ' + parentPrimary + (item.parentKey ? ' ' + opBadge(item.parentKey, item.parentUrl) : '') + '</span>';
-            } else if (item.parentKey) {
-              parentHtml = '<span class="small muted">parent ' + opBadge(item.parentKey, item.parentUrl) + '</span>';
+        hasAnyBoard = true;
+        if (board.url && !seenBoardUrl[board.url]) {
+          seenBoardUrl[board.url] = true;
+          boardLinks.push({ name: board.name || pName, url: board.url, projectName: pName });
+        }
+        (board.columns || []).forEach(function (col) {
+          var cKey = col.statusId ? "status:" + String(col.statusId) : "name:" + canonicalColumnKey(col);
+          var canonicalName = canonicalColumnKey(col);
+          var merged = colMap[cKey];
+          if (!merged) {
+            merged = {
+              key: cKey,
+              name: BOARD_COLUMN_ORDER[canonicalName] != null ? canonicalName : (col.name || canonicalName),
+              column: col.column,
+              statusId: col.statusId || null,
+              statusColor: col.statusColor || null,
+              isClosed: Boolean(col.isClosed),
+              errors: [],
+              items: [],
+              seenItemKeys: {}
+            };
+            colMap[cKey] = merged;
+            colOrder.push(merged);
+          } else {
+            if (!merged.statusColor && col.statusColor) merged.statusColor = col.statusColor;
+            if (col.isClosed) merged.isClosed = true;
+          }
+          if (col.error) merged.errors.push(pName + ": " + col.error);
+          (col.items || []).forEach(function (item) {
+            var itemProject = item.project || { id: project.id, identifier: pKey, name: pName, url: pUrl };
+            var itemPKey = String(itemProject.identifier || itemProject.id || pKey);
+            var itemPName = itemProject.name || itemProject.identifier || pName;
+            var itemKey = item.key || (itemPKey + ":" + (item.id || item.subject));
+            if (merged.seenItemKeys[itemKey]) return;
+            merged.seenItemKeys[itemKey] = true;
+            var cardItem = {
+              id: item.id,
+              key: item.key,
+              subject: item.subject,
+              status: item.status,
+              type: item.type,
+              url: item.url,
+              updatedAt: item.updatedAt || null,
+              parentKey: item.parentKey,
+              parentUrl: item.parentUrl,
+              ghIssue: item.ghIssue,
+              ghType: item.ghType,
+              ghState: item.ghState,
+              readyForHuman: item.readyForHuman,
+              parentGhIssue: item.parentGhIssue,
+              live: item.live,
+              project: {
+                id: itemProject.id,
+                identifier: itemPKey,
+                name: itemPName,
+                url: itemProject.url || pUrl
+              }
+            };
+            merged.items.push(cardItem);
+            totalVisibleItems += 1;
+            if (!activeProjectsMap[itemPKey]) {
+              activeProjectsMap[itemPKey] = { key: itemPKey, name: itemPName, count: 0 };
+              activeProjectsOrder.push(activeProjectsMap[itemPKey]);
             }
-            return '<div class="board-card">' +
-              '<div class="board-card-title">' + titleHtml + '</div>' +
-              '<div class="board-card-meta">' +
-              opBadge(item.key, item.url) +
-              typeBadge(item.ghType || item.type) +
-              ghStateBadge(item.ghState, item.readyForHuman) +
-              (live && live.state !== "done" ? stateBadge(live.state) : '') +
-              parentHtml +
-              '</div></div>';
-          }).join("");
-          var dot = col.statusColor
-            ? '<span class="board-col-dot" style="background:' + esc(col.statusColor) + '"></span>'
-            : '';
-          return '<div class="board-col">' +
-            '<div class="board-col-head"><span class="row">' + dot + '<span class="board-col-title">' + esc(col.name) + '</span></span>' +
-            '<span class="badge b-neutral">' + esc(col.total != null ? col.total : (col.items || []).length) + '</span></div>' +
-            (col.error ? '<div class="small warn">' + esc(col.error) + '</div>' : '') +
-            '<div class="board-cards">' + (cardsHtml || '<div class="empty small" style="padding:10px">Empty</div>') + '</div>' +
-            '</div>';
-        }).join("");
-        boardHtml.push('<div class="card">' +
-          '<div class="board-head"><h3><a href="' + esc(board.url) + '" target="_blank" rel="noreferrer">' + esc(board.name) + '</a></h3>' +
-          '<span class="badge b-neutral">' + esc(project.name || project.identifier) + '</span>' +
-          projectGithubMetaHtml(project) +
-          '</div>' +
-          (colsHtml ? '<div class="board-cols">' + colsHtml + '</div>' : '<div class="empty small">No board columns</div>') +
-          '</div>');
+            activeProjectsMap[itemPKey].count += 1;
+          });
+        });
       });
     });
-    if (!boardHtml.length) {
+
+    if (!hasAnyBoard) {
       var error = state.openproject && state.openproject.error ? state.openproject.error : "No OpenProject boards.";
       el.innerHTML = '<div class="empty">' + esc(error) + '</div>';
       return;
     }
-    el.innerHTML = boardHtml.join("");
+
+    if (selectedBoardProject !== "all" && !activeProjectsMap[selectedBoardProject]) {
+      selectedBoardProject = "all";
+    }
+
+    colOrder.sort(function (a, b) {
+      var ra = columnOrderRank(a);
+      var rb = columnOrderRank(b);
+      if (ra !== rb) return ra - rb;
+      return String(a.name || "").localeCompare(String(b.name || ""));
+    });
+
+    var filterHtml = "";
+    if (activeProjectsOrder.length > 0) {
+      var buttons = ['<button type="button" class="board-filter' + (selectedBoardProject === "all" ? ' active' : '') + '" data-project="all" onclick="selectBoardProject(this)">All (' + esc(totalVisibleItems) + ')</button>'];
+      activeProjectsOrder.forEach(function (entry) {
+        buttons.push(
+          '<button type="button" class="board-filter' + (selectedBoardProject === entry.key ? ' active' : '') + '" data-project="' + esc(entry.key) + '" onclick="selectBoardProject(this)">' +
+          esc(entry.name) + ' (' + esc(entry.count) + ')</button>'
+        );
+      });
+      filterHtml = '<div class="board-filters">' + buttons.join("") + '</div>';
+    }
+
+    var colsHtml = colOrder.map(function (col) {
+      var filteredItems = selectedBoardProject === "all"
+        ? col.items.slice()
+        : col.items.filter(function (item) { return item.project && item.project.identifier === selectedBoardProject; });
+      filteredItems.sort(function (a, b) {
+        var diff = itemSortValue(b) - itemSortValue(a);
+        if (diff !== 0) return diff;
+        return String(b.key || "").localeCompare(String(a.key || ""));
+      });
+      var cardsHtml = filteredItems.map(function (item) {
+        var gh = item.ghIssue;
+        var parentGh = item.parentGhIssue;
+        var live = item.live;
+        var proj = item.project;
+        var titleHtml = gh && gh.number != null
+          ? issueLink(gh.number, item.subject, gh.url)
+          : '<a href="' + esc(item.url) + '" target="_blank" rel="noreferrer">' + esc(item.subject) + '</a>';
+        var projBadge = proj && proj.name
+          ? (proj.url
+            ? '<a class="board-proj" style="' + projectColorStyle(proj.identifier) + '" href="' + esc(proj.url) + '" target="_blank" rel="noreferrer">' + esc(proj.name) + '</a>'
+            : '<span class="board-proj" style="' + projectColorStyle(proj.identifier) + '">' + esc(proj.name) + '</span>')
+          : '';
+        var parentHtml = "";
+        if (parentGh && parentGh.number != null) {
+          var parentPrimary = parentGh.url
+            ? '<a href="' + esc(parentGh.url) + '" target="_blank" rel="noreferrer">#' + esc(parentGh.number) + '</a>'
+            : '#' + esc(parentGh.number);
+          parentHtml = '<span class="small muted">parent ' + parentPrimary + (item.parentKey ? ' ' + opBadge(item.parentKey, item.parentUrl) : '') + '</span>';
+        } else if (item.parentKey) {
+          parentHtml = '<span class="small muted">parent ' + opBadge(item.parentKey, item.parentUrl) + '</span>';
+        }
+        return '<div class="board-card">' +
+          '<div class="board-card-title">' + titleHtml + '</div>' +
+          '<div class="board-card-meta">' +
+          projBadge +
+          opBadge(item.key, item.url) +
+          typeBadge(item.ghType || item.type) +
+          ghStateBadge(item.ghState, item.readyForHuman) +
+          (live && live.state !== "done" ? stateBadge(live.state) : '') +
+          parentHtml +
+          '</div></div>';
+      }).join("");
+      var dot = col.statusColor
+        ? '<span class="board-col-dot" style="background:' + esc(col.statusColor) + '"></span>'
+        : '';
+      return '<div class="board-col">' +
+        '<div class="board-col-head"><span class="row">' + dot + '<span class="board-col-title">' + esc(col.name) + '</span></span>' +
+        '<span class="badge b-neutral">' + esc(filteredItems.length) + '</span></div>' +
+        (col.errors.length ? '<div class="small warn">' + col.errors.map(esc).join('<br>') + '</div>' : '') +
+        '<div class="board-cards">' + (cardsHtml || '<div class="empty small" style="padding:10px">Empty</div>') + '</div>' +
+        '</div>';
+    }).join("");
+
+    var sourceLinksHtml = boardLinks.map(function (b) {
+      return '<a class="gh-ref" href="' + esc(b.url) + '" target="_blank" rel="noreferrer">' + esc(b.name) + '</a>';
+    }).join(" ");
+
+    el.innerHTML = '<div class="card">' +
+      '<div class="board-head"><h3>All OpenProject Boards</h3>' +
+      filterHtml +
+      (sourceLinksHtml ? '<span class="spacer"></span><span class="row">' + sourceLinksHtml + '</span>' : '') +
+      '</div>' +
+      (colsHtml ? '<div class="board-cols">' + colsHtml + '</div>' : '<div class="empty small">No board columns</div>') +
+      '</div>';
   }
   function renderProjects(state) {
     var projects = state.projects || [];
@@ -2534,6 +2802,12 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     document.getElementById("updated").textContent = "updated " + timeText(state.generatedAt);
     var opLink = document.getElementById("op-link");
     if (state.openproject && state.openproject.baseUrl) opLink.href = state.openproject.baseUrl;
+    var opUserEl = document.getElementById("op-user");
+    if (opUserEl) {
+      var opUser = state.openproject && state.openproject.user;
+      var opUserLabel = opUser && (opUser.login || opUser.name);
+      opUserEl.textContent = opUserLabel ? "OpenProject user:" + opUserLabel : "";
+    }
     var warnings = state.warnings || [];
     document.getElementById("warnings").innerHTML = warnings.length
       ? '<div class="card small warn">' + warnings.map(esc).join("<br>") + '</div>'
