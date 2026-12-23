@@ -343,11 +343,11 @@ export const COMMAND_GROUPS = [
       {
         command: "factory-cli live",
         aliases: ["dashboard"],
-        usage: "factory-cli live [--port 4173] [--host 127.0.0.1]",
+        usage: "factory-cli live [--port 18322] [--host 127.0.0.1]",
         description:
           "Serve the live dashboard at / and this command reference at /docs, over SSE with a JSON snapshot at /api/state.",
         options: [
-          { flag: "--port <n>", description: "Port to listen on (default 4173)." },
+          { flag: "--port <n>", description: "Port to listen on (default 18322)." },
           { flag: "--host <addr>", description: "Host to bind (default 127.0.0.1)." },
           { flag: "--state-dir <dir>", description: "Run journal directory (default ~/.software-factory/runs)." },
           { flag: "--interval <ms>", description: "Refresh interval (default 1500)." },

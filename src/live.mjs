@@ -1144,6 +1144,7 @@ export async function buildLiveState({
     };
   };
   for (const run of runs) {
+    run.orchestrator = enrichAgent(run.orchestrator);
     run.agent = enrichAgent(run.agent);
     run.tasks = run.tasks.map((task) => ({ ...task, agent: enrichAgent(task.agent) }));
   }
@@ -1156,6 +1157,9 @@ export async function buildLiveState({
     }
   }
   reconcileLiveStatuses(runs, agents, closedOpKeys, { herdrAvailable });
+  for (const run of runs) {
+    run.orchestrator = enrichAgent(run.orchestrator);
+  }
 
   const specByProject = new Map();
   for (const run of runs) {
@@ -1602,30 +1606,73 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       return String(a.opKey || "").localeCompare(String(b.opKey || ""));
     });
   }
+  function isRunningAgent(agent) {
+    return Boolean(agent) && (agent.status === "working" || Boolean(agent.providerPause));
+  }
+  function executorHtml(agent) {
+    if (!agent) return "";
+    var role = agent.role || agentRole(agent);
+    var parts = [];
+    if (agent.harness) parts.push(esc(agent.harness));
+    if (agent.model) parts.push(esc(agent.model + (agent.modelSource === "buffer" ? " (buffer)" : "")));
+    return roleBadge(role) +
+      (agent.tabLabel ? '<span class="badge b-neutral">tab ' + esc(agent.tabLabel) + '</span>' : '') +
+      (agent.paneId ? '<span class="badge b-neutral">pane ' + esc(agent.paneId) + '</span>' : '') +
+      (parts.length ? '<span class="agent">' + parts.join(" | ") + '</span>' : '');
+  }
   function activeAssignmentForIssue(issue, agents) {
     var i;
     var issueKey = issue.opKey || (issue.issueNumber != null ? "#" + issue.issueNumber : null);
     if (!issueKey) return null;
     for (i = 0; i < (agents || []).length; i += 1) {
       var agent = agents[i];
+      if (!isRunningAgent(agent)) continue;
       var a = agent.assignment;
       if (!a || !a.task) continue;
       var aKey = a.task.opKey || (a.task.issueNumber != null ? "#" + a.task.issueNumber : null);
       if (aKey !== issueKey) continue;
-      if (a.active || a.state === "waiting_human" || a.state === "retrying") {
+      if (a.active || a.state === "retrying") {
         return {
           paneId: agent.paneId,
+          tabId: agent.tabId,
           tabLabel: agent.tabLabel,
           harness: agent.harness,
           model: agent.model,
           modelSource: agent.modelSource,
           providerPause: agent.providerPause,
+          role: agentRole(agent),
           state: a.state,
           stage: a.stage,
         };
       }
     }
     return null;
+  }
+  function activeExecutorsForRun(run, agents) {
+    var result = [];
+    var seen = {};
+    (agents || []).forEach(function (agent) {
+      if (!isRunningAgent(agent) || seen[agent.paneId]) return;
+      var isOrch = agent.orchestratingRunId === run.runId ||
+        (run.orchestrator && run.orchestrator.paneId === agent.paneId);
+      var isRunWorker = agent.assignment &&
+        agent.assignment.runId === run.runId &&
+        !agent.assignment.task &&
+        (agent.assignment.active || agent.assignment.state === "retrying");
+      if (!isOrch && !isRunWorker) return;
+      seen[agent.paneId] = true;
+      result.push({
+        paneId: agent.paneId,
+        tabId: agent.tabId,
+        tabLabel: agent.tabLabel,
+        harness: agent.harness,
+        model: agent.model,
+        modelSource: agent.modelSource,
+        providerPause: agent.providerPause,
+        role: isOrch ? "orchestrator" : agentRole(agent),
+      });
+    });
+    return result;
   }
   function isActiveState(state) {
     return state === "running" || state === "waiting_agent" || state === "waiting_dependency" || state === "queued" || state === "retrying" || state === "waiting_human";
@@ -1654,52 +1701,55 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     var byProject = {};
     runs.forEach(function (run) {
       var info = projectInfo[run.project];
+      var runExecutors = activeExecutorsForRun(run, agents);
+      var runExecHtml = runExecutors.map(executorHtml).join("");
       var runHtml = "";
       if (!run.spec) {
-        var activeTasks = (run.tasks || []).filter(function (task) {
-          var liveAgent = activeAssignmentForIssue(task, agents) || task.agent;
-          var liveState = liveAgent && liveAgent.state ? liveAgent.state : task.state;
-          return isActiveState(liveState);
-        });
-        if (!isActiveState(run.state) && !activeTasks.length) return;
-        var taskNodes = activeTasks.map(function (task) {
+        var activeTasks = (run.tasks || []).map(function (task) {
+          var liveAgent = activeAssignmentForIssue(task, agents);
+          return liveAgent ? { task: task, liveAgent: liveAgent } : null;
+        }).filter(Boolean);
+        if (!runExecutors.length && !activeTasks.length) return;
+        var taskNodes = activeTasks.map(function (entry) {
+          var task = entry.task;
+          var liveAgent = entry.liveAgent;
           var opSubject = opSubjectText(task.opKey, subjects, task.title);
-          var liveAgent = activeAssignmentForIssue(task, agents) || task.agent;
-          var liveState = liveAgent && liveAgent.state ? liveAgent.state : task.state;
-          var liveStage = liveAgent && liveAgent.stage ? liveAgent.stage : task.stage;
+          var liveState = liveAgent.state || task.state;
+          var liveStage = liveAgent.stage || task.stage;
           return '<div class="tree-node"><div class="tree-row">' +
             '<div class="tree-title">' + issueLink(task.issueNumber, task.title, task.url) + '</div>' +
             '<div class="tree-meta">' +
             (task.opKey ? '<span class="badge b-neutral">' + esc(task.opKey) + '</span>' : '') +
             (opSubject ? '<span class="small muted">' + esc(opSubject) + '</span>' : '') +
-            stateBadge(liveState || "unknown") + stageBadge(liveStage) + agentText(liveAgent) +
+            stateBadge(liveState || "unknown") + stageBadge(liveStage) + executorHtml(liveAgent) +
             '</div>' + pauseNotice(liveAgent) +
             '</div></div>';
         }).join("");
         runHtml = '<div class="tree-node"><div class="tree-row">' +
           '<div class="tree-title">' + esc(run.detail || run.stage || run.runId) + '</div>' +
           '<div class="tree-meta">' + stateBadge(run.state) + stageBadge(run.stage) +
+          runExecHtml +
           '<span class="small muted">' + esc(run.runId) + '</span></div>' +
           '</div>' + (taskNodes ? '<div class="tree-children">' + taskNodes + '</div>' : '') + '</div>';
       } else {
         var issues = collectSpecIssues(run.spec.number, run.opKey, allRuns, info);
-        var activeIssues = issues.filter(function (issue) {
-          var liveAgent = activeAssignmentForIssue(issue, agents) || issue.agent;
-          var liveState = liveAgent && liveAgent.state ? liveAgent.state : issue.state;
-          return isActiveState(liveState);
-        });
-        if (!isActiveState(run.state) && !activeIssues.length) return;
-        var issueNodes = activeIssues.map(function (issue) {
+        var activeIssues = issues.map(function (issue) {
+          var liveAgent = activeAssignmentForIssue(issue, agents);
+          return liveAgent ? { issue: issue, liveAgent: liveAgent } : null;
+        }).filter(Boolean);
+        if (!runExecutors.length && !activeIssues.length) return;
+        var issueNodes = activeIssues.map(function (entry) {
+          var issue = entry.issue;
+          var liveAgent = entry.liveAgent;
           var opSubject = opSubjectText(issue.opKey, subjects, issue.title);
-          var liveAgent = activeAssignmentForIssue(issue, agents) || issue.agent;
-          var liveState = liveAgent && liveAgent.state ? liveAgent.state : issue.state;
-          var liveStage = liveAgent && liveAgent.stage ? liveAgent.stage : issue.stage;
+          var liveState = liveAgent.state || issue.state;
+          var liveStage = liveAgent.stage || issue.stage;
           return '<div class="tree-node"><div class="tree-row">' +
             '<div class="tree-title">' + issueLink(issue.issueNumber, issue.title, issue.url) + '</div>' +
             '<div class="tree-meta">' +
             (issue.opKey ? '<span class="badge b-neutral">' + esc(issue.opKey) + '</span>' : '') +
             (opSubject ? '<span class="small muted">' + esc(opSubject) + '</span>' : '') +
-            stateBadge(liveState || "unknown") + stageBadge(liveStage) + agentText(liveAgent) +
+            stateBadge(liveState || "unknown") + stageBadge(liveStage) + executorHtml(liveAgent) +
             '</div>' + pauseNotice(liveAgent) +
             '</div></div>';
         }).join("");
@@ -1711,6 +1761,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
           (run.opKey ? '<span class="badge b-neutral">' + esc(run.opKey) + '</span>' : '') +
           (specSubject ? '<span class="small muted">' + esc(specSubject) + '</span>' : '') +
           stateBadge(run.state) + stageBadge(run.stage) +
+          runExecHtml +
           (run.detail ? '<span class="small muted">' + esc(run.detail) + '</span>' : '') +
           '</div></div>' +
           (issueNodes ? '<div class="tree-children">' + issueNodes + '</div>' : '') +
@@ -2057,7 +2108,7 @@ function sendJson(res, statusCode, payload) {
 }
 
 export async function startLiveServer({
-  port = Number(process.env.FACTORY_LIVE_PORT || 4173),
+  port = Number(process.env.FACTORY_LIVE_PORT || 18322),
   host = "127.0.0.1",
   env = process.env,
   exec = defaultExec,

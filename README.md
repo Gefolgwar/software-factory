@@ -29,10 +29,10 @@ Start the single live panel for every OpenProject project:
 
 ```powershell
 factory-cli live
-# http://127.0.0.1:4173
+# http://127.0.0.1:18322
 ```
 
-Useful flags: `--port 4173`, `--host 127.0.0.1`, `--state-dir <dir>`, `--interval 1500` (refresh ms), and `--no-model-detect`. The panel reads the append-only run journal from `~/.software-factory/runs/*.jsonl` (override with `FACTORY_STATE_DIR`), `herdr api snapshot`, and the OpenProject API. Model names are detected best-effort from agent pane buffers; pin a model manually by adding `{"<pane-id>": "<model>"}` to `~/.software-factory/agent-models.json`.
+Useful flags: `--port 18322`, `--host 127.0.0.1`, `--state-dir <dir>`, `--interval 1500` (refresh ms), and `--no-model-detect`. The panel reads the append-only run journal from `~/.software-factory/runs/*.jsonl` (override with `FACTORY_STATE_DIR`), `herdr api snapshot`, and the OpenProject API. Model names are detected best-effort from agent pane buffers; pin a model manually by adding `{"<pane-id>": "<model>"}` to `~/.software-factory/agent-models.json`.
 
 `scripts/setup.ps1` runs `scripts/provision-live-link.ps1`, which places a `Factory Live` link on the OpenProject user profile (the `gefolgwar` login by default) and removes old project-overview widgets. Re-run that script at any time to refresh the link (for example after changing the port).
 

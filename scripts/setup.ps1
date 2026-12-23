@@ -6,7 +6,7 @@ param(
   [string]$ProjectName = "Software Factory",
   [string]$UserLogin = "",
   [string]$TargetRepo = "",
-  [int]$LivePort = 4173,
+  [int]$LivePort = 18322,
   [switch]$LinkOrchestratorOnly = $true
 )
 

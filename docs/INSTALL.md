@@ -74,12 +74,12 @@ Restart your Herdr session / terminal afterwards so the new `OPENPROJECT_BASE_UR
 1. Start one live panel for all OpenProject projects:
    ```powershell
    factory-cli live
-   # http://127.0.0.1:4173
+   # http://127.0.0.1:18322
    ```
    Use `--port`, `--host`, `--state-dir`, `--interval`, and `--no-model-detect` as needed. Keep it running in a dedicated Herdr pane or terminal.
 2. Add the link to the OpenProject user profile:
    ```powershell
-   powershell -ExecutionPolicy Bypass -File .\scripts\provision-live-link.ps1 -Port 4173 -UserLogin gefolgwar
+   powershell -ExecutionPolicy Bypass -File .\scripts\provision-live-link.ps1 -Port 18322 -UserLogin gefolgwar
    ```
    The script is idempotent, removes old `Factory Live` project-overview widgets, creates a `Factory Live` user custom field, and sets its Markdown link value for the selected user. `scripts/setup.ps1 -WithOpenProject` runs it automatically.
 3. The panel reads the append-only journal in `~/.software-factory/runs/*.jsonl` (override with `FACTORY_STATE_DIR`), plus `herdr api snapshot` and the OpenProject API. If Herdr or OpenProject is temporarily unavailable, the panel keeps showing journal runs and a warning.

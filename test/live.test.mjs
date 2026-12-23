@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import { createRunJournal } from "../src/journal.mjs";
-import { buildLiveState, detectModelFromText, detectProviderPause, nestWorkPackages, startLiveServer } from "../src/live.mjs";
+import { buildLiveState, detectModelFromText, detectProviderPause, nestWorkPackages, renderDashboardHtml, startLiveServer } from "../src/live.mjs";
 
 function createHerdrExec({ modelText = "Using claude-sonnet-4 for this task" } = {}) {
   return async (cmd, args) => {
@@ -1519,6 +1520,133 @@ describe("live state aggregation", () => {
       else process.env.OPENPROJECT_API_TOKEN = prevToken;
       if (prevUrl === undefined) delete process.env.OPENPROJECT_BASE_URL;
       else process.env.OPENPROJECT_BASE_URL = prevUrl;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("renders only currently executing work in Projects & issues with executor role, tab, and pane", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-run-projects-"));
+    try {
+      const journal = createRunJournal({
+        runId: "sf-projects-view",
+        base: { project: "examde", mode: "fix", orchestrator: { paneId: "wK:p1", workspaceId: "wK" } },
+        dir,
+        now: () => new Date("2026-01-01T00:00:00.000Z"),
+      });
+      await journal.emit({
+        stage: "review",
+        state: "running",
+        spec: { number: 460, title: "Fix: Restore tests", url: "http://gh/460" },
+        opKey: "OP#46",
+        detail: "8 finding(s) reported; starting findings engine",
+      });
+      await journal.emit({
+        stage: "review",
+        task: { issueNumber: 476, title: "Stale released task", url: "http://gh/476", opKey: "OP#61" },
+        state: "running",
+        agent: { paneId: "wK:p4", harness: "opencode", model: null },
+        agentReleased: true,
+        detail: "Agent finished; running verification checks",
+      });
+      await journal.emit({
+        stage: "review",
+        task: { issueNumber: 477, title: "Active finding task", url: "http://gh/477", opKey: "OP#62" },
+        state: "running",
+        agent: { paneId: "wK:p3", harness: "opencode", model: null },
+        detail: "Fixer agent is working on the finding",
+      });
+
+      const state = await buildLiveState({
+        env: {},
+        stateDir: dir,
+        exec: async (cmd, args) => {
+          if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
+          if (args[0] === "api" && args[1] === "snapshot") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({
+                result: {
+                  snapshot: {
+                    agents: [
+                      {
+                        pane_id: "wK:p1",
+                        tab_id: "wK:t1",
+                        agent: "opencode",
+                        agent_status: "working",
+                        workspace_id: "wK",
+                        terminal_title_stripped: "OC | Resume factory spec #460",
+                      },
+                      {
+                        pane_id: "wK:p3",
+                        tab_id: "wK:t3",
+                        agent: "opencode",
+                        agent_status: "working",
+                        workspace_id: "wK",
+                        terminal_title_stripped: "OpenCode",
+                      },
+                      {
+                        pane_id: "wK:p4",
+                        tab_id: "wK:t4",
+                        agent: "opencode",
+                        agent_status: "idle",
+                        workspace_id: "wK",
+                        terminal_title_stripped: "OpenCode",
+                      },
+                    ],
+                    tabs: [
+                      { tab_id: "wK:t1", workspace_id: "wK", label: "1o" },
+                      { tab_id: "wK:t3", workspace_id: "wK", label: "2o" },
+                      { tab_id: "wK:t4", workspace_id: "wK", label: "3o" },
+                    ],
+                    workspaces: [{ workspace_id: "wK", label: "ExamDE" }],
+                  },
+                },
+              }),
+            };
+          }
+          if (args[0] === "agent" && args[1] === "read") {
+            return { exitCode: 0, stderr: "", stdout: "  Build · deepseek-v4.1-flash\n" };
+          }
+          throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
+        },
+        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+        detectModels: true,
+      });
+
+      assert.equal(state.runs[0].orchestrator.tabLabel, "1o");
+      assert.equal(state.runs[0].orchestrator.harness, "opencode");
+
+      const html = renderDashboardHtml();
+      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+      assert.ok(scriptMatch);
+      const elements = new Map();
+      const getEl = (id) => {
+        if (!elements.has(id)) elements.set(id, { innerHTML: "", textContent: "", className: "", href: "" });
+        return elements.get(id);
+      };
+      const sandbox = {
+        document: { getElementById: getEl },
+        setInterval: () => {},
+        fetch: async () => ({ json: async () => ({}) }),
+        Date,
+      };
+      vm.runInNewContext(scriptMatch[1], sandbox);
+      sandbox.renderRunProjects(state);
+
+      const rendered = getEl("run-projects").innerHTML;
+      assert.match(rendered, /#460 Fix: Restore tests/);
+      assert.match(rendered, /orchestrator/);
+      assert.match(rendered, /tab 1o/);
+      assert.match(rendered, /pane wK:p1/);
+      assert.match(rendered, /#477 Active finding task/);
+      assert.match(rendered, /expert/);
+      assert.match(rendered, /tab 2o/);
+      assert.match(rendered, /pane wK:p3/);
+      assert.match(rendered, /opencode \| deepseek-v4\.1-flash/);
+      assert.doesNotMatch(rendered, /#476 Stale released task/);
+      assert.doesNotMatch(rendered, /pane wK:p4/);
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

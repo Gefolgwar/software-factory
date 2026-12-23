@@ -1,5 +1,5 @@
 param(
-  [int]$Port = 4173,
+  [int]$Port = 18322,
   [string]$LiveUrl = "",
   [string]$Container = "openproject",
   [string]$UserLogin = "gefolgwar",

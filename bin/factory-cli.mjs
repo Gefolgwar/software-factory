@@ -567,7 +567,7 @@ async function handleLive(rest, deps = {}) {
     strict: true,
   });
   const server = await startLiveServer({
-    port: parseIntOpt(values.port) ?? Number(process.env.FACTORY_LIVE_PORT || 4173),
+    port: parseIntOpt(values.port) ?? Number(process.env.FACTORY_LIVE_PORT || 18322),
     ...(values.host ? { host: values.host } : {}),
     ...(values["state-dir"] ? { stateDir: values["state-dir"] } : {}),
     ...(values.interval ? { pollIntervalMs: parseIntOpt(values.interval) } : {}),
