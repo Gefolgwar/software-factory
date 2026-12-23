@@ -303,6 +303,14 @@ describe("factory pipeline", () => {
           createdSubEdges.push({ parentNumber: Number(subMatch[1]), subIssueId: body.sub_issue_id });
           return { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
         }
+        const issuePatchMatch = endpoint.match(/issues\/(\d+)$/);
+        if (args[0] === "api" && issuePatchMatch && args.includes("PATCH")) {
+          const found = createdGhIssues.find((i) => i.number === Number(issuePatchMatch[1]));
+          const patch = JSON.parse(opts.input);
+          if (patch.body !== undefined) found.body = patch.body;
+          if (patch.title !== undefined) found.title = patch.title;
+          return { exitCode: 0, stdout: JSON.stringify(found), stderr: "" };
+        }
         const issueGetMatch = endpoint.match(/issues\/(\d+)$/);
         if (args[0] === "api" && issueGetMatch && !args.includes("POST")) {
           const found = createdGhIssues.find((i) => i.number === Number(issueGetMatch[1]));
@@ -408,7 +416,8 @@ describe("factory pipeline", () => {
 
         assert.equal(published.ok, true);
         assert.equal(published.specIssue.number, 100);
-        assert.deepEqual(createdGhIssues[0].labels, ["spec", "ready-for-agent"]);
+        assert.deepEqual(createdGhIssues[0].labels, ["spec", "feat", "ready-for-agent"]);
+        assert.deepEqual(createdGhIssues[1].labels, ["task", "ready-for-agent"]);
         assert.equal(published.opParent.key, "OP#10");
         assert.equal(published.tickets.length, 2);
         assert.equal(published.tickets[0].issueNumber, 101);
@@ -421,7 +430,10 @@ describe("factory pipeline", () => {
         assert.equal(createdBlockers.length, 1);
         assert.deepEqual(createdBlockers[0], { issueNumber: 102, blockerId: 5101 });
 
-        // Verify OpenProject parent & child work packages + activity links + blocked relation
+        // Verify OpenProject parent & child work packages + [#N] prefixes + activity links + blocked relation
+        assert.equal(createdWorkPackages[0].payload.subject, "[#100] Spec: Audit Log");
+        assert.equal(createdWorkPackages[1].payload.subject, "[#101] 1. Audit serializer");
+        assert.equal(createdWorkPackages[2].payload.subject, "[#102] 2. Audit CLI integration");
         assert.equal(createdWorkPackages[0].payload._links.type.href, "/api/v3/types/4");
         assert.equal(createdWorkPackages[1].payload._links.type.href, "/api/v3/types/1");
         assert.equal(createdWorkPackages[1].payload._links.parent.href, "/api/v3/work_packages/10");
@@ -437,6 +449,141 @@ describe("factory pipeline", () => {
 
         // Zero repo MD clutter
         assert.deepEqual(readdirSync(dir).sort(), [".claude", "docs"]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("uses GitHub-first OpenProject types (fix/task/review) when available in the OpenProject project", async () => {
+      const dir = createContributionRepo("# Contribution Guidelines\nUse ESM and node:test.\n");
+      mkdirSync(path.join(dir, ".claude"), { recursive: true });
+      writeFileSync(
+        path.join(dir, ".claude", "factory.json"),
+        JSON.stringify({
+          openproject: {
+            project: "software-factory",
+            types: { parent: "feat", subTask: "task" },
+            statuses: {
+              todo: "open",
+              inProgress: "in-progress",
+              inReview: "in-review",
+              done: "closed",
+              blocked: "blocked",
+              archived: "archived",
+            },
+          },
+          git: { defaultBranch: "main" },
+          checks: { test: "npm test", lint: "npm run lint" },
+        }),
+        "utf8"
+      );
+
+      let nextGhNumber = 200;
+      let nextOpId = 20;
+      const createdGhIssues = [];
+      const createdWorkPackages = [];
+
+      const mockExec = async (_cmd, args, opts) => {
+        const endpoint = args[1] || "";
+        if (args[0] === "api" && endpoint === "repos/Gefolgwar/software-factory/issues" && args.includes("POST")) {
+          const body = JSON.parse(opts.input);
+          const num = nextGhNumber++;
+          const record = {
+            id: 6000 + num,
+            number: num,
+            title: body.title,
+            body: body.body,
+            labels: body.labels || [],
+            html_url: `https://github.com/Gefolgwar/software-factory/issues/${num}`,
+          };
+          createdGhIssues.push(record);
+          return { exitCode: 0, stdout: JSON.stringify(record), stderr: "" };
+        }
+        if (args[0] === "api" && /issues\/\d+\/sub_issues$/.test(endpoint) && args.includes("POST")) {
+          return { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+        }
+        const patchMatch = endpoint.match(/issues\/(\d+)$/);
+        if (args[0] === "api" && patchMatch && args.includes("PATCH")) {
+          const found = createdGhIssues.find((i) => i.number === Number(patchMatch[1]));
+          const patch = JSON.parse(opts.input);
+          if (patch.body !== undefined) found.body = patch.body;
+          return { exitCode: 0, stdout: JSON.stringify(found), stderr: "" };
+        }
+        throw new Error(`Unexpected gh call: ${args.join(" ")}`);
+      };
+
+      const mockFetch = async (url, init = {}) => {
+        if (url.includes("/api/v3/projects?filters=")) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ _embedded: { elements: [{ id: 7, identifier: "software-factory" }] } }) };
+        }
+        if (url.endsWith("/api/v3/projects/7/types")) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              _embedded: {
+                elements: [
+                  { id: 10, name: "feat", _links: { self: { href: "/api/v3/types/10" } } },
+                  { id: 11, name: "fix", _links: { self: { href: "/api/v3/types/11" } } },
+                  { id: 12, name: "task", _links: { self: { href: "/api/v3/types/12" } } },
+                  { id: 13, name: "review", _links: { self: { href: "/api/v3/types/13" } } },
+                ],
+              },
+            }),
+          };
+        }
+        if (url.endsWith("/api/v3/work_packages") && init.method === "POST") {
+          const payload = JSON.parse(init.body);
+          const id = nextOpId++;
+          createdWorkPackages.push({ id, payload });
+          return { ok: true, status: 201, text: async () => JSON.stringify({ id, subject: payload.subject }) };
+        }
+        if (/\/api\/v3\/work_packages\/\d+\/activities$/.test(url) && init.method === "POST") {
+          return { ok: true, status: 201, text: async () => JSON.stringify({ id: 901 }) };
+        }
+        throw new Error(`Unexpected fetch: ${init.method} ${url}`);
+      };
+
+      try {
+        const published = await publishPlan({
+          cwd: dir,
+          repo: "Gefolgwar/software-factory",
+          mode: "fix",
+          spec: {
+            title: "Fix: Crash on empty payload",
+            problem: "Crashes on empty payload.",
+            solution: "Guard null input.",
+            userStories: ["US-1: Handle empty payload safely"],
+            testingDecisions: "Verify via node:test.",
+          },
+          tickets: [
+            {
+              id: "T1",
+              title: "Guard null input",
+              storyRefs: ["US-1"],
+              acceptanceCriteria: ["Returns error cleanly"],
+              blockedBy: [],
+            },
+            {
+              id: "T2",
+              title: "Review finding",
+              labels: ["factory:review"],
+              storyRefs: ["US-1"],
+              acceptanceCriteria: ["Addresses review finding"],
+              blockedBy: [],
+            },
+          ],
+          env: { OPENPROJECT_BASE_URL: "https://openproject.example.com", OPENPROJECT_API_TOKEN: "secret" },
+          exec: mockExec,
+          fetch: mockFetch,
+        });
+
+        assert.equal(published.ok, true);
+        assert.deepEqual(createdGhIssues[0].labels, ["spec", "fix", "ready-for-agent"]);
+        assert.equal(createdWorkPackages[0].payload._links.type.href, "/api/v3/types/11");
+        assert.equal(createdWorkPackages[0].payload.subject, "[#200] Fix: Crash on empty payload");
+        assert.equal(createdWorkPackages[1].payload._links.type.href, "/api/v3/types/12");
+        assert.equal(createdWorkPackages[2].payload._links.type.href, "/api/v3/types/13");
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

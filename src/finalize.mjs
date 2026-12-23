@@ -1,7 +1,7 @@
 import { createGitHubClient } from "./github.mjs";
 import { createOpenProjectClient } from "./openproject.mjs";
 import { safeEmit } from "./journal.mjs";
-import { defaultExec, loadConfig } from "./shared.mjs";
+import { defaultExec, extractOpenProjectKey, loadConfig } from "./shared.mjs";
 
 function extractFixReports(comments) {
   return (comments || [])
@@ -238,9 +238,36 @@ export async function runFinalize({
   await gh.closeIssue(parentIssueNumber, { comment: summaryBody });
 
   let openProjectStatus = null;
+  const archivedSubtasks = [];
   if (op && opParentKey) {
-    const transitioned = await op.transitionWorkPackage(opParentKey, "done");
+    const childOpKeys = new Set();
+    for (const sub of subIssues) {
+      if (sub.state !== "closed") continue;
+      const key = extractOpenProjectKey(sub);
+      if (key) childOpKeys.add(key);
+    }
+    try {
+      const parentWp = await op.getWorkPackage(opParentKey);
+      for (const sub of parentWp?.subtasks || []) {
+        if (sub?.key) childOpKeys.add(sub.key);
+      }
+    } catch {
+      // Best-effort child discovery when OpenProject parent lookup is unavailable.
+    }
+
+    const transitioned = await op.transitionWorkPackage(opParentKey, "archived", {
+      fallbackStatus: "done",
+    });
     openProjectStatus = transitioned.status;
+
+    for (const childKey of childOpKeys) {
+      try {
+        await op.transitionWorkPackage(childKey, "archived", { fallbackStatus: "done" });
+        archivedSubtasks.push(childKey);
+      } catch {
+        // Keep finalizing even if a child work package cannot be transitioned.
+      }
+    }
   }
 
   await safeEmit(journal, {
@@ -249,7 +276,7 @@ export async function runFinalize({
     stage: "done",
     state: "done",
     opKey: opParentKey || null,
-    detail: "Spec closed and OpenProject marked done",
+    detail: "Spec closed and OpenProject archived",
   });
 
   return {
@@ -258,6 +285,7 @@ export async function runFinalize({
     parentIssueNumber: Number(parentIssueNumber),
     opParentKey: opParentKey || null,
     openProjectStatus,
+    archivedSubtasks,
     specClosed: true,
     summaryComment: summaryBody,
     closedTickets,

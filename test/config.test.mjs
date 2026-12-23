@@ -138,4 +138,16 @@ describe(".claude/factory.json config schema validation", () => {
     assert.equal(badRes.valid, false);
     assert.ok(badRes.errors.some((e) => e.field === "maxConcurrency"));
   });
+
+  it("supports optional openproject.statuses.archived", () => {
+    const res = validateFactoryConfig({
+      ...validConfig,
+      openproject: {
+        ...validConfig.openproject,
+        statuses: { ...validConfig.openproject.statuses, archived: "archived" },
+      },
+    });
+    assert.equal(res.valid, true);
+    assert.equal(res.config.openproject.statuses.archived, "archived");
+  });
 });

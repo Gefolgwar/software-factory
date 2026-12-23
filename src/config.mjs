@@ -66,6 +66,15 @@ export function validateFactoryConfig(raw) {
           });
         }
       }
+      if (
+        raw.openproject.statuses.archived !== undefined &&
+        !isNonEmptyProjectRef(raw.openproject.statuses.archived)
+      ) {
+        errors.push({
+          field: "openproject.statuses.archived",
+          message: "openproject.statuses.archived must be a non-empty string or positive integer when provided.",
+        });
+      }
     }
     if (
       raw.openproject.timeEntryActivity !== undefined &&
@@ -161,9 +170,14 @@ export function validateFactoryConfig(raw) {
           parent: String(raw.openproject.types.parent).trim(),
           subTask: String(raw.openproject.types.subTask).trim(),
         },
-        statuses: Object.fromEntries(
-          REQUIRED_STATUSES.map((k) => [k, String(raw.openproject.statuses[k]).trim()])
-        ),
+        statuses: {
+          ...Object.fromEntries(
+            REQUIRED_STATUSES.map((k) => [k, String(raw.openproject.statuses[k]).trim()])
+          ),
+          ...(raw.openproject.statuses.archived !== undefined
+            ? { archived: String(raw.openproject.statuses.archived).trim() }
+            : {}),
+        },
         ...(raw.openproject.timeEntryActivity !== undefined
           ? { timeEntryActivity: String(raw.openproject.timeEntryActivity).trim() }
           : {}),

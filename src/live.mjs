@@ -2,7 +2,14 @@ import http from "node:http";
 import { open, readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { defaultExec, readWindowsUserEnvVar, refreshOpenProjectEnvOn401 } from "./shared.mjs";
+import {
+  defaultExec,
+  readWindowsUserEnvVar,
+  refreshOpenProjectEnvOn401,
+  resolveGithubState,
+  resolveGithubType,
+  stripGithubPrefix,
+} from "./shared.mjs";
 import { readRunEvents, resolveStateDir } from "./journal.mjs";
 import { renderDocsHtml } from "./commands.mjs";
 
@@ -78,7 +85,7 @@ function lowerFirst(text) {
 }
 
 function isClosedOpStatus(status) {
-  return /^(closed|rejected|done)$/i.test(String(status ?? "").trim());
+  return /^(closed|rejected|done|archived)$/i.test(String(status ?? "").trim());
 }
 
 function isPaneAssignedToTask(pane, run, task) {
@@ -641,7 +648,7 @@ async function readOpenProjectState({ env, exec, fetch: fetchFn, cache }) {
   }
 
   const ghLinkCache = (cache.ghLinks ??= new Map());
-  async function readGithubIssue(wpId, descriptionRaw) {
+  async function readGithubIssue(wpId, descriptionRaw, subjectRaw = "") {
     const descMatch = String(descriptionRaw ?? "").match(
       /GitHub:[^\n]*?(https?:\/\/[^\s)\]]+\/issues\/(\d+))/i
     );
@@ -667,6 +674,12 @@ async function readOpenProjectState({ env, exec, fetch: fetchFn, cache }) {
       }
     } catch {
       value = null;
+    }
+    if (!value) {
+      const subjectMatch = String(subjectRaw ?? "").match(/^\s*\[#(\d+)\]/);
+      if (subjectMatch) {
+        value = { number: Number(subjectMatch[1]), url: null };
+      }
     }
     ghLinkCache.set(wpId, { at, value });
     return value;
@@ -698,7 +711,7 @@ async function readOpenProjectState({ env, exec, fetch: fetchFn, cache }) {
             parentKey: extractParentKey(wp._links?.parent?.href),
             updatedAt: wp.updatedAt ?? null,
             url: `${baseUrl}/work_packages/${wp.id}`,
-            ghIssue: await readGithubIssue(wp.id, wp.description?.raw),
+            ghIssue: await readGithubIssue(wp.id, wp.description?.raw, wp.subject),
             live: null,
           }))
         );
@@ -996,23 +1009,77 @@ async function resolveProjectGithubRepo({ project, runs, agents, exec, env }) {
   return null;
 }
 
-async function readGithubRepoStats({ repo, exec, env, cache }) {
-  if (!repo || !repo.includes("/")) return null;
+async function readGithubRepoSnapshot({ repo, issueNumbers = [], exec, env, cache }) {
+  if (!repo || !repo.includes("/")) return { stats: null, openIssues: [], issuesByNumber: new Map() };
+  const uniqueExtras = [...new Set(
+    (issueNumbers || [])
+      .map((n) => Number(n))
+      .filter((n) => Number.isInteger(n) && n > 0)
+  )].sort((a, b) => a - b);
+  const cacheKey = `${repo}|${uniqueExtras.join(",")}`;
   const nowMs = Date.now();
-  const cached = cache.get(repo);
+  const cached = cache.get(cacheKey);
   if (cached && nowMs - cached.at < GITHUB_CACHE_TTL_MS) {
     return cached.value;
   }
+
   const [owner, name] = repo.split("/", 2);
-  const query = `query { repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { nameWithOwner url openIssues: issues(states: OPEN) { totalCount } closedIssues: issues(states: CLOSED) { totalCount } openPrs: pullRequests(states: OPEN) { totalCount } mergedPrs: pullRequests(states: MERGED) { totalCount } } }`;
-  let value = null;
+  const issueFields =
+    "number title state url body labels(first: 20) { nodes { name } } parent { number title state url } blockedBy(first: 20) { nodes { number state } }";
+  const extraAliases = uniqueExtras
+    .slice(0, 60)
+    .map((num) => `i${num}: issue(number: ${num}) { ${issueFields} }`)
+    .join(" ");
+  const query = `query { repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { nameWithOwner url openIssues: issues(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) { totalCount nodes { ${issueFields} } } closedIssues: issues(states: CLOSED) { totalCount } openPrs: pullRequests(states: OPEN) { totalCount } mergedPrs: pullRequests(states: MERGED) { totalCount } ${extraAliases} } }`;
+
+  const normalizeIssueNode = (node) => {
+    if (!node || node.number == null) return null;
+    const labels = (node.labels?.nodes || []).map((l) => l?.name).filter(Boolean);
+    const openBlockers = (node.blockedBy?.nodes || [])
+      .filter((b) => String(b?.state || "").toUpperCase() !== "CLOSED")
+      .map((b) => Number(b.number));
+    const parent = node.parent && node.parent.number != null
+      ? {
+          number: Number(node.parent.number),
+          title: node.parent.title || "",
+          state: String(node.parent.state || "OPEN").toLowerCase(),
+          url: node.parent.url || null,
+        }
+      : null;
+    const rawState = String(node.state || "OPEN").toLowerCase();
+    const { state: ghState, readyForHuman } = resolveGithubState({
+      state: rawState,
+      labels,
+      openBlockers,
+    });
+    const ghType = resolveGithubType({
+      labels,
+      body: node.body || "",
+      title: node.title || "",
+      isSubtask: Boolean(parent),
+    });
+    return {
+      number: Number(node.number),
+      title: node.title || "",
+      url: node.url || `https://github.com/${repo}/issues/${node.number}`,
+      rawState,
+      state: ghState,
+      readyForHuman,
+      type: ghType,
+      labels,
+      openBlockers,
+      parent,
+    };
+  };
+
+  let value = { stats: null, openIssues: [], hasOpenIssueNodes: false, issuesByNumber: new Map() };
   try {
     const res = await exec("gh", ["api", "graphql", "-f", `query=${query}`], { env });
     if (res.exitCode === 0) {
       const parsed = parseLastJson(res.stdout);
       const repoData = parsed?.data?.repository;
       if (repoData) {
-        value = {
+        const stats = {
           repo: repoData.nameWithOwner || repo,
           url: repoData.url || `https://github.com/${repo}`,
           openIssues: repoData.openIssues?.totalCount ?? 0,
@@ -1020,13 +1087,130 @@ async function readGithubRepoStats({ repo, exec, env, cache }) {
           openPrs: repoData.openPrs?.totalCount ?? 0,
           mergedPrs: repoData.mergedPrs?.totalCount ?? 0,
         };
+        const issuesByNumber = new Map();
+        const openIssues = [];
+        const hasOpenIssueNodes = Array.isArray(repoData.openIssues?.nodes);
+        for (const node of repoData.openIssues?.nodes ?? []) {
+          const item = normalizeIssueNode(node);
+          if (!item) continue;
+          issuesByNumber.set(item.number, item);
+          openIssues.push(item);
+        }
+        for (const num of uniqueExtras) {
+          const item = normalizeIssueNode(repoData[`i${num}`]);
+          if (item) {
+            issuesByNumber.set(item.number, item);
+          }
+        }
+        value = { stats, openIssues, hasOpenIssueNodes, issuesByNumber };
       }
     }
   } catch {
-    value = cached?.value ?? null;
+    value = cached?.value ?? value;
   }
-  cache.set(repo, { at: nowMs, value });
+  cache.set(cacheKey, { at: nowMs, value });
   return value;
+}
+
+function normalizeOpStatusToCanonical(status) {
+  const s = String(status ?? "").trim().toLowerCase();
+  if (!s) return "open";
+  if (s === "archived") return "archived";
+  if (s === "closed" || s === "done" || s === "rejected") return "closed";
+  if (s === "blocked" || s === "on hold") return "blocked";
+  if (s === "in-review" || s === "in review" || s === "in testing" || s === "tested") return "in-review";
+  if (s === "in-progress" || s === "in progress" || s === "developed") return "in-progress";
+  return "open";
+}
+
+function buildOpenProjectTasks({ openIssues, flatWorkPackages, opByGhNumber, wpByKey }) {
+  const nodesByKey = new Map();
+  const rootOrder = [];
+  const seenOpKeys = new Set();
+
+  for (const issue of openIssues) {
+    const linkedWp = opByGhNumber.get(issue.number) || null;
+    if (linkedWp?.key) seenOpKeys.add(linkedWp.key);
+    const parentNumber = issue.parent?.number ?? null;
+    const nodeKey = `gh:${issue.number}`;
+    nodesByKey.set(nodeKey, {
+      key: linkedWp?.key ?? null,
+      ghIssue: { number: issue.number, url: issue.url },
+      title: issue.title,
+      subject: issue.title,
+      type: issue.type,
+      state: issue.state,
+      readyForHuman: issue.readyForHuman,
+      labels: issue.labels,
+      openBlockers: issue.openBlockers,
+      parentGhNumber: parentNumber,
+      parentKey: linkedWp?.parentKey ?? null,
+      url: linkedWp?.url ?? null,
+      opStatus: linkedWp?.status ?? null,
+      live: linkedWp?.live ?? null,
+      unlinkedOp: false,
+      children: [],
+    });
+    rootOrder.push(nodeKey);
+  }
+
+  const roots = [];
+  for (const nodeKey of rootOrder) {
+    const node = nodesByKey.get(nodeKey);
+    const parentNodeKey = node.parentGhNumber != null ? `gh:${node.parentGhNumber}` : null;
+    const parentNode = parentNodeKey && parentNodeKey !== nodeKey ? nodesByKey.get(parentNodeKey) : null;
+    if (parentNode) {
+      parentNode.children.push(node);
+    } else {
+      roots.push(node);
+    }
+  }
+
+  // Include open OpenProject work packages that have no GitHub link (flagged as unlinked).
+  const unlinkedOpenWps = [];
+  for (const wp of flatWorkPackages) {
+    if (seenOpKeys.has(wp.key)) continue;
+    if (wp.ghIssue?.number != null) continue;
+    if (isClosedOpStatus(wp.status)) continue;
+    unlinkedOpenWps.push(wp);
+  }
+  const nestedUnlinked = nestWorkPackages(unlinkedOpenWps);
+  const mapUnlinked = (wp, isSubtask = false) => ({
+    key: wp.key,
+    ghIssue: null,
+    title: stripGithubPrefix(wp.subject),
+    subject: stripGithubPrefix(wp.subject),
+    type: resolveGithubType({
+      title: wp.subject,
+      mode: wp.mode,
+      type: wp.type,
+      isSubtask: isSubtask || Boolean(wp.parentKey),
+    }),
+    state: normalizeOpStatusToCanonical(wp.status),
+    readyForHuman: false,
+    labels: [],
+    openBlockers: [],
+    parentGhNumber: null,
+    parentKey: wp.parentKey ?? null,
+    url: wp.url ?? null,
+    opStatus: wp.status ?? null,
+    live: wp.live ?? null,
+    unlinkedOp: true,
+    children: (wp.children || []).map((child) => mapUnlinked(child, true)),
+  });
+  for (const wp of nestedUnlinked) {
+    const parentWp = wp.parentKey ? wpByKey.get(wp.parentKey) : null;
+    const parentGhNum = parentWp?.ghIssue?.number ?? null;
+    const mapped = mapUnlinked(wp, Boolean(parentGhNum != null));
+    const parentNode = parentGhNum != null ? nodesByKey.get(`gh:${parentGhNum}`) : null;
+    if (parentNode) {
+      parentNode.children.push(mapped);
+    } else {
+      roots.push(mapped);
+    }
+  }
+
+  return roots;
 }
 
 export async function buildLiveState({
@@ -1176,12 +1360,21 @@ export async function buildLiveState({
   }
 
   const tasksByOpKey = new Map();
+  const tasksByGhNumber = new Map();
   for (const run of runs) {
     for (const task of run.tasks) {
-      if (!task.opKey) continue;
-      const prev = tasksByOpKey.get(task.opKey);
-      if (!prev || String(task.updatedAt || "") > String(prev.task.updatedAt || "")) {
-        tasksByOpKey.set(task.opKey, { run, task });
+      if (task.opKey) {
+        const prev = tasksByOpKey.get(task.opKey);
+        if (!prev || String(task.updatedAt || "") > String(prev.task.updatedAt || "")) {
+          tasksByOpKey.set(task.opKey, { run, task });
+        }
+      }
+      if (task.issueNumber != null) {
+        const num = Number(task.issueNumber);
+        const prev = tasksByGhNumber.get(num);
+        if (!prev || String(task.updatedAt || "") > String(prev.task.updatedAt || "")) {
+          tasksByGhNumber.set(num, { run, task });
+        }
       }
     }
   }
@@ -1191,35 +1384,50 @@ export async function buildLiveState({
     if (run.opKey && !runsByOpKey.has(run.opKey)) runsByOpKey.set(run.opKey, run);
   }
 
+  const opBaseUrl = openProject.baseUrl ?? String(env?.OPENPROJECT_BASE_URL ?? "").replace(/\/+$/, "");
+  const opUrlForKey = (opKey) => {
+    const match = String(opKey ?? "").match(/^(?:OP#)?(\d+)$/i);
+    return match && opBaseUrl ? `${opBaseUrl}/work_packages/${match[1]}` : null;
+  };
+  const allGithubIssuesByNumber = new Map();
+
   const projects = await Promise.all(
     (openProject.projects ?? []).map(async (project) => {
-      const workPackages = nestWorkPackages(
-        (project.workPackages ?? []).map((wp) => {
-          const hit = tasksByOpKey.get(wp.key);
-          const specRun = runsByOpKey.get(wp.key);
-          const journalGh = hit
-            ? { number: hit.task.issueNumber, url: hit.task.url }
-            : { number: specRun?.spec?.number ?? null, url: specRun?.spec?.url ?? null };
-          const base = {
-            ...wp,
-            mode: hit?.run.mode ?? specRun?.mode ?? null,
-            ghIssue: journalGh.number != null ? journalGh : wp.ghIssue ?? null,
-          };
-          if (!hit) return base;
-          return {
-            ...base,
-            live: {
-              runId: hit.run.runId,
-              project: hit.run.project,
-              stage: hit.task.stage,
-              state: hit.task.state,
-              agent: hit.task.agent,
-              detail: hit.task.detail,
-              updatedAt: hit.task.updatedAt,
-            },
-          };
-        })
-      );
+      const flatWorkPackages = (project.workPackages ?? []).map((wp) => {
+        const hit = tasksByOpKey.get(wp.key);
+        const specRun = runsByOpKey.get(wp.key);
+        const journalGh = hit
+          ? { number: hit.task.issueNumber, url: hit.task.url }
+          : { number: specRun?.spec?.number ?? null, url: specRun?.spec?.url ?? null };
+        const base = {
+          ...wp,
+          mode: hit?.run.mode ?? specRun?.mode ?? null,
+          ghIssue: journalGh.number != null ? journalGh : wp.ghIssue ?? null,
+        };
+        if (!hit) return base;
+        return {
+          ...base,
+          live: {
+            runId: hit.run.runId,
+            project: hit.run.project,
+            stage: hit.task.stage,
+            state: hit.task.state,
+            agent: hit.task.agent,
+            detail: hit.task.detail,
+            updatedAt: hit.task.updatedAt,
+          },
+        };
+      });
+
+      const wpByKey = new Map(flatWorkPackages.map((wp) => [wp.key, wp]));
+      const opByGhNumber = new Map();
+      for (const wp of flatWorkPackages) {
+        if (wp.ghIssue?.number != null) {
+          opByGhNumber.set(Number(wp.ghIssue.number), wp);
+        }
+      }
+
+      const workPackages = nestWorkPackages(flatWorkPackages);
       const projectRuns = runs.filter((run) => run.project === project.identifier);
       const githubRepo = await resolveProjectGithubRepo({
         project: { ...project, workPackages },
@@ -1228,17 +1436,253 @@ export async function buildLiveState({
         exec,
         env,
       });
-      const github = githubRepo
-        ? await readGithubRepoStats({ repo: githubRepo, exec, env, cache: githubCache })
-        : null;
+
+      const referencedNumbers = [];
+      for (const wp of flatWorkPackages) {
+        if (wp.ghIssue?.number != null) referencedNumbers.push(wp.ghIssue.number);
+      }
+      for (const run of projectRuns) {
+        if (run.spec?.number != null) referencedNumbers.push(run.spec.number);
+        for (const t of run.tasks || []) {
+          if (t.issueNumber != null) referencedNumbers.push(t.issueNumber);
+        }
+      }
+
+      const ghSnapshot = githubRepo
+        ? await readGithubRepoSnapshot({
+            repo: githubRepo,
+            issueNumbers: referencedNumbers,
+            exec,
+            env,
+            cache: githubCache,
+          })
+        : { stats: null, openIssues: [], hasOpenIssueNodes: false, issuesByNumber: new Map() };
+
+      const issuesByNumber = ghSnapshot.issuesByNumber;
+      for (const [num, issue] of issuesByNumber.entries()) {
+        allGithubIssuesByNumber.set(num, issue);
+      }
+
+      const enrichWpMeta = (wp) => {
+        const ghNum = wp.ghIssue?.number != null ? Number(wp.ghIssue.number) : null;
+        const ghNode = ghNum != null ? issuesByNumber.get(ghNum) : null;
+        const ghType = ghNode
+          ? ghNode.type
+          : resolveGithubType({
+              title: wp.subject,
+              mode: wp.mode,
+              type: wp.type,
+              isSubtask: Boolean(wp.parentKey),
+            });
+        const ghState = ghNode ? ghNode.state : normalizeOpStatusToCanonical(wp.status);
+        const readyForHuman = ghNode ? ghNode.readyForHuman : false;
+        const nextGhIssue =
+          ghNum != null
+            ? {
+                number: ghNum,
+                url: ghNode?.url ?? wp.ghIssue?.url ?? (githubRepo ? `https://github.com/${githubRepo}/issues/${ghNum}` : null),
+              }
+            : null;
+        return {
+          ...wp,
+          ghIssue: nextGhIssue,
+          ghType,
+          ghState,
+          readyForHuman,
+        };
+      };
+
+      const enrichedFlatWps = flatWorkPackages.map(enrichWpMeta);
+      const enrichedWpByKey = new Map(enrichedFlatWps.map((wp) => [wp.key, wp]));
+      const enrichedOpByGhNumber = new Map();
+      for (const wp of enrichedFlatWps) {
+        if (wp.ghIssue?.number != null) {
+          enrichedOpByGhNumber.set(Number(wp.ghIssue.number), wp);
+        }
+      }
+
+      // Attach live status from journal by GH number for open issues without OP match.
+      for (const issue of ghSnapshot.openIssues) {
+        const linked = enrichedOpByGhNumber.get(issue.number);
+        if (linked && !linked.live) {
+          const hit = tasksByGhNumber.get(issue.number);
+          if (hit) {
+            linked.live = {
+              runId: hit.run.runId,
+              project: hit.run.project,
+              stage: hit.task.stage,
+              state: hit.task.state,
+              agent: hit.task.agent,
+              detail: hit.task.detail,
+              updatedAt: hit.task.updatedAt,
+            };
+          }
+        }
+      }
+
+      const boards = (project.boards ?? []).map((board) => ({
+        ...board,
+        columns: (board.columns ?? []).map((col) => {
+          const isClosedCol = Boolean(col.isClosed) || /^done\b|^closed\b/i.test(String(col.name ?? "").trim());
+          const enrichedItems = (col.items ?? []).map((item) => {
+            const wp = enrichedWpByKey.get(item.key);
+            const subjGhMatch = String(item.subject ?? "").match(/^\s*\[#(\d+)\]/);
+            const ghNum = wp?.ghIssue?.number ?? (subjGhMatch ? Number(subjGhMatch[1]) : null);
+            const ghNode = ghNum != null ? issuesByNumber.get(ghNum) : null;
+            const parentWp = item.parentKey ? enrichedWpByKey.get(item.parentKey) : null;
+            const parentGhNum = ghNode?.parent?.number ?? parentWp?.ghIssue?.number ?? null;
+            const parentGhNode =
+              parentGhNum != null
+                ? issuesByNumber.get(parentGhNum) || ghNode?.parent || null
+                : null;
+            const ghIssue =
+              ghNum != null
+                ? {
+                    number: ghNum,
+                    url:
+                      ghNode?.url ??
+                      wp?.ghIssue?.url ??
+                      (githubRepo ? `https://github.com/${githubRepo}/issues/${ghNum}` : null),
+                  }
+                : null;
+            const parentGhIssue =
+              parentGhNum != null
+                ? {
+                    number: parentGhNum,
+                    url:
+                      parentGhNode?.url ??
+                      parentWp?.ghIssue?.url ??
+                      (githubRepo ? `https://github.com/${githubRepo}/issues/${parentGhNum}` : null),
+                    state: parentGhNode?.rawState ?? parentGhNode?.state ?? null,
+                  }
+                : null;
+            const ghType = ghNode
+              ? ghNode.type
+              : resolveGithubType({
+                  title: item.subject,
+                  mode: wp?.mode,
+                  type: item.type,
+                  isSubtask: Boolean(item.parentKey || parentGhNum != null),
+                });
+            const ghState = ghNode ? ghNode.state : normalizeOpStatusToCanonical(item.status);
+            const readyForHuman = ghNode ? ghNode.readyForHuman : false;
+            return {
+              ...item,
+              subject: stripGithubPrefix(ghNode?.title || item.subject),
+              ghIssue,
+              ghType,
+              ghState,
+              readyForHuman,
+              parentGhIssue,
+              parentUrl: item.parentKey ? opUrlForKey(item.parentKey) : null,
+              live: wp?.live ?? null,
+            };
+          });
+
+          const visibleItems = isClosedCol
+            ? enrichedItems.filter((item) => {
+                const hasParent = Boolean(item.parentKey || item.parentGhIssue);
+                if (!hasParent) return false;
+                const parentGhState = item.parentGhIssue?.state;
+                if (parentGhState) {
+                  return String(parentGhState).toLowerCase() === "open";
+                }
+                const parentWp = item.parentKey ? enrichedWpByKey.get(item.parentKey) : null;
+                return parentWp ? !isClosedOpStatus(parentWp.status) : false;
+              })
+            : enrichedItems;
+
+          return {
+            ...col,
+            isClosed: isClosedCol,
+            total: isClosedCol ? visibleItems.length : col.total,
+            items: visibleItems,
+          };
+        }),
+      }));
+
+      const openTasks = ghSnapshot.hasOpenIssueNodes
+        ? buildOpenProjectTasks({
+            openIssues: ghSnapshot.openIssues,
+            flatWorkPackages: enrichedFlatWps,
+            opByGhNumber: enrichedOpByGhNumber,
+            wpByKey: enrichedWpByKey,
+          })
+        : (() => {
+            const openWps = enrichedFlatWps.filter((wp) => !isClosedOpStatus(wp.status));
+            const nested = nestWorkPackages(openWps);
+            const mapWpNode = (wp, isSubtask = false) => ({
+              key: wp.key,
+              ghIssue: wp.ghIssue ?? null,
+              title: stripGithubPrefix(wp.subject),
+              subject: stripGithubPrefix(wp.subject),
+              type: wp.ghType || resolveGithubType({
+                title: wp.subject,
+                mode: wp.mode,
+                type: wp.type,
+                isSubtask: isSubtask || Boolean(wp.parentKey),
+              }),
+              state: wp.ghState || normalizeOpStatusToCanonical(wp.status),
+              readyForHuman: Boolean(wp.readyForHuman),
+              labels: [],
+              openBlockers: [],
+              parentGhNumber: null,
+              parentKey: wp.parentKey ?? null,
+              url: wp.url ?? null,
+              opStatus: wp.status ?? null,
+              live: wp.live ?? null,
+              unlinkedOp: !wp.ghIssue,
+              children: (wp.children || []).map((child) => mapWpNode(child, true)),
+            });
+            return nested.map((wp) => mapWpNode(wp, false));
+          })();
+
       return {
         ...project,
-        github,
+        boards,
+        github: ghSnapshot.stats,
         runs: projectRuns,
-        workPackages,
+        workPackages: nestWorkPackages(enrichedFlatWps),
+        openTasks,
       };
     })
   );
+
+  for (const run of runs) {
+    run.opUrl = opUrlForKey(run.opKey);
+    const specGh = run.spec?.number != null ? allGithubIssuesByNumber.get(Number(run.spec.number)) : null;
+    if (run.spec) {
+      run.spec = {
+        ...run.spec,
+        ghType: specGh?.type ?? resolveGithubType({ title: run.spec.title, mode: run.mode, isSubtask: false }),
+        ghState: specGh?.state ?? (run.state === "done" ? "closed" : "open"),
+        readyForHuman: Boolean(specGh?.readyForHuman),
+      };
+    }
+    run.tasks = run.tasks.map((task) => {
+      const taskGh = task.issueNumber != null ? allGithubIssuesByNumber.get(Number(task.issueNumber)) : null;
+      return {
+        ...task,
+        opUrl: opUrlForKey(task.opKey),
+        ghType: taskGh?.type ?? resolveGithubType({ title: task.title, mode: run.mode, isSubtask: true }),
+        ghState: taskGh?.state ?? (task.state === "done" ? "closed" : task.state === "running" ? "in-progress" : "open"),
+        readyForHuman: Boolean(taskGh?.readyForHuman),
+      };
+    });
+  }
+  for (const agent of agents) {
+    if (agent.assignment?.task) {
+      const t = agent.assignment.task;
+      const taskGh = t.issueNumber != null ? allGithubIssuesByNumber.get(Number(t.issueNumber)) : null;
+      agent.assignment.task = {
+        ...t,
+        opUrl: opUrlForKey(t.opKey),
+        ghType: taskGh?.type ?? resolveGithubType({ title: t.title, isSubtask: true }),
+        ghState: taskGh?.state ?? null,
+        readyForHuman: Boolean(taskGh?.readyForHuman),
+      };
+    }
+  }
 
   return {
     ok: true,
@@ -1507,12 +1951,33 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     return map;
   }
   function issueLink(number, title, url) {
-    var label = (number != null ? "#" + number + " " : "") + (title || "");
-    return url ? '<a href="' + esc(url) + '" target="_blank" rel="noreferrer">' + esc(label) + '</a>' : esc(label);
+    var cleanTitle = String(title || "").replace(/^\\s*\\[#\\d+\\]\\s*/, "");
+    var label = (number != null ? "#" + number + (cleanTitle ? " " : "") : "") + cleanTitle;
+    return url ? '<a class="wp-link" href="' + esc(url) + '" target="_blank" rel="noreferrer">' + esc(label) + '</a>' : esc(label);
+  }
+  function opBadge(opKey, opUrl) {
+    if (!opKey) return "";
+    return opUrl
+      ? '<a class="gh-ref" href="' + esc(opUrl) + '" target="_blank" rel="noreferrer">' + esc(opKey) + '</a>'
+      : '<span class="gh-ref">' + esc(opKey) + '</span>';
+  }
+  function typeBadge(kind) {
+    if (!kind) return "";
+    var k = String(kind).toLowerCase();
+    var cls = k === "feat" ? "b-spec-feat" : (k === "fix" ? "b-spec-fix" : (k === "bug" || k === "security" ? "b-spec-bug" : "b-neutral"));
+    return '<span class="badge ' + cls + '">' + esc(k) + '</span>';
+  }
+  function ghStateBadge(state, readyForHuman) {
+    if (!state) return "";
+    var s = String(state).toLowerCase();
+    var cls = s === "in-progress" ? "b-running" : (s === "in-review" || s === "blocked" ? "b-wait" : (s === "closed" || s === "archived" ? "b-done" : "b-neutral"));
+    return '<span class="badge ' + cls + '">' + esc(s) + '</span>' +
+      (readyForHuman ? ' <span class="badge b-bad">ready-for-human</span>' : '');
   }
   function opSubjectText(opKey, subjects, compareTitle) {
-    var subject = (subjects && subjects[opKey]) || "";
-    if (subject && compareTitle && subject === compareTitle) return "";
+    var subject = String((subjects && subjects[opKey]) || "").replace(/^\\s*\\[#\\d+\\]\\s*/, "");
+    var cmp = String(compareTitle || "").replace(/^\\s*\\[#\\d+\\]\\s*/, "");
+    if (subject && cmp && subject === cmp) return "";
     return subject;
   }
   function findRunForAgent(agent, runs) {
@@ -1553,6 +2018,10 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
         title: issue.title || existing.title,
         url: issue.url || existing.url,
         opKey: issue.opKey || existing.opKey,
+        opUrl: issue.opUrl || existing.opUrl,
+        ghType: issue.ghType || existing.ghType,
+        ghState: issue.ghState || existing.ghState,
+        readyForHuman: Boolean(issue.readyForHuman || existing.readyForHuman),
         state: issue.state || existing.state,
         stage: issue.stage || existing.stage,
         agent: issue.agent || existing.agent,
@@ -1568,6 +2037,10 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
           title: task.title,
           url: task.url,
           opKey: task.opKey,
+          opUrl: task.opUrl,
+          ghType: task.ghType,
+          ghState: task.ghState,
+          readyForHuman: task.readyForHuman,
           state: task.state,
           stage: task.stage,
           agent: task.agent,
@@ -1582,12 +2055,16 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
         (function walk(nodes) {
           (nodes || []).forEach(function (child) {
             if (!map[child.key]) {
-              var opClosed = /^(closed|rejected|done)$/i.test(String(child.status || "").trim());
+              var opClosed = /^(closed|rejected|done|archived)$/i.test(String(child.status || "").trim());
               add({
                 issueNumber: child.ghIssue && child.ghIssue.number,
                 title: child.subject,
                 url: child.ghIssue && child.ghIssue.url,
                 opKey: child.key,
+                opUrl: child.url,
+                ghType: child.ghType,
+                ghState: child.ghState,
+                readyForHuman: child.readyForHuman,
                 state: (child.live && child.live.state) || (opClosed ? "done" : null),
                 stage: child.live && child.live.stage,
                 agent: child.live && child.live.agent,
@@ -1719,7 +2196,9 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
           return '<div class="tree-node"><div class="tree-row">' +
             '<div class="tree-title">' + issueLink(task.issueNumber, task.title, task.url) + '</div>' +
             '<div class="tree-meta">' +
-            (task.opKey ? '<span class="badge b-neutral">' + esc(task.opKey) + '</span>' : '') +
+            opBadge(task.opKey, task.opUrl) +
+            typeBadge(task.ghType) +
+            ghStateBadge(task.ghState, task.readyForHuman) +
             (opSubject ? '<span class="small muted">' + esc(opSubject) + '</span>' : '') +
             stateBadge(liveState || "unknown") + stageBadge(liveStage) + executorHtml(liveAgent) +
             '</div>' + pauseNotice(liveAgent) +
@@ -1747,7 +2226,9 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
           return '<div class="tree-node"><div class="tree-row">' +
             '<div class="tree-title">' + issueLink(issue.issueNumber, issue.title, issue.url) + '</div>' +
             '<div class="tree-meta">' +
-            (issue.opKey ? '<span class="badge b-neutral">' + esc(issue.opKey) + '</span>' : '') +
+            opBadge(issue.opKey, issue.opUrl) +
+            typeBadge(issue.ghType) +
+            ghStateBadge(issue.ghState, issue.readyForHuman) +
             (opSubject ? '<span class="small muted">' + esc(opSubject) + '</span>' : '') +
             stateBadge(liveState || "unknown") + stageBadge(liveStage) + executorHtml(liveAgent) +
             '</div>' + pauseNotice(liveAgent) +
@@ -1758,7 +2239,9 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
           '<div class="tree-row spec-row">' +
           '<div class="tree-title">' + issueLink(run.spec.number, run.spec.title, run.spec.url) + '</div>' +
           '<div class="tree-meta">' +
-          (run.opKey ? '<span class="badge b-neutral">' + esc(run.opKey) + '</span>' : '') +
+          opBadge(run.opKey, run.opUrl) +
+          typeBadge(run.spec.ghType) +
+          ghStateBadge(run.spec.ghState, run.spec.readyForHuman) +
           (specSubject ? '<span class="small muted">' + esc(specSubject) + '</span>' : '') +
           stateBadge(run.state) + stageBadge(run.stage) +
           runExecHtml +
@@ -1793,10 +2276,13 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     if (!isOrchestratingRun && assignment && assignment.task && (assignment.active || assignment.state === "waiting_human" || assignment.state === "retrying")) {
       var task = assignment.task;
       var opKey = task.opKey || (run && run.opKey);
+      var opUrl = task.opUrl || (run && run.opUrl);
       var opSubject = opSubjectText(opKey, subjects, task.title);
       html.push('<div class="tree-title" style="margin-top:5px">' + issueLink(task.issueNumber, task.title, task.url) + '</div>');
       html.push('<div class="tree-meta">' +
-        (opKey ? '<span class="badge b-neutral">' + esc(opKey) + '</span>' : '') +
+        opBadge(opKey, opUrl) +
+        typeBadge(task.ghType) +
+        ghStateBadge(task.ghState, task.readyForHuman) +
         (opSubject ? '<span class="small muted">' + esc(opSubject) + '</span>' : '') +
         (assignment.stage ? stageBadge(assignment.stage) : '') +
         (assignment.state ? stateBadge(assignment.state) : '') +
@@ -1805,7 +2291,9 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       var specSubject = opSubjectText(run.opKey, subjects, run.spec.title);
       html.push('<div class="tree-title" style="margin-top:5px">' + issueLink(run.spec.number, run.spec.title, run.spec.url) + '</div>');
       html.push('<div class="tree-meta">' +
-        (run.opKey ? '<span class="badge b-neutral">' + esc(run.opKey) + '</span>' : '') +
+        opBadge(run.opKey, run.opUrl) +
+        typeBadge(run.spec.ghType) +
+        ghStateBadge(run.spec.ghState, run.spec.readyForHuman) +
         (specSubject ? '<span class="small muted">' + esc(specSubject) + '</span>' : '') +
         stateBadge(run.state) + stageBadge(run.stage) +
         '</div>');
@@ -1904,13 +2392,18 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     if (!agents.length) { el.innerHTML = '<div class="empty">Herdr returned no agents.</div>'; return; }
     var rows = agents.map(function (agent) {
       var a = agent.assignment;
-      var task = a && a.task ? (a.task.title || ("Ticket #" + a.task.issueNumber)) : "";
+      var t = a && a.task;
+      var taskHtml = t
+        ? issueLink(t.issueNumber, t.title, t.url) +
+          (t.opKey ? " " + opBadge(t.opKey, t.opUrl) : "") +
+          (t.ghType ? " " + typeBadge(t.ghType) : "")
+        : "";
       return '<tr><td class="mono">' + agentPaneHtml(agent) + '</td>' +
         '<td>' + esc(agent.workspaceLabel || agent.workspaceId || "-") + '</td>' +
         '<td>' + esc(agent.harness || "-") + '</td>' +
         '<td>' + esc(agent.model || "-") + (agent.modelSource === "buffer" ? ' <span class="muted small">(buffer)</span>' : '') + '</td>' +
         '<td>' + agentStateBadge(agent) + pauseNotice(agent) + '</td>' +
-        '<td class="small">' + (a ? stageBadge(a.stage) + " " + stateBadge(a.state) + " " + esc(task) : '<span class="muted">-</span>') + '</td></tr>';
+        '<td class="small">' + (a ? stageBadge(a.stage) + " " + stateBadge(a.state) + (taskHtml ? " " + taskHtml : "") : '<span class="muted">-</span>') + '</td></tr>';
     }).join("");
     el.innerHTML = '<table><thead><tr><th>Pane</th><th>Workspace</th><th>Harness</th><th>Model</th><th>Herdr</th><th>Current work</th></tr></thead><tbody>' + rows + '</tbody></table>';
   }
@@ -1925,88 +2418,68 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     else collapsed[id] = true;
     if (lastState) renderProjects(lastState);
   }
-  function specKind(wp) {
-    var mode = String(wp.mode || "").toLowerCase();
-    if (mode === "feat" || mode === "feature") return "feat";
-    if (mode === "bug") return "bug";
-    if (mode === "fix" || mode === "hotfix") return "fix";
-    var type = String(wp.type || "").toLowerCase();
-    if (type.indexOf("bug") >= 0) return "bug";
-    if (type.indexOf("fix") >= 0) return "fix";
-    var match = String(wp.subject || "").toLowerCase().match(/^(feat|feature|fix|hotfix|bug)\b/);
-    if (match) {
-      if (match[1] === "feature") return "feat";
-      if (match[1] === "hotfix") return "fix";
-      return match[1];
-    }
-    return "feat";
-  }
-  function ghRef(wp) {
-    var gh = wp.ghIssue;
-    if (!gh || gh.number == null) return "";
-    var label = esc("GH#" + gh.number);
-    return gh.url
-      ? ' <a class="gh-ref" href="' + esc(gh.url) + '" target="_blank" rel="noreferrer">' + label + '</a>'
-      : ' <span class="gh-ref">' + label + '</span>';
-  }
   function renderWpRows(nodes, projectId, depth, out) {
-    (nodes || []).forEach(function (wp) {
-      var children = wp.children || [];
+    (nodes || []).forEach(function (item) {
+      var children = item.children || [];
       var hasChildren = children.length > 0;
-      var isCollapsed = hasChildren && isWpCollapsed(projectId, wp.key);
-      var isSpec = depth === 0 && (hasChildren || Boolean(wp.mode));
-      var kind = isSpec ? specKind(wp) : null;
-      var rowClass = depth > 0 ? "wp-child" : (isSpec ? "wp-spec spec-" + kind : "wp-root");
-      var live = wp.live;
+      var gh = item.ghIssue;
+      var collapseKey = (gh && gh.number != null ? "gh:" + gh.number : "") || item.key || item.subject || String(depth);
+      var isCollapsed = hasChildren && isWpCollapsed(projectId, collapseKey);
+      var kind = String(item.type || item.ghType || (depth > 0 ? "task" : "feat")).toLowerCase();
+      var isSpec = depth === 0 && (hasChildren || kind === "feat" || kind === "fix" || kind === "bug");
+      var rowClass = depth > 0 ? "wp-child" : (isSpec ? "wp-spec spec-" + (kind === "fix" || kind === "bug" ? kind : "feat") : "wp-root");
+      var live = item.live;
       var toggle = hasChildren
-        ? '<button type="button" class="tree-toggle" data-project="' + esc(projectId) + '" data-key="' + esc(wp.key) + '" onclick="toggleWp(this)" title="' + (isCollapsed ? "Expand" : "Collapse") + '">' + (isCollapsed ? "&#9656;" : "&#9662;") + '</button>'
+        ? '<button type="button" class="tree-toggle" data-project="' + esc(projectId) + '" data-key="' + esc(collapseKey) + '" onclick="toggleWp(this)" title="' + (isCollapsed ? "Expand" : "Collapse") + '">' + (isCollapsed ? "&#9656;" : "&#9662;") + '</button>'
         : (depth > 0 ? '<span class="tree-toggle leaf"></span>' : '');
+      var primaryTitle = gh && gh.number != null
+        ? issueLink(gh.number, item.title || item.subject, gh.url)
+        : (item.url
+          ? '<a class="wp-link" href="' + esc(item.url) + '" target="_blank" rel="noreferrer">' + esc(item.title || item.subject) + '</a>'
+          : esc(item.title || item.subject));
+      var secondaryRefs = (item.key ? " " + opBadge(item.key, item.url) : "") +
+        (item.unlinkedOp ? ' <span class="badge b-wait">no GitHub link</span>' : "");
       out.push('<tr class="' + rowClass + '"><td><div class="tree-cell" style="padding-left:' + (depth * 16) + 'px">' + toggle +
-        '<span><a class="wp-link" href="' + esc(wp.url) + '" target="_blank" rel="noreferrer">' + esc(wp.subject) + '</a>' +
-        (wp.key ? ' <span class="muted small">' + esc(wp.key) + '</span>' : '') + ghRef(wp) + '</span></div></td>' +
-        '<td>' + (isSpec ? '<span class="badge b-spec-' + kind + '" title="Spec">spec: ' + kind + '</span> ' : '') + esc(wp.type || "-") + '</td><td>' + esc(wp.status || "-") + '</td>' +
+        '<span>' + primaryTitle + secondaryRefs + '</span></div></td>' +
+        '<td>' + typeBadge(kind) + '</td>' +
+        '<td>' + ghStateBadge(item.state || item.ghState || "open", item.readyForHuman) + '</td>' +
         '<td>' + (live ? stageBadge(live.stage) + " " + stateBadge(live.state) : '<span class="muted">-</span>') + '</td>' +
         '<td>' + (live ? agentText(live.agent) : '<span class="muted">-</span>') + '</td></tr>');
       if (hasChildren && !isCollapsed) renderWpRows(children, projectId, depth + 1, out);
     });
     return out;
   }
-  function collectWpMeta(projects) {
-    var map = {};
-    function walk(nodes) {
-      (nodes || []).forEach(function (wp) {
-        if (wp.key) map[wp.key] = wp;
-        walk(wp.children);
-      });
-    }
-    (projects || []).forEach(function (project) { walk(project.workPackages); });
-    return map;
-  }
   function renderBoards(state) {
     var el = document.getElementById("boards");
     var projects = state.projects || [];
-    var wpMeta = collectWpMeta(projects);
     var boardHtml = [];
     projects.forEach(function (project) {
       (project.boards || []).forEach(function (board) {
         var colsHtml = (board.columns || []).map(function (col) {
           var cardsHtml = (col.items || []).map(function (item) {
-            var meta = wpMeta[item.key];
-            var gh = meta && meta.ghIssue;
-            var live = meta && meta.live;
-            var ghBadge = gh && gh.number != null
-              ? (gh.url
-                ? '<a class="gh-ref" href="' + esc(gh.url) + '" target="_blank" rel="noreferrer">' + esc("GH#" + gh.number) + '</a>'
-                : '<span class="gh-ref">' + esc("GH#" + gh.number) + '</span>')
-              : "";
+            var gh = item.ghIssue;
+            var parentGh = item.parentGhIssue;
+            var live = item.live;
+            var titleHtml = gh && gh.number != null
+              ? issueLink(gh.number, item.subject, gh.url)
+              : '<a href="' + esc(item.url) + '" target="_blank" rel="noreferrer">' + esc(item.subject) + '</a>';
+            var parentHtml = "";
+            if (parentGh && parentGh.number != null) {
+              var parentPrimary = parentGh.url
+                ? '<a href="' + esc(parentGh.url) + '" target="_blank" rel="noreferrer">#' + esc(parentGh.number) + '</a>'
+                : '#' + esc(parentGh.number);
+              parentHtml = '<span class="small muted">parent ' + parentPrimary + (item.parentKey ? ' ' + opBadge(item.parentKey, item.parentUrl) : '') + '</span>';
+            } else if (item.parentKey) {
+              parentHtml = '<span class="small muted">parent ' + opBadge(item.parentKey, item.parentUrl) + '</span>';
+            }
             return '<div class="board-card">' +
-              '<div class="board-card-title"><a href="' + esc(item.url) + '" target="_blank" rel="noreferrer">' + esc(item.subject) + '</a></div>' +
+              '<div class="board-card-title">' + titleHtml + '</div>' +
               '<div class="board-card-meta">' +
-              '<span class="badge b-neutral">' + esc(item.key) + '</span>' +
-              (item.type ? '<span class="badge b-neutral">' + esc(item.type) + '</span>' : '') +
-              ghBadge +
-              (live ? stateBadge(live.state) : '') +
-              (item.parentKey ? '<span class="small muted">parent ' + esc(item.parentKey) + '</span>' : '') +
+              opBadge(item.key, item.url) +
+              typeBadge(item.ghType || item.type) +
+              ghStateBadge(item.ghState, item.readyForHuman) +
+              (live && live.state !== "done" ? stateBadge(live.state) : '') +
+              parentHtml +
               '</div></div>';
           }).join("");
           var dot = col.statusColor
@@ -2044,14 +2517,15 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       return;
     }
     el.innerHTML = projects.map(function (project) {
-      var rows = renderWpRows(project.workPackages || [], project.identifier, 0, []).join("");
+      var tasks = Array.isArray(project.openTasks) ? project.openTasks : (project.workPackages || []);
+      var rows = renderWpRows(tasks, project.identifier, 0, []).join("");
       var runs = (project.runs || []).length;
       return '<div class="card">' +
         '<div class="row"><h3><a href="' + esc(project.url) + '" target="_blank" rel="noreferrer">' + esc(project.name) + '</a></h3>' +
         projectGithubMetaHtml(project) +
         '<span class="muted small">' + runs + ' run(s)</span></div>' +
         (project.error ? '<div class="small warn">' + esc(project.error) + '</div>' : '') +
-        (rows ? '<table><thead><tr><th>Work package</th><th>Type</th><th>OpenProject</th><th>Live stage</th><th>Agent</th></tr></thead><tbody>' + rows + '</tbody></table>' : '<div class="empty small">No work packages</div>') +
+        (rows ? '<table><thead><tr><th>Issue</th><th>Type</th><th>GitHub</th><th>Live stage</th><th>Agent</th></tr></thead><tbody>' + rows + '</tbody></table>' : '<div class="empty small">No open tasks</div>') +
         '</div>';
     }).join("");
   }

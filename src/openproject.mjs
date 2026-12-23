@@ -149,26 +149,30 @@ export function createOpenProjectClient({
     return cachedProject;
   }
 
-  async function resolveTypeHref(typeRef) {
+  async function resolveTypeHref(typeRef, fallbackTypeRef = null) {
     if (!cachedTypes) {
       const project = await resolveProject();
       const data = await request(`/api/v3/projects/${encodeURIComponent(project.id)}/types`);
       cachedTypes = Array.isArray(data?._embedded?.elements) ? data._embedded.elements : [];
     }
-    const wanted = String(typeRef ?? "").trim();
-    const wantedLower = wanted.toLowerCase();
-    const match = cachedTypes.find(
-      (t) =>
-        String(t?.id ?? "") === wanted ||
-        String(t?.name ?? "").trim().toLowerCase() === wantedLower
-    );
-    if (!match) {
-      const available = cachedTypes.map((t) => t?.name).filter(Boolean).join(", ");
-      throw new Error(
-        `OpenProject type "${wanted}" not found in project${available ? ` (available: ${available})` : ""}.`
+    const candidates = [typeRef, fallbackTypeRef]
+      .map((ref) => String(ref ?? "").trim())
+      .filter(Boolean);
+    for (const wanted of candidates) {
+      const wantedLower = wanted.toLowerCase();
+      const match = cachedTypes.find(
+        (t) =>
+          String(t?.id ?? "") === wanted ||
+          String(t?.name ?? "").trim().toLowerCase() === wantedLower
       );
+      if (match) {
+        return match._links?.self?.href || `/api/v3/types/${match.id}`;
+      }
     }
-    return match._links?.self?.href || `/api/v3/types/${match.id}`;
+    const available = cachedTypes.map((t) => t?.name).filter(Boolean).join(", ");
+    throw new Error(
+      `OpenProject type "${candidates[0] ?? ""}" not found in project${available ? ` (available: ${available})` : ""}.`
+    );
   }
 
   async function resolveStatus(targetStatus) {
@@ -243,9 +247,9 @@ export function createOpenProjectClient({
     return match._links?.self?.href || `/api/v3/time_entries/activities/${match.id}`;
   }
 
-  async function createWorkPackage({ typeRef, summary, description = "", parentKey }) {
+  async function createWorkPackage({ typeRef, fallbackTypeRef = null, summary, description = "", parentKey }) {
     const project = await resolveProject();
-    const typeHref = await resolveTypeHref(typeRef);
+    const typeHref = await resolveTypeHref(typeRef, fallbackTypeRef);
     const parentId = parentKey ? normalizeOpenProjectId(parentKey) : null;
 
     const payload = {
@@ -277,33 +281,73 @@ export function createOpenProjectClient({
   }
 
   return {
-    createParentWorkPackage({ summary, description }) {
+    createParentWorkPackage({ summary, description, type } = {}) {
       return createWorkPackage({
-        typeRef: config.openproject.types.parent,
+        typeRef: type || config.openproject.types.parent,
+        fallbackTypeRef: type ? config.openproject.types.parent : null,
         summary,
         description,
       });
     },
 
-    createSubTask({ parentKey, summary, description }) {
+    createSubTask({ parentKey, summary, description, type } = {}) {
       if (!parentKey) {
         throw new Error("parentKey is required to create an OpenProject child work package.");
       }
       return createWorkPackage({
-        typeRef: config.openproject.types.subTask,
+        typeRef: type || config.openproject.types.subTask,
+        fallbackTypeRef: type ? config.openproject.types.subTask : null,
         summary,
         description,
         parentKey,
       });
     },
 
-    async transitionWorkPackage(keyOrId, targetStatus) {
+    async updateWorkPackage(keyOrId, { summary, description, type } = {}) {
       if (!keyOrId) {
         throw new Error("work package key or id is required.");
       }
       const id = normalizeOpenProjectId(keyOrId);
       const key = formatOpenProjectKey(id);
-      const status = await resolveStatus(targetStatus);
+      const current = await request(`/api/v3/work_packages/${encodeURIComponent(id)}`);
+      const lockVersion = current?.lockVersion;
+      if (typeof lockVersion !== "number") {
+        throw new Error(`OpenProject work package ${key} did not return a numeric lockVersion.`);
+      }
+      const patch = { lockVersion };
+      if (summary !== undefined) patch.subject = summary;
+      if (description !== undefined) {
+        patch.description = { format: "markdown", raw: String(description) };
+      }
+      if (type !== undefined) {
+        const typeHref = await resolveTypeHref(type);
+        patch._links = { type: { href: typeHref } };
+      }
+      const updated = await request(`/api/v3/work_packages/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: patch,
+      });
+      return {
+        id,
+        key,
+        summary: updated?.subject ?? summary ?? current?.subject ?? "",
+        type: updated?._links?.type?.title ?? current?._links?.type?.title ?? "",
+      };
+    },
+
+    async transitionWorkPackage(keyOrId, targetStatus, { fallbackStatus } = {}) {
+      if (!keyOrId) {
+        throw new Error("work package key or id is required.");
+      }
+      const id = normalizeOpenProjectId(keyOrId);
+      const key = formatOpenProjectKey(id);
+      let status;
+      try {
+        status = await resolveStatus(targetStatus);
+      } catch (err) {
+        if (!fallbackStatus) throw err;
+        status = await resolveStatus(fallbackStatus);
+      }
 
       const current = await request(`/api/v3/work_packages/${encodeURIComponent(id)}`);
       const lockVersion = current?.lockVersion;

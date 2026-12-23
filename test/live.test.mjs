@@ -1650,4 +1650,379 @@ describe("live state aggregation", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("applies GitHub-first filtering on boards closed column, open-only project tasks, and unified #N + OP#K formatting across all views", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-gh-first-"));
+    try {
+      const journal = createRunJournal({
+        runId: "sf-gh-first",
+        base: { project: "examde", repo: "Gefolgwar/ExamDE", mode: "feat", orchestrator: { paneId: "wK:p1", workspaceId: "wK" } },
+        dir,
+        now: () => new Date("2026-01-01T00:00:00.000Z"),
+      });
+      await journal.emit({
+        stage: "execute",
+        state: "running",
+        spec: { number: 500, title: "Feat: New tracker view", url: "https://github.com/Gefolgwar/ExamDE/issues/500" },
+        opKey: "OP#70",
+      });
+      await journal.emit({
+        stage: "execute",
+        task: { issueNumber: 501, title: "Build open-only table", url: "https://github.com/Gefolgwar/ExamDE/issues/501", opKey: "OP#71" },
+        state: "running",
+        agent: { paneId: "wK:p2", harness: "opencode", model: null },
+        detail: "Implementing slice",
+      });
+
+      const base = "http://op.local";
+      const wpFilters = encodeURIComponent(JSON.stringify([{ status: { operator: "*", values: [] } }]));
+      const wpSort = encodeURIComponent(JSON.stringify([["id", "desc"]]));
+      const responses = new Map([
+        [
+          `${base}/api/v3/projects?pageSize=100`,
+          { _embedded: { elements: [{ id: 4, identifier: "examde", name: "ExamDE" }] } },
+        ],
+        [
+          `${base}/api/v3/grids?pageSize=100`,
+          {
+            _embedded: {
+              elements: [
+                {
+                  id: 11,
+                  name: "ExamDE Board",
+                  _links: { scope: { href: "/projects/examde/boards" } },
+                  widgets: [
+                    {
+                      id: 1,
+                      identifier: "work_package_query",
+                      startRow: 1,
+                      startColumn: 1,
+                      options: { queryId: 31, filters: [{ status: { operator: "=", values: ["7"] } }] },
+                    },
+                    {
+                      id: 2,
+                      identifier: "work_package_query",
+                      startRow: 1,
+                      startColumn: 2,
+                      options: { queryId: 32, filters: [{ status: { operator: "=", values: ["12"] } }] },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+        [
+          `${base}/api/v3/statuses`,
+          {
+            _embedded: {
+              elements: [
+                { id: 7, name: "in-progress", isClosed: false, color: "#CC5DE8" },
+                { id: 12, name: "closed", isClosed: true, color: "#43D19E" },
+              ],
+            },
+          },
+        ],
+        [
+          `${base}/api/v3/queries/31?pageSize=100`,
+          {
+            id: 31,
+            name: "in-progress",
+            _embedded: {
+              results: {
+                total: 1,
+                _embedded: {
+                  elements: [
+                    {
+                      id: 71,
+                      subject: "[#501] Build open-only table",
+                      _links: {
+                        status: { title: "in-progress" },
+                        type: { title: "Task" },
+                        parent: { href: "/api/v3/work_packages/70", title: "[#500] Feat: New tracker view" },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        ],
+        [
+          `${base}/api/v3/queries/32?pageSize=100`,
+          {
+            id: 32,
+            name: "closed",
+            _embedded: {
+              results: {
+                total: 4,
+                _embedded: {
+                  elements: [
+                    // Closed subtask of OPEN spec #500 -> MUST STAY VISIBLE
+                    {
+                      id: 72,
+                      subject: "[#502] Finished slice under open spec",
+                      _links: {
+                        status: { title: "closed" },
+                        type: { title: "Task" },
+                        parent: { href: "/api/v3/work_packages/70" },
+                      },
+                    },
+                    // Closed subtask of CLOSED spec #460 -> MUST BE HIDDEN
+                    {
+                      id: 58,
+                      subject: "[#473] Finished slice under closed spec",
+                      _links: {
+                        status: { title: "closed" },
+                        type: { title: "Task" },
+                        parent: { href: "/api/v3/work_packages/46" },
+                      },
+                    },
+                    // Closed spec itself #460 -> MUST BE HIDDEN
+                    {
+                      id: 46,
+                      subject: "[#460] Closed spec",
+                      _links: { status: { title: "closed" }, type: { title: "Feature" } },
+                    },
+                    // Standalone closed task -> MUST BE HIDDEN
+                    {
+                      id: 90,
+                      subject: "Standalone closed task",
+                      _links: { status: { title: "closed" }, type: { title: "Task" } },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        ],
+        [
+          `${base}/api/v3/projects/4/work_packages?pageSize=100&filters=${wpFilters}&sortBy=${wpSort}`,
+          {
+            _embedded: {
+              elements: [
+                {
+                  id: 70,
+                  subject: "[#500] Feat: New tracker view",
+                  description: { raw: "GitHub: https://github.com/Gefolgwar/ExamDE/issues/500" },
+                  _links: { status: { title: "in-progress" }, type: { title: "Feature" } },
+                },
+                {
+                  id: 71,
+                  subject: "[#501] Build open-only table",
+                  description: { raw: "GitHub: https://github.com/Gefolgwar/ExamDE/issues/501" },
+                  _links: { status: { title: "in-progress" }, type: { title: "Task" }, parent: { href: "/api/v3/work_packages/70" } },
+                },
+                {
+                  id: 72,
+                  subject: "[#502] Finished slice under open spec",
+                  description: { raw: "GitHub: https://github.com/Gefolgwar/ExamDE/issues/502" },
+                  _links: { status: { title: "closed" }, type: { title: "Task" }, parent: { href: "/api/v3/work_packages/70" } },
+                },
+                // Stale WP still open in OpenProject even though closed on GitHub (#473) -> MUST NOT appear in openTasks
+                {
+                  id: 58,
+                  subject: "[#473] Finished slice under closed spec",
+                  description: { raw: "GitHub: https://github.com/Gefolgwar/ExamDE/issues/473" },
+                  _links: { status: { title: "in-progress" }, type: { title: "Task" }, parent: { href: "/api/v3/work_packages/46" } },
+                },
+                {
+                  id: 46,
+                  subject: "[#460] Closed spec",
+                  description: { raw: "GitHub: https://github.com/Gefolgwar/ExamDE/issues/460" },
+                  _links: { status: { title: "closed" }, type: { title: "Feature" } },
+                },
+                // Open unlinked OP work package -> MUST appear with unlinkedOp flag
+                {
+                  id: 99,
+                  subject: "Manual OpenProject task",
+                  _links: { status: { title: "open" }, type: { title: "Task" } },
+                },
+              ],
+            },
+          },
+        ],
+      ]);
+
+      const state = await buildLiveState({
+        env: { OPENPROJECT_BASE_URL: base, OPENPROJECT_API_TOKEN: "secret" },
+        stateDir: dir,
+        exec: async (cmd, args) => {
+          if (cmd === "herdr" && args[0] === "api" && args[1] === "snapshot") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({
+                result: {
+                  snapshot: {
+                    agents: [
+                      { pane_id: "wK:p1", tab_id: "wK:t1", agent: "opencode", agent_status: "working", workspace_id: "wK" },
+                      { pane_id: "wK:p2", tab_id: "wK:t2", agent: "opencode", agent_status: "working", workspace_id: "wK" },
+                    ],
+                    tabs: [
+                      { tab_id: "wK:t1", workspace_id: "wK", label: "1o" },
+                      { tab_id: "wK:t2", workspace_id: "wK", label: "2o" },
+                    ],
+                    workspaces: [{ workspace_id: "wK", label: "ExamDE" }],
+                  },
+                },
+              }),
+            };
+          }
+          if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({
+                data: {
+                  repository: {
+                    nameWithOwner: "Gefolgwar/ExamDE",
+                    url: "https://github.com/Gefolgwar/ExamDE",
+                    openIssues: {
+                      totalCount: 3,
+                      nodes: [
+                        {
+                          number: 500,
+                          title: "Feat: New tracker view",
+                          state: "OPEN",
+                          url: "https://github.com/Gefolgwar/ExamDE/issues/500",
+                          body: "- Mode: `feat`",
+                          labels: { nodes: [{ name: "spec" }, { name: "feat" }] },
+                          parent: null,
+                          blockedBy: { nodes: [] },
+                        },
+                        {
+                          number: 501,
+                          title: "Build open-only table",
+                          state: "OPEN",
+                          url: "https://github.com/Gefolgwar/ExamDE/issues/501",
+                          body: "",
+                          labels: { nodes: [{ name: "task" }, { name: "in-progress" }] },
+                          parent: { number: 500, title: "Feat: New tracker view", state: "OPEN", url: "https://github.com/Gefolgwar/ExamDE/issues/500" },
+                          blockedBy: { nodes: [] },
+                        },
+                        {
+                          number: 505,
+                          title: "Ad-hoc open GitHub issue without OP",
+                          state: "OPEN",
+                          url: "https://github.com/Gefolgwar/ExamDE/issues/505",
+                          body: "",
+                          labels: { nodes: [{ name: "bug" }, { name: "ready-for-human" }] },
+                          parent: null,
+                          blockedBy: { nodes: [] },
+                        },
+                      ],
+                    },
+                    closedIssues: { totalCount: 10 },
+                    openPrs: { totalCount: 0 },
+                    mergedPrs: { totalCount: 2 },
+                    i502: {
+                      number: 502,
+                      title: "Finished slice under open spec",
+                      state: "CLOSED",
+                      url: "https://github.com/Gefolgwar/ExamDE/issues/502",
+                      body: "",
+                      labels: { nodes: [{ name: "factory:review" }] },
+                      parent: { number: 500, title: "Feat: New tracker view", state: "OPEN", url: "https://github.com/Gefolgwar/ExamDE/issues/500" },
+                      blockedBy: { nodes: [] },
+                    },
+                    i473: {
+                      number: 473,
+                      title: "Finished slice under closed spec",
+                      state: "CLOSED",
+                      url: "https://github.com/Gefolgwar/ExamDE/issues/473",
+                      body: "",
+                      labels: { nodes: [{ name: "factory:review" }] },
+                      parent: { number: 460, title: "Closed spec", state: "CLOSED", url: "https://github.com/Gefolgwar/ExamDE/issues/460" },
+                      blockedBy: { nodes: [] },
+                    },
+                    i460: {
+                      number: 460,
+                      title: "Closed spec",
+                      state: "CLOSED",
+                      url: "https://github.com/Gefolgwar/ExamDE/issues/460",
+                      body: "- Mode: `fix`",
+                      labels: { nodes: [{ name: "spec" }] },
+                      parent: null,
+                      blockedBy: { nodes: [] },
+                    },
+                  },
+                },
+              }),
+            };
+          }
+          return { exitCode: 1, stdout: "", stderr: "" };
+        },
+        fetch: async (url) => {
+          const data = responses.get(String(url));
+          if (!data) return { ok: false, status: 404, json: async () => ({}) };
+          return { ok: true, status: 200, json: async () => data };
+        },
+        detectModels: false,
+      });
+
+      const proj = state.projects[0];
+      const closedCol = proj.boards[0].columns[1];
+      assert.equal(closedCol.total, 1);
+      assert.deepEqual(closedCol.items.map((i) => i.key), ["OP#72"]);
+      assert.equal(closedCol.items[0].ghIssue.number, 502);
+      assert.equal(closedCol.items[0].ghType, "review");
+      assert.equal(closedCol.items[0].parentGhIssue.number, 500);
+
+      // openTasks: #500 (with child #501), #505 (unlinked GH), OP#99 (unlinked OP); excludes #502, #473, #460
+      assert.deepEqual(
+        proj.openTasks.map((t) => (t.ghIssue ? `#${t.ghIssue.number}` : t.key)),
+        ["#500", "#505", "OP#99"]
+      );
+      assert.equal(proj.openTasks[0].type, "feat");
+      assert.equal(proj.openTasks[0].children.length, 1);
+      assert.equal(proj.openTasks[0].children[0].ghIssue.number, 501);
+      assert.equal(proj.openTasks[0].children[0].state, "in-progress");
+      assert.equal(proj.openTasks[1].type, "bug");
+      assert.equal(proj.openTasks[1].state, "blocked");
+      assert.equal(proj.openTasks[1].readyForHuman, true);
+      assert.equal(proj.openTasks[2].unlinkedOp, true);
+
+      // Render all dashboard sections in vm and verify unified #N + OP#K formatting
+      const html = renderDashboardHtml();
+      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+      const elements = new Map();
+      const getEl = (id) => {
+        if (!elements.has(id)) elements.set(id, { innerHTML: "", textContent: "", className: "", href: "" });
+        return elements.get(id);
+      };
+      const sandbox = {
+        document: { getElementById: getEl },
+        setInterval: () => {},
+        fetch: async () => ({ json: async () => ({}) }),
+        Date,
+      };
+      vm.runInNewContext(scriptMatch[1], sandbox);
+      sandbox.render(state);
+
+      const agentsHtml = getEl("agents").innerHTML;
+      assert.match(agentsHtml, /#501 Build open-only table/);
+      assert.match(agentsHtml, /OP#71/);
+
+      const boardsHtml = getEl("boards").innerHTML;
+      assert.match(boardsHtml, /#502 Finished slice under open spec/);
+      assert.match(boardsHtml, /parent <a[^>]*>#500<\/a>.*OP#70/);
+      assert.match(boardsHtml, />review</);
+      assert.doesNotMatch(boardsHtml, /#473/);
+      assert.doesNotMatch(boardsHtml, /Standalone closed task/);
+      assert.doesNotMatch(boardsHtml, /GH#502/);
+
+      const projectsHtml = getEl("projects").innerHTML;
+      assert.match(projectsHtml, /#500 Feat: New tracker view/);
+      assert.match(projectsHtml, />feat</);
+      assert.match(projectsHtml, /#505 Ad-hoc open GitHub issue without OP/);
+      assert.match(projectsHtml, /ready-for-human/);
+      assert.match(projectsHtml, /Manual OpenProject task/);
+      assert.match(projectsHtml, /no GitHub link/);
+      assert.doesNotMatch(projectsHtml, /Finished slice under closed spec/);
+      assert.doesNotMatch(projectsHtml, /Closed spec/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

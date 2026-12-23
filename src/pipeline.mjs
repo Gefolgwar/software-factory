@@ -4,9 +4,11 @@ import { createOpenProjectClient } from "./openproject.mjs";
 import {
   defaultExec,
   extractOpenProjectKey,
+  formatOpenProjectSubject,
   loadConfig,
   readConstitutionDoc,
   readOptionalText,
+  resolveGithubType,
 } from "./shared.mjs";
 
 const FEAT_VERBS = [
@@ -383,11 +385,13 @@ async function publishTicketsToTrackers({ gh, op, specIssueNumber, opParentKey, 
   const publishedTickets = [];
 
   for (const ticket of tickets) {
-    const opSub = await op.createSubTask({
-      parentKey: opParentKey,
-      summary: ticket.title,
-      description: (ticket.acceptanceCriteria || []).join("\n"),
+    const ticketType = resolveGithubType({
+      labels: ticket.labels,
+      title: ticket.title,
+      type: ticket.type,
+      isSubtask: true,
     });
+    const labels = [...new Set([...(Array.isArray(ticket.labels) ? ticket.labels : []), ticketType, "ready-for-agent"])];
 
     const subIssue = await gh.createSubIssue({
       parentNumber: specIssueNumber,
@@ -395,9 +399,30 @@ async function publishTicketsToTrackers({ gh, op, specIssueNumber, opParentKey, 
       body: formatTicketBody({
         ticket,
         specIssueNumber,
+        openProjectKey: null,
+      }),
+      labels,
+    });
+
+    const criteriaText = (ticket.acceptanceCriteria || []).join("\n");
+    const opSub = await op.createSubTask({
+      parentKey: opParentKey,
+      type: ticketType,
+      summary: formatOpenProjectSubject(ticket.title, subIssue.number),
+      description: [
+        `GitHub: [GitHub Ticket #${subIssue.number}: ${ticket.title}](${subIssue.url})`,
+        criteriaText,
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
+    });
+
+    await gh.updateIssue(subIssue.number, {
+      body: formatTicketBody({
+        ticket,
+        specIssueNumber,
         openProjectKey: opSub.key,
       }),
-      labels: ["ready-for-agent"],
     });
 
     await op.linkGitHubUrl(opSub.key, {
@@ -411,6 +436,7 @@ async function publishTicketsToTrackers({ gh, op, specIssueNumber, opParentKey, 
       id: ticket.id,
       issueNumber: subIssue.number,
       url: subIssue.url,
+      type: ticketType,
       openProjectKey: opSub.key,
       openProjectUrl: opSub.url,
       blockedBy: ticket.blockedBy || [],
@@ -461,22 +487,38 @@ export async function publishPlan({
   const gh = createGitHubClient({ repo, cwd, env, ...(exec ? { exec } : {}) });
   const op = createOpenProjectClient({ env, config, fetch: fetchFn });
 
+  const specType = mode === "fix" ? "fix" : "feat";
+
+  let specIssue = existingSpecIssue;
+  let createdSpecIssue = false;
+  if (!specIssue) {
+    specIssue = await gh.createIssue({
+      title: spec.title,
+      body: formatSpecBody({ spec, mode, opParentKey: existingOpParentKey || null }),
+      labels: ["spec", specType, "ready-for-agent"],
+    });
+    createdSpecIssue = true;
+  }
+
   let opParent;
   if (existingOpParentKey) {
     opParent = await op.getWorkPackage(existingOpParentKey);
   } else {
     opParent = await op.createParentWorkPackage({
-      summary: spec.title,
-      description: `${spec.problem || ""}\n\n${spec.solution || ""}`.trim(),
+      type: specType,
+      summary: formatOpenProjectSubject(spec.title, specIssue.number),
+      description: [
+        specIssue.url ? `GitHub: [GitHub Spec #${specIssue.number}: ${spec.title}](${specIssue.url})` : null,
+        `${spec.problem || ""}\n\n${spec.solution || ""}`.trim(),
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
     });
   }
 
-  let specIssue = existingSpecIssue;
-  if (!specIssue) {
-    specIssue = await gh.createIssue({
-      title: spec.title,
+  if (createdSpecIssue) {
+    await gh.updateIssue(specIssue.number, {
       body: formatSpecBody({ spec, mode, opParentKey: opParent.key }),
-      labels: ["spec", "ready-for-agent"],
     });
     await op.linkGitHubUrl(opParent.key, {
       url: specIssue.url,

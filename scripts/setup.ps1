@@ -158,7 +158,15 @@ puts "API_TOKEN=#{token.plain_value}"
     Write-Host "Saved OPENPROJECT_BASE_URL=http://localhost:$Port and OPENPROJECT_API_TOKEN to User env."
   }
 
-  Write-Host "==> 5. Adding the Factory Live link to the OpenProject user profile"
+  Write-Host "==> 5. Provisioning GitHub-first types, statuses, and boards in OpenProject"
+  try {
+    & (Join-Path $PSScriptRoot "provision-github-first.ps1") -Container "openproject"
+  } catch {
+    Write-Warning "Could not provision GitHub-first OpenProject schema automatically: $($_.Exception.Message)"
+    Write-Warning "Run scripts\provision-github-first.ps1 later."
+  }
+
+  Write-Host "==> 6. Adding the Factory Live link to the OpenProject user profile"
   try {
     $provisionArgs = @{ Port = $LivePort; Container = "openproject" }
     if ($UserLogin) { $provisionArgs["UserLogin"] = $UserLogin }
@@ -172,7 +180,7 @@ puts "API_TOKEN=#{token.plain_value}"
 }
 
 if ($TargetRepo) {
-  Write-Host "==> 6. Initializing target repository at $TargetRepo"
+  Write-Host "==> 7. Initializing target repository at $TargetRepo"
   $claudeDir = Join-Path $TargetRepo ".claude"
   $docsDir = Join-Path $TargetRepo "docs"
   New-Item -ItemType Directory -Force -Path $claudeDir, $docsDir | Out-Null

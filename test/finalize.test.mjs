@@ -351,4 +351,108 @@ describe("feat/fix finalization", () => {
       rmSync(bareRemote, { recursive: true, force: true });
     }
   });
+
+  it("archives OpenProject parent spec and closed subtasks when archived status is available", async () => {
+    const repoDir = createTempProject({ defaultBranch: "main" });
+    git(repoDir, ["checkout", "-b", "hotfix/archive-test"]);
+    const opTransitions = [];
+
+    const mockGhExec = async (_cmd, args) => {
+      const endpoint = args[1] || "";
+      if (endpoint === "repos/Gefolgwar/software-factory/issues/9" && args.includes("PATCH")) {
+        return { exitCode: 0, stdout: JSON.stringify({ number: 9, state: "closed", html_url: "https://github.com/Gefolgwar/software-factory/issues/9" }), stderr: "" };
+      }
+      if (endpoint === "repos/Gefolgwar/software-factory/issues/9") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ id: 1009, number: 9, title: "Fix: Archive", state: "open", labels: [{ name: "spec" }, { name: "fix" }] }),
+          stderr: "",
+        };
+      }
+      if (endpoint === "repos/Gefolgwar/software-factory/issues/9/sub_issues?per_page=100") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([
+            { id: 1010, number: 10, title: "Sub 1", state: "closed", body: "OpenProject: OP#10", labels: [] },
+            { id: 1011, number: 11, title: "Sub 2", state: "closed", body: "OpenProject: OP#11", labels: [] },
+          ]),
+          stderr: "",
+        };
+      }
+      if (/issues\/(10|11)\/comments\?per_page=100$/.test(endpoint)) {
+        return { exitCode: 0, stdout: JSON.stringify([]), stderr: "" };
+      }
+      if (endpoint === "repos/Gefolgwar/software-factory/issues/9/comments" && args.includes("POST")) {
+        return { exitCode: 0, stdout: JSON.stringify({ id: 77 }), stderr: "" };
+      }
+      throw new Error(`Unexpected gh args: ${args.join(" ")}`);
+    };
+
+    const mockFetch = async (url, init = {}) => {
+      if (url.endsWith("/api/v3/statuses")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            _embedded: {
+              elements: [
+                { id: 12, name: "closed", _links: { self: { href: "/api/v3/statuses/12" } } },
+                { id: 15, name: "archived", _links: { self: { href: "/api/v3/statuses/15" } } },
+              ],
+            },
+          }),
+        };
+      }
+      const wpMatch = url.match(/\/api\/v3\/work_packages\/(\d+)$/);
+      if (wpMatch && (!init.method || init.method === "GET")) {
+        const id = Number(wpMatch[1]);
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            id,
+            lockVersion: 1,
+            _links: {
+              children: id === 9 ? [{ href: "/api/v3/work_packages/10", title: "Sub 1" }, { href: "/api/v3/work_packages/11", title: "Sub 2" }] : [],
+            },
+          }),
+        };
+      }
+      if (wpMatch && init.method === "PATCH") {
+        const body = JSON.parse(init.body);
+        opTransitions.push({ key: `OP#${wpMatch[1]}`, statusHref: body._links.status.href });
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ id: Number(wpMatch[1]), lockVersion: 2, _links: { status: { title: "archived" } } }),
+        };
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    try {
+      const result = await runFinalize({
+        cwd: repoDir,
+        mode: "fix",
+        parentIssueNumber: 9,
+        opParentKey: "OP#9",
+        repo: "Gefolgwar/software-factory",
+        targetBranch: "hotfix/archive-test",
+        env: { OPENPROJECT_BASE_URL: "https://openproject.example.com", OPENPROJECT_API_TOKEN: "secret" },
+        fetch: mockFetch,
+        exec: mockGhExec,
+      });
+
+      assert.equal(result.ok, true);
+      assert.equal(result.openProjectStatus, "archived");
+      assert.deepEqual(result.archivedSubtasks.sort(), ["OP#10", "OP#11"]);
+      assert.deepEqual(opTransitions, [
+        { key: "OP#9", statusHref: "/api/v3/statuses/15" },
+        { key: "OP#10", statusHref: "/api/v3/statuses/15" },
+        { key: "OP#11", statusHref: "/api/v3/statuses/15" },
+      ]);
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 });

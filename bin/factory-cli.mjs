@@ -135,6 +135,7 @@ async function handleOpenProject(rest, deps = {}) {
         data: await op.createParentWorkPackage({
           summary: values.summary,
           description: values.description || "",
+          ...(values.type ? { type: values.type } : {}),
         }),
       },
     };
@@ -148,6 +149,7 @@ async function handleOpenProject(rest, deps = {}) {
           parentKey: values["parent-key"],
           summary: values.summary,
           description: values.description || "",
+          ...(values.type ? { type: values.type } : {}),
         }),
       },
     };

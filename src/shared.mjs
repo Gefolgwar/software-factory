@@ -147,3 +147,103 @@ export function extractOpenProjectKey(input) {
   const fallbackMatch = text.match(/\bOP#(\d+)\b/i);
   return fallbackMatch ? `OP#${fallbackMatch[1]}` : null;
 }
+
+export const CANONICAL_GITHUB_TYPES = Object.freeze([
+  "feat",
+  "fix",
+  "bug",
+  "task",
+  "review",
+  "architecture",
+  "security",
+]);
+
+function normalizeLabelNames(labels = []) {
+  return (Array.isArray(labels) ? labels : [])
+    .map((l) => (typeof l === "string" ? l : l?.name ?? ""))
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+export function resolveGithubType({
+  labels = [],
+  body = "",
+  title = "",
+  mode = null,
+  type = null,
+  isSubtask = false,
+} = {}) {
+  const labelSet = new Set(normalizeLabelNames(labels));
+  if (labelSet.has("factory:security") || labelSet.has("security")) return "security";
+  if (labelSet.has("factory:architecture") || labelSet.has("architecture")) return "architecture";
+  if (labelSet.has("factory:review") || labelSet.has("review")) return "review";
+  if (labelSet.has("bug")) return "bug";
+  if (labelSet.has("fix") || labelSet.has("hotfix")) return "fix";
+  if (labelSet.has("feat") || labelSet.has("feature") || labelSet.has("enhancement")) return "feat";
+  if (labelSet.has("task")) return "task";
+
+  const modeRaw = String(mode ?? "").trim().toLowerCase();
+  if (modeRaw === "feat" || modeRaw === "feature") return isSubtask ? "task" : "feat";
+  if (modeRaw === "fix" || modeRaw === "hotfix") return isSubtask ? "task" : "fix";
+  if (modeRaw === "bug") return "bug";
+
+  const bodyMatch = String(body ?? "").match(/Mode:\s*`?(feat|fix|bug)`?/i);
+  if (bodyMatch) {
+    const bodyMode = bodyMatch[1].toLowerCase();
+    if (!isSubtask || bodyMode === "bug") return bodyMode;
+  }
+
+  const cleanTitle = stripGithubPrefix(title).trim().toLowerCase();
+  const titleMatch = cleanTitle.match(/^(feat|feature|fix|hotfix|bug)(?:[:/\s]|$)/);
+  if (titleMatch) {
+    if (titleMatch[1] === "feature") return "feat";
+    if (titleMatch[1] === "hotfix") return "fix";
+    return titleMatch[1];
+  }
+
+  const typeRaw = String(type ?? "").trim().toLowerCase();
+  if (CANONICAL_GITHUB_TYPES.includes(typeRaw)) return typeRaw;
+  if (typeRaw === "feature") return "feat";
+  if (typeRaw.includes("bug")) return "bug";
+  if (typeRaw.includes("fix")) return "fix";
+  if (typeRaw === "task" || typeRaw === "subtask") return "task";
+
+  return isSubtask ? "task" : "feat";
+}
+
+export function resolveGithubState({
+  state = "open",
+  labels = [],
+  openBlockers = [],
+  blockedByCount = 0,
+} = {}) {
+  const normalizedState = String(state ?? "").trim().toLowerCase();
+  if (normalizedState === "closed" || normalizedState === "done" || normalizedState === "rejected") {
+    return { state: "closed", readyForHuman: false };
+  }
+  const labelSet = new Set(normalizeLabelNames(labels));
+  const readyForHuman = labelSet.has("ready-for-human");
+  const hasOpenBlockers =
+    (Array.isArray(openBlockers) && openBlockers.length > 0) || Number(blockedByCount) > 0;
+  if (readyForHuman || hasOpenBlockers || labelSet.has("blocked")) {
+    return { state: "blocked", readyForHuman };
+  }
+  if (labelSet.has("in-review")) {
+    return { state: "in-review", readyForHuman: false };
+  }
+  if (labelSet.has("in-progress")) {
+    return { state: "in-progress", readyForHuman: false };
+  }
+  return { state: "open", readyForHuman: false };
+}
+
+export function stripGithubPrefix(subject) {
+  return String(subject ?? "").replace(/^\s*\[#\d+\]\s*/, "");
+}
+
+export function formatOpenProjectSubject(subject, ghNumber) {
+  const clean = stripGithubPrefix(subject).trim();
+  if (ghNumber == null || !Number.isFinite(Number(ghNumber))) return clean;
+  return `[#${Number(ghNumber)}] ${clean}`;
+}
+
