@@ -256,6 +256,32 @@ describe("GitHub-first pipeline contract", () => {
       ownerPane: null,
       reworkPasses: null,
     });
+
+    const withBlock = parseIssueMetadata(
+      [
+        "<!-- factory:meta -->",
+        "Mode: fix",
+        "OpenProject: OP#42",
+        "Branch: fix/login",
+        "Owner/Pane: wK:p3",
+        "Rework passes: 1/2",
+        "<!-- /factory:meta -->",
+        "",
+        "## Spec",
+        "Mode: feat",
+        "OpenProject: OP#99",
+        "Branch: feat/later-spec-text",
+        "Owner/Pane: wZ:p9",
+        "Rework passes: 2/2",
+      ].join("\n")
+    );
+    assert.deepEqual(withBlock, {
+      mode: "fix",
+      openProject: "OP#42",
+      branch: "fix/login",
+      ownerPane: "wK:p3",
+      reworkPasses: "1/2",
+    });
   });
 });
 
@@ -396,6 +422,112 @@ describe("live state aggregation from GitHub, OpenProject, and Herdr", () => {
     assert.equal(run.orchestrator.paneId, "wR:p1");
     assert.equal(run.state, "running");
     assert.equal(state.agents[0].role, "orchestrator");
+  });
+
+  it("does not attach a title-only pane whose workspace and cwd belong to another repo", async () => {
+    const repository = {
+      nameWithOwner: "acme/remote",
+      url: "https://github.com/acme/remote",
+      openIssues: {
+        totalCount: 1,
+        nodes: [
+          {
+            number: 77,
+            title: "Remote-only issue",
+            state: "OPEN",
+            url: "https://github.com/acme/remote/issues/77",
+            body: "- Mode: feat\n- Branch: feat/remote",
+            labels: { nodes: [{ name: "stage:verify" }] },
+            parent: null,
+            blockedBy: { nodes: [] },
+          },
+        ],
+      },
+      closedIssues: { totalCount: 0 },
+      openPrs: { totalCount: 0 },
+      mergedPrs: { totalCount: 0 },
+    };
+    const state = await buildLiveState({
+      env: {},
+      exec: createMockExec({
+        agents: [
+          {
+            pane_id: "wD:p1",
+            agent: "opencode",
+            agent_status: "working",
+            workspace_id: "wD",
+            cwd: "D:\\demo",
+            terminal_title_stripped: "Factory #77",
+          },
+        ],
+        workspaces: [{ workspace_id: "wD", label: "demo" }],
+        repository,
+        gitRemotes: { "D:\\demo": "git@github.com:acme/remote.git" },
+      }),
+      fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+      detectModels: false,
+    });
+
+    assert.equal(state.runs.length, 1);
+    const run = state.runs[0];
+    assert.equal(run.repo, "acme/remote");
+    assert.equal(run.orchestrator, null);
+    assert.equal(run.state, "waiting_agent");
+  });
+
+  it("ignores non-github.com issue URLs from OpenProject descriptions", async () => {
+    const herdr = herdrFixture();
+    const state = await buildLiveState({
+      env: {
+        OPENPROJECT_BASE_URL: "http://op.local",
+        OPENPROJECT_API_TOKEN: "secret",
+        GITHUB_REPOSITORY: "acme/demo",
+      },
+      exec: createMockExec({
+        agents: herdr.agents,
+        tabs: herdr.tabs,
+        workspaces: herdr.workspaces,
+        repository: githubRepositoryFixture(),
+      }),
+      fetch: async (url) => {
+        const target = String(url);
+        if (target === "http://op.local/api/v3/projects?pageSize=100") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              _embedded: { elements: [{ id: 3, identifier: "demo", name: "Demo Project" }] },
+            }),
+          };
+        }
+        if (target === "http://op.local/api/v3/users/me") {
+          return { ok: true, status: 200, json: async () => ({ id: 7, login: "bot" }) };
+        }
+        if (target.startsWith("http://op.local/api/v3/projects/3/work_packages?")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              _embedded: {
+                elements: [
+                  {
+                    id: 90,
+                    subject: "Untrusted link",
+                    description: { raw: "GitHub: https://evil.example/acme/demo/issues/90" },
+                    _links: { status: { title: "New" }, type: { title: "Task" } },
+                  },
+                ],
+              },
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+      detectModels: false,
+    });
+
+    const wp = state.projects[0].workPackages.find((item) => item.key === "OP#90");
+    assert.equal(wp.ghIssue, null);
   });
 
   it("keeps runs visible and reports warnings when Herdr and OpenProject are unavailable", async () => {
