@@ -14,8 +14,16 @@ const EXPECTED_SUBSKILLS = [
   "code-review",
   "architecture",
   "security",
+  "docs",
   "pr",
 ];
+
+const REMOVED_CLI_PATTERN =
+  /factory-cli\s+(?:preflight|classify|spec-check|publish-plan|resume-state|github|worktree-[a-z-]*|finalize|skills-list)\b/;
+
+function readSkill(relPath) {
+  return readFileSync(path.join(rootDir, "skills", relPath, "SKILL.md"), "utf8");
+}
 
 describe("plugin manifest & package contract", () => {
   it("provides a valid .claude-plugin/plugin.json with zero external dependencies and registers all factory skills", () => {
@@ -81,5 +89,69 @@ describe("plugin manifest & package contract", () => {
     assert.match(skill, /HTML/i);
     assert.match(skill, /Fix Report/i);
     assert.match(skill, /finalize/);
+  });
+
+  it("registers the docs skill for stage:docs with diff-scoped updates and Zero Factory Markdown guardrails", () => {
+    const manifest = JSON.parse(
+      readFileSync(path.join(rootDir, ".claude-plugin", "plugin.json"), "utf8")
+    );
+    assert.ok(manifest.skills.includes("./skills/docs"), "expected ./skills/docs in plugin.json");
+
+    const docs = readSkill("docs");
+    assert.match(docs, /^---\r?\n[\s\S]*name:\s*docs[\s\S]*---/);
+    assert.match(docs, /Zero Factory Markdown/i);
+    assert.match(docs, /target repository/i);
+    assert.match(docs, /\.specify\//);
+    assert.match(docs, /\.scratch\//);
+    assert.match(docs, /GLOSSARY\.md/);
+    assert.match(docs, /docs\/adr\//);
+    assert.match(docs, /CLAUDE-SECURITY-/);
+    assert.match(docs, /HTML/);
+    assert.match(docs, /public behavior/i);
+    assert.match(docs, /CLI|configuration|API/);
+    assert.match(docs, /only when warranted|not warranted|no doc(?:umentation)? changes/i);
+    assert.match(docs, /git diff/);
+    assert.match(docs, /gh issue view/);
+    assert.doesNotMatch(docs, REMOVED_CLI_PATTERN);
+  });
+
+  it("defines OpenSpec-style specs in to-spec with no removed factory-cli commands", () => {
+    const spec = readSkill("to-spec");
+    assert.match(spec, /Proposal/);
+    assert.match(spec, /Delta Requirements/);
+    assert.match(spec, /ADDED/);
+    assert.match(spec, /MODIFIED/);
+    assert.match(spec, /REMOVED/);
+    assert.match(spec, /WHEN[\s\S]*THEN/);
+    assert.match(spec, /Design/);
+    assert.match(spec, /Testing Decisions/);
+    assert.match(spec, /docs\/constitution\.md/);
+    assert.match(spec, /English/);
+    assert.doesNotMatch(spec, REMOVED_CLI_PATTERN);
+    assert.doesNotMatch(spec, /factory-cli/);
+  });
+
+  it("updates to-tickets, tdd, and pr to use native gh, git, factory-cli op, and graphify . update", () => {
+    const tickets = readSkill("to-tickets");
+    assert.match(tickets, /\bgh\b/);
+    assert.match(tickets, /sub_issues|sub-issue/i);
+    assert.match(tickets, /blocked_by/);
+    assert.match(tickets, /factory-cli op/);
+    assert.doesNotMatch(tickets, REMOVED_CLI_PATTERN);
+
+    const tdd = readSkill("tdd");
+    assert.match(tdd, /git worktree/);
+    assert.match(tdd, /git merge/);
+    assert.match(tdd, /worktree remove|worktree prune/);
+    assert.match(tdd, /\bgh\b/);
+    assert.match(tdd, /factory-cli op/);
+    assert.doesNotMatch(tdd, REMOVED_CLI_PATTERN);
+
+    const pr = readSkill("pr");
+    assert.match(pr, /git push/);
+    assert.match(pr, /\bgh (?:pr create|issue|api)\b/);
+    assert.match(pr, /factory-cli op/);
+    assert.match(pr, /graphify \. update/);
+    assert.doesNotMatch(pr, REMOVED_CLI_PATTERN);
   });
 });
