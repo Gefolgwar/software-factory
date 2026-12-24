@@ -12,28 +12,28 @@ const EXPECTED_SUBSKILLS = [
   "to-tickets",
   "tdd",
   "code-review",
-  "architecture",
+  "improve-codebase-architecture",
   "security",
 ];
 
-describe("plugin manifest & package contract", () => {
-  it("provides a valid .claude-plugin/plugin.json with zero external dependencies and registers all factory skills", () => {
-    const manifestPath = path.join(rootDir, ".claude-plugin", "plugin.json");
-    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+describe("harness-agnostic skill store & package contract", () => {
+  it("keeps zero external dependencies, no .claude-plugin manifest, and registers all global skills", () => {
+    assert.equal(
+      existsSync(path.join(rootDir, ".claude-plugin", "plugin.json")),
+      false,
+      "expected .claude-plugin/plugin.json to be absent for harness-agnostic orchestration"
+    );
+    assert.equal(
+      existsSync(path.join(rootDir, "skills", "architecture")),
+      false,
+      "expected legacy skills/architecture to be replaced by skills/improve-codebase-architecture"
+    );
 
-    assert.equal(manifest.name, "software-factory");
-    assert.equal(typeof manifest.version, "string");
-    assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
-    assert.equal(typeof manifest.description, "string");
-    assert.ok(manifest.description.length > 0);
-    assert.ok(Array.isArray(manifest.skills));
-    assert.ok(manifest.skills.includes("./skills/factory"));
-    assert.ok(manifest.skills.includes("./skills/herdr"));
     const herdrSkillMd = path.join(rootDir, "skills", "herdr", "SKILL.md");
     assert.equal(existsSync(herdrSkillMd), true, "expected skills/herdr/SKILL.md to exist");
     assert.match(readFileSync(herdrSkillMd, "utf8"), /^---\r?\n[\s\S]*name:\s*herdr[\s\S]*---/);
+
     for (const sub of EXPECTED_SUBSKILLS) {
-      assert.ok(manifest.skills.includes(`./skills/${sub}`), `expected ./skills/${sub} in plugin.json`);
       const skillMd = path.join(rootDir, "skills", sub, "SKILL.md");
       assert.equal(existsSync(skillMd), true, `expected skills/${sub}/SKILL.md to exist`);
       const text = readFileSync(skillMd, "utf8");
@@ -41,8 +41,16 @@ describe("plugin manifest & package contract", () => {
       assert.match(text, /os\.tmpdir|Zero.*Repo|target repository|\.scratch|HTML|CLAUDE-SECURITY-/i);
     }
 
+    const archSkill = readFileSync(
+      path.join(rootDir, "skills", "improve-codebase-architecture", "SKILL.md"),
+      "utf8"
+    );
+    assert.match(archSkill, /Strong/);
+    assert.match(archSkill, /loop-spec/);
+    assert.match(archSkill, /Headless, Text-Only, Zero Files/i);
+
     const readmePath = path.join(rootDir, "README.md");
-    assert.equal(existsSync(readmePath), true, "expected root README.md for plugin validation");
+    assert.equal(existsSync(readmePath), true, "expected root README.md");
     const readmeText = readFileSync(readmePath, "utf8");
     const wordCount = readmeText.trim().split(/\s+/).filter(Boolean).length;
     assert.ok(wordCount >= 40, `expected README.md >= 40 words, got ${wordCount}`);
@@ -58,7 +66,7 @@ describe("plugin manifest & package contract", () => {
     assert.equal(existsSync(path.join(rootDir, "bin", "factory-cli.mjs")), false);
   });
 
-  it("defines /factory orchestrator skill with --auto, --resume, approval gate, native Herdr/GitHub/OpenProject coordination, and Zero-Repo-MD guardrails", () => {
+  it("defines /factory orchestrator skill with full pipeline, nested improve-codebase-architecture loop-spec (max depth 2), and Zero-Repo-MD guardrails", () => {
     const skillPath = path.join(rootDir, "skills", "factory", "SKILL.md");
     const skill = readFileSync(skillPath, "utf8");
 
@@ -69,6 +77,13 @@ describe("plugin manifest & package contract", () => {
     assert.match(skill, /skills\/herdr\/SKILL\.md/);
     assert.match(skill, /herdr agent (?:prompt|read|list)/);
     assert.doesNotMatch(skill, /factory-cli/);
+    assert.doesNotMatch(skill, /skills\/architecture\/SKILL\.md/);
+    assert.match(skill, /skills\/improve-codebase-architecture\/SKILL\.md/);
+    assert.match(skill, /loop-spec/);
+    assert.match(skill, /Loop-Parent:/);
+    assert.match(skill, /Loop-Depth:/);
+    assert.match(skill, /max depth 2|max 2|depth 2/i);
+    assert.match(skill, /Strong/);
     assert.match(skill, /gh issue create/);
     assert.match(skill, /gh api repos\/\{owner\}\/\{repo\}\/issues\/<parent>\/sub_issues/);
     assert.match(skill, /\/api\/v3\/projects\/<id>\/work_packages/);
@@ -77,9 +92,12 @@ describe("plugin manifest & package contract", () => {
     assert.match(skill, /GLOSSARY\.md/);
     assert.match(skill, /docs\/adr\//);
     assert.match(skill, /os\.tmpdir|OS temp|tmpdir/i);
+    assert.match(skill, /Explore/i);
     assert.match(skill, /Code Review/i);
-    assert.match(skill, /Architecture/i);
+    assert.match(skill, /Improve Codebase Architecture/i);
     assert.match(skill, /Security Audit/i);
+    assert.match(skill, /Docs/i);
+    assert.match(skill, /graphify \. update/);
     assert.match(skill, /CLAUDE-SECURITY-/);
     assert.match(skill, /HTML/i);
     assert.match(skill, /Fix Report/i);

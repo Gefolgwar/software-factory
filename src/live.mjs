@@ -1462,15 +1462,23 @@ function buildOpenProjectTasks({ openIssues, flatWorkPackages, opByGhNumber, wpB
   return roots;
 }
 
+export const REVIEW_SUB_STAGES = Object.freeze([
+  { id: "code-review", label: "code-review" },
+  { id: "improve-codebase-architecture", label: "improve-codebase-architecture" },
+  { id: "security", label: "security" },
+]);
+
 export const PIPELINE_STAGES = Object.freeze([
-  { id: "plan", label: "Spec + Tickets" },
-  { id: "awaiting_approval", label: "Approval" },
-  { id: "execute", label: "Execute" },
-  { id: "review", label: "Code Review" },
-  { id: "architecture", label: "Architecture" },
-  { id: "security", label: "Security" },
-  { id: "finalize", label: "Finalize" },
-  { id: "done", label: "Done" },
+  { id: "explore", label: "explore" },
+  { id: "grilling", label: "grilling" },
+  { id: "spec", label: "spec" },
+  { id: "decompose", label: "decompose" },
+  { id: "implement", label: "implement" },
+  { id: "verify", label: "verify" },
+  { id: "review", label: "review", subStages: REVIEW_SUB_STAGES },
+  { id: "docs", label: "docs" },
+  { id: "finalize", label: "finalize + graphify . update" },
+  { id: "done", label: "done" },
 ]);
 
 function classifyChildKind(child = {}) {
@@ -1480,8 +1488,16 @@ function classifyChildKind(child = {}) {
       .filter(Boolean)
   );
   const type = String(child.ghType ?? child.type ?? "").trim().toLowerCase();
+  if (labels.has("loop-spec") || type === "loop-spec") return "loop-spec";
   if (labels.has("factory:security") || labels.has("security") || type === "security") return "security";
-  if (labels.has("factory:architecture") || labels.has("architecture") || type === "architecture") return "architecture";
+  if (
+    labels.has("factory:architecture") ||
+    labels.has("architecture") ||
+    labels.has("improve-codebase-architecture") ||
+    type === "architecture"
+  ) {
+    return "architecture";
+  }
   if (labels.has("factory:review") || labels.has("review") || type === "review") return "review";
   return "task";
 }
@@ -1507,27 +1523,38 @@ export function resolveSpecPipeline({ spec, project = null, children = [], run =
   const openArchFindings = archFindings.filter((c) => c.isOpen);
   const closedArchFindings = archFindings.filter((c) => !c.isOpen);
 
+  const loopSpecs = normalizedChildren.filter((c) => c.kind === "loop-spec");
+  const openLoopSpecs = loopSpecs.filter((c) => c.isOpen);
+  const closedLoopSpecs = loopSpecs.filter((c) => !c.isOpen);
+
   const secFindings = normalizedChildren.filter((c) => c.kind === "security");
   const openSecFindings = secFindings.filter((c) => c.isOpen);
   const closedSecFindings = secFindings.filter((c) => !c.isOpen);
+
+  const openAllFindings = [...openReviewFindings, ...openArchFindings, ...openLoopSpecs, ...openSecFindings];
+  const closedAllFindings = [...closedReviewFindings, ...closedArchFindings, ...closedLoopSpecs, ...closedSecFindings];
 
   const specLabels = new Set(
     (Array.isArray(spec?.labels) ? spec.labels : [])
       .map((l) => String(l ?? "").trim().toLowerCase())
       .filter(Boolean)
   );
+  const isLoopSpec = Boolean(spec?.isLoopSpec) || specLabels.has("loop-spec");
+  const loopParentNumber = spec?.loopParentNumber ?? null;
+  const loopDepth = Number.isInteger(spec?.loopDepth) ? spec.loopDepth : isLoopSpec ? 1 : 0;
   const hasApprovedLabel = specLabels.has("approved");
   const hasStartedWork =
     closedImplTasks.length > 0 ||
     implTasks.some((t) => t.inProgress) ||
     reviewFindings.length > 0 ||
     archFindings.length > 0 ||
+    loopSpecs.length > 0 ||
     secFindings.length > 0;
   const specClosed = Boolean(spec?.closed);
   const runStage = run?.stage || null;
   const runState = run?.state || null;
 
-  let currentStage = "plan";
+  let currentStage = "decompose";
   let reason = "";
 
   if (specClosed || (runStage === "done" && runState === "done")) {
@@ -1536,63 +1563,81 @@ export function resolveSpecPipeline({ spec, project = null, children = [], run =
   } else if (
     runStage === "finalize" &&
     openImplTasks.length === 0 &&
-    openReviewFindings.length === 0 &&
-    openArchFindings.length === 0 &&
-    openSecFindings.length === 0
+    openAllFindings.length === 0
   ) {
     currentStage = "finalize";
-    reason = run?.detail || "Finalizing spec";
+    reason = run?.detail || "Finalizing spec & updating graphify";
+  } else if (
+    runStage === "docs" &&
+    openImplTasks.length === 0 &&
+    openAllFindings.length === 0
+  ) {
+    currentStage = "docs";
+    reason = run?.detail || "Updating docs";
   } else if (normalizedChildren.length === 0) {
-    currentStage = "plan";
-    reason = run?.detail || "Spec created; tickets not decomposed yet";
-  } else if (openImplTasks.length > 0 && !hasApprovedLabel && !hasStartedWork) {
-    currentStage = "awaiting_approval";
-    reason = `Awaiting approval (${openImplTasks.length} ticket(s))`;
+    if (runStage === "explore" || runStage === "grilling" || runStage === "spec" || runStage === "decompose") {
+      currentStage = runStage;
+      reason = run?.detail || `In ${runStage} stage`;
+    } else {
+      currentStage = "decompose";
+      reason = run?.detail || "Spec created; tickets not decomposed yet";
+    }
   } else if (openImplTasks.length > 0) {
-    currentStage = "execute";
-    reason = `${closedImplTasks.length}/${implTasks.length} ticket(s) done`;
+    currentStage = "implement";
+    reason =
+      !hasApprovedLabel && !hasStartedWork
+        ? `Awaiting approval (${openImplTasks.length} ticket(s))`
+        : `${closedImplTasks.length}/${implTasks.length} ticket(s) done`;
   } else if (openReviewFindings.length > 0) {
     currentStage = "review";
-    reason = `${openReviewFindings.length} open review finding(s)`;
+    reason = `${openReviewFindings.length} open code-review finding(s)`;
+  } else if (openLoopSpecs.length > 0) {
+    currentStage = "review";
+    reason = `${openLoopSpecs.length} open architecture loop-spec(s)`;
   } else if (openArchFindings.length > 0) {
-    currentStage = "architecture";
+    currentStage = "review";
     reason = `${openArchFindings.length} open architecture finding(s)`;
   } else if (openSecFindings.length > 0) {
-    currentStage = "security";
+    currentStage = "review";
     reason = `${openSecFindings.length} open security finding(s)`;
+  } else if (runStage === "verify") {
+    currentStage = "verify";
+    reason = run?.detail || "Verifying implementation";
   } else if (
     runStage === "review" ||
+    runStage === "code-review" ||
     runStage === "architecture" ||
+    runStage === "improve-codebase-architecture" ||
+    runStage === "loop-spec" ||
     runStage === "security" ||
-    runStage === "finalize"
+    runStage === "quality"
   ) {
-    currentStage = runStage;
-    reason = run?.detail || `In ${runStage} stage`;
+    currentStage = "review";
+    reason = run?.detail || `In review (${runStage})`;
   } else if (secFindings.length > 0) {
-    currentStage = "finalize";
-    reason = "All tickets & findings closed — ready to finalize";
+    currentStage = "docs";
+    reason = "All tickets & review findings closed — next: docs & finalize";
+  } else if (loopSpecs.length > 0) {
+    currentStage = "review";
+    reason = "Architecture loop-spec(s) closed — next: security audit";
   } else if (archFindings.length > 0) {
-    currentStage = "security";
+    currentStage = "review";
     reason = "Architecture findings closed — next: security audit";
   } else if (reviewFindings.length > 0) {
-    currentStage = "architecture";
-    reason = "Review findings closed — next: architecture & security";
-  } else {
     currentStage = "review";
-    reason = `All ${implTasks.length} ticket(s) closed — awaiting code review`;
+    reason = "Code-review findings closed — next: improve-codebase-architecture & security";
+  } else {
+    currentStage = "verify";
+    reason = `All ${implTasks.length} ticket(s) closed — awaiting verify & review`;
   }
 
   const currentStageIndex = PIPELINE_STAGES.findIndex((s) => s.id === currentStage);
   const activeStageOpenItems =
-    currentStage === "execute"
+    currentStage === "implement"
       ? openImplTasks
       : currentStage === "review"
-        ? openReviewFindings
-        : currentStage === "architecture"
-          ? openArchFindings
-          : currentStage === "security"
-            ? openSecFindings
-            : [];
+        ? openAllFindings
+        : [];
   const blocked =
     currentStage !== "done" &&
     (Boolean(spec?.readyForHuman) ||
@@ -1600,43 +1645,103 @@ export function resolveSpecPipeline({ spec, project = null, children = [], run =
       runState === "failed");
 
   const metaForStage = (id) => {
-    if (id === "execute" && implTasks.length > 0) return `${closedImplTasks.length}/${implTasks.length}`;
+    if (id === "implement" && implTasks.length > 0) return `${closedImplTasks.length}/${implTasks.length}`;
     if (id === "review") {
+      if (openAllFindings.length > 0) {
+        const parts = [];
+        if (openReviewFindings.length > 0) parts.push(`code-review: ${openReviewFindings.length}`);
+        if (openLoopSpecs.length > 0) parts.push(`loop-spec: ${openLoopSpecs.length}`);
+        if (openArchFindings.length > 0) parts.push(`arch: ${openArchFindings.length}`);
+        if (openSecFindings.length > 0) parts.push(`sec: ${openSecFindings.length}`);
+        return `${parts.join(", ")} open`;
+      }
+      if (closedAllFindings.length > 0) return `${closedAllFindings.length} fixed`;
+    }
+    return null;
+  };
+
+  const reviewStageIndex = PIPELINE_STAGES.findIndex((s) => s.id === "review");
+  let activeReviewSubId = null;
+  if (currentStage === "review") {
+    if (openReviewFindings.length > 0 || runStage === "code-review") {
+      activeReviewSubId = "code-review";
+    } else if (
+      openLoopSpecs.length > 0 ||
+      openArchFindings.length > 0 ||
+      runStage === "architecture" ||
+      runStage === "improve-codebase-architecture" ||
+      runStage === "loop-spec"
+    ) {
+      activeReviewSubId = "improve-codebase-architecture";
+    } else if (openSecFindings.length > 0 || runStage === "security") {
+      activeReviewSubId = "security";
+    } else if (loopSpecs.length > 0 || archFindings.length > 0) {
+      activeReviewSubId = "security";
+    } else if (reviewFindings.length > 0) {
+      activeReviewSubId = "improve-codebase-architecture";
+    } else {
+      activeReviewSubId = "code-review";
+    }
+  }
+  const activeReviewSubIdx = activeReviewSubId
+    ? REVIEW_SUB_STAGES.findIndex((s) => s.id === activeReviewSubId)
+    : -1;
+
+  const metaForReviewSub = (id) => {
+    if (id === "code-review") {
       if (openReviewFindings.length > 0) return `${openReviewFindings.length} open`;
       if (closedReviewFindings.length > 0) return `${closedReviewFindings.length} fixed`;
+      return null;
     }
-    if (id === "architecture") {
+    if (id === "improve-codebase-architecture") {
+      if (openLoopSpecs.length > 0) return `loop: ${openLoopSpecs.length} open`;
       if (openArchFindings.length > 0) return `${openArchFindings.length} open`;
+      if (closedLoopSpecs.length > 0 && closedArchFindings.length > 0) {
+        return `${closedLoopSpecs.length} looped, ${closedArchFindings.length} fixed`;
+      }
+      if (closedLoopSpecs.length > 0) return `${closedLoopSpecs.length} looped`;
       if (closedArchFindings.length > 0) return `${closedArchFindings.length} fixed`;
+      return null;
     }
     if (id === "security") {
       if (openSecFindings.length > 0) return `${openSecFindings.length} open`;
       if (closedSecFindings.length > 0) return `${closedSecFindings.length} fixed`;
+      return null;
     }
     return null;
   };
+
+  const reviewSubStages = REVIEW_SUB_STAGES.map((sub, idx) => {
+    let status = "pending";
+    if (currentStage === "done" || currentStageIndex > reviewStageIndex) {
+      status = "done";
+    } else if (currentStage === "review") {
+      if (idx < activeReviewSubIdx) status = "done";
+      else if (idx === activeReviewSubIdx) status = blocked ? "blocked" : "current";
+    }
+    return {
+      id: sub.id,
+      label: sub.label,
+      status,
+      meta: metaForReviewSub(sub.id),
+    };
+  });
 
   const stages = PIPELINE_STAGES.map((stage, idx) => {
     let status = "pending";
     if (currentStage === "done" || idx < currentStageIndex) status = "done";
     else if (idx === currentStageIndex) status = blocked ? "blocked" : "current";
-    return {
+    const entry = {
       id: stage.id,
       label: stage.label,
       status,
       meta: metaForStage(stage.id),
     };
+    if (stage.id === "review") entry.subStages = reviewSubStages;
+    return entry;
   });
 
-  const activeFindings = (
-    currentStage === "review"
-      ? openReviewFindings
-      : currentStage === "architecture"
-        ? openArchFindings
-        : currentStage === "security"
-          ? openSecFindings
-          : []
-  ).map((f) => ({
+  const activeFindings = (currentStage === "review" ? openAllFindings : []).map((f) => ({
     number: f.number ?? null,
     title: f.title ?? "",
     url: f.url ?? null,
@@ -1645,6 +1750,21 @@ export function resolveSpecPipeline({ spec, project = null, children = [], run =
     kind: f.kind,
     readyForHuman: Boolean(f.readyForHuman),
   }));
+
+  const pastReview = currentStage === "docs" || currentStage === "finalize" || currentStage === "done";
+  const loopStatus =
+    openLoopSpecs.length > 0 || runStage === "loop-spec"
+      ? "active"
+      : pastReview
+        ? closedLoopSpecs.length > 0
+          ? "done"
+          : "skipped"
+        : closedLoopSpecs.length > 0
+          ? "done"
+          : "pending";
+  const forwardStatus = pastReview ? "taken" : loopStatus === "active" ? "paused" : "pending";
+  const branchDirection =
+    loopStatus === "active" ? "loop" : forwardStatus === "taken" ? "straight" : "pending";
 
   return {
     project: project
@@ -1664,17 +1784,33 @@ export function resolveSpecPipeline({ spec, project = null, children = [], run =
       ghType: spec?.ghType ?? "feat",
       ghState: spec?.ghState ?? (specClosed ? "closed" : "open"),
       readyForHuman: Boolean(spec?.readyForHuman),
+      isLoopSpec,
+      loopParentNumber,
+      loopDepth,
     },
     currentStage,
     reason,
     blocked,
     runId: run?.runId ?? null,
     runState,
+    branch: {
+      direction: branchDirection,
+      loopStatus,
+      forwardStatus,
+      activeLoopSpecs: openLoopSpecs.map((ls) => ({
+        number: ls.number ?? null,
+        title: ls.title ?? "",
+        url: ls.url ?? null,
+      })),
+      closedLoopCount: closedLoopSpecs.length,
+    },
     counts: {
       implTotal: implTasks.length,
       implClosed: closedImplTasks.length,
       reviewOpen: openReviewFindings.length,
       reviewClosed: closedReviewFindings.length,
+      loopSpecOpen: openLoopSpecs.length,
+      loopSpecClosed: closedLoopSpecs.length,
       architectureOpen: openArchFindings.length,
       architectureClosed: closedArchFindings.length,
       securityOpen: openSecFindings.length,
@@ -1824,10 +1960,12 @@ function collectProjectSpecPipelines({
   const seenOp = new Set();
 
   for (const issue of openIssues) {
-    if (issue.parent) continue;
+    const normalizedLabels = (issue.labels || []).map((l) => String(l).trim().toLowerCase());
+    const hasLoopSpecLabel = normalizedLabels.includes("loop-spec");
+    if (issue.parent && !hasLoopSpecLabel) continue;
     const linkedWp = enrichedOpByGhNumber.get(issue.number) || null;
     const opKey = linkedWp?.key ?? null;
-    const hasSpecLabel = (issue.labels || []).some((l) => String(l).trim().toLowerCase() === "spec");
+    const hasSpecLabel = normalizedLabels.includes("spec") || hasLoopSpecLabel;
     const hasChildren =
       (childrenByParentGh.get(issue.number)?.length ?? 0) > 0 ||
       (opKey ? (childrenByParentOp.get(opKey)?.length ?? 0) > 0 : false);
@@ -1852,6 +1990,8 @@ function collectProjectSpecPipelines({
           ghState: issue.state,
           readyForHuman: issue.readyForHuman,
           closed: false,
+          isLoopSpec: hasLoopSpecLabel,
+          loopParentNumber: issue.parent ?? null,
         },
         children,
         run: matchingRun,
@@ -2597,19 +2737,37 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   .board-card-title { line-height:1.35; overflow-wrap:anywhere; }
   .board-card-meta { margin-top:6px; display:flex; gap:5px; flex-wrap:wrap; align-items:center; }
   .spec-pipeline { display:flex; flex-direction:column; gap:10px; }
-  .pipeline-list { display:flex; flex-direction:column; gap:10px; }
-  .pipeline-item { background:rgba(11,16,32,.48); border:1px solid var(--line); border-radius:12px; padding:10px 12px; }
-  .pipeline-head { display:flex; align-items:center; gap:7px; flex-wrap:wrap; }
+  .pipeline-list { display:grid; grid-template-columns:repeat(auto-fit, minmax(430px, 1fr)); gap:12px; align-items:start; }
+  .pipeline-item { background:rgba(11,16,32,.48); border:1px solid var(--line); border-radius:12px; padding:12px 14px; }
+  .pipeline-head { display:flex; align-items:center; gap:7px; flex-wrap:wrap; margin-bottom:10px; }
   .pipeline-title { font-size:13.5px; font-weight:600; overflow-wrap:anywhere; }
-  .pipeline-chain { margin-top:8px; display:flex; align-items:center; gap:5px; flex-wrap:wrap; }
-  .stage-step { display:inline-flex; align-items:center; gap:5px; padding:4px 9px; border-radius:999px; font-size:12px; border:1px solid var(--line); line-height:1.2; white-space:nowrap; }
+  .pipeline-flow { display:grid; grid-template-columns:minmax(235px, 310px) minmax(150px, 1fr); align-items:stretch; column-gap:0; }
+  .pipeline-row { grid-column:1; display:flex; flex-direction:column; align-items:stretch; }
+  .stage-step { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:5px 10px; border-radius:9px; font-size:12px; border:1px solid var(--line); line-height:1.25; white-space:nowrap; }
+  .stage-step-main { display:inline-flex; align-items:center; gap:6px; min-width:0; }
   .stage-done { background:rgba(67,209,158,.12); border-color:rgba(67,209,158,.38); color:#8ff0c9; }
   .stage-current { background:rgba(110,168,254,.2); border-color:rgba(110,168,254,.65); color:#dce9ff; font-weight:600; box-shadow:0 0 0 1px rgba(110,168,254,.22); }
   .stage-blocked { background:rgba(255,107,129,.16); border-color:rgba(255,107,129,.55); color:#ff9aa9; font-weight:600; }
   .stage-pending { background:rgba(142,155,184,.06); border-color:rgba(42,53,87,.8); color:var(--muted); }
-  .stage-arrow { color:var(--muted); font-size:11px; user-select:none; }
-  .stage-meta { font-size:11px; padding:0 5px; border-radius:999px; background:rgba(11,16,32,.48); opacity:.92; }
-  .pipeline-detail { margin-top:6px; display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:12px; color:var(--muted); }
+  .stage-group { border-radius:10px; padding:8px 10px; border:1px solid var(--line); display:flex; flex-direction:column; }
+  .stage-group-head { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:11.5px; font-weight:600; letter-spacing:.02em; text-transform:uppercase; margin-bottom:6px; }
+  .stage-sublist { display:flex; flex-direction:column; align-items:stretch; }
+  .stage-substep { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:4px 9px; border-radius:7px; font-size:11.5px; border:1px solid var(--line); line-height:1.25; white-space:nowrap; }
+  .stage-v-arrow { display:flex; align-items:center; justify-content:center; gap:6px; height:14px; color:var(--muted); font-size:11px; line-height:1; user-select:none; }
+  .stage-v-arrow.stage-sub-arrow { height:11px; font-size:10px; }
+  .stage-v-arrow.stage-branch-arrow { height:20px; }
+  .stage-arrow-taken { color:#43d19e; font-weight:700; }
+  .stage-arrow-paused { opacity:.42; }
+  .stage-edge-tag { font-size:10px; padding:0 6px; border-radius:999px; border:1px solid currentColor; opacity:.9; }
+  .stage-meta { font-size:11px; padding:0 6px; border-radius:999px; background:rgba(11,16,32,.48); opacity:.92; flex:0 0 auto; }
+  .pipeline-loop-col { grid-column:2; grid-row:1 / 8; position:relative; min-height:0; }
+  .pipeline-loop-track { position:absolute; left:0; top:14px; bottom:74px; width:30px; border-top:2px dashed rgba(142,155,184,.45); border-right:2px dashed rgba(142,155,184,.45); border-bottom:2px dashed rgba(142,155,184,.45); border-radius:0 12px 12px 0; color:var(--muted); }
+  .pipeline-loop-track::before { content:"◀"; position:absolute; left:-5px; top:-8px; font-size:10px; line-height:1; color:inherit; }
+  .pipeline-loop-track.loop-active { border-style:solid; border-color:#f7b955; color:#f7b955; }
+  .pipeline-loop-track.loop-done { border-style:solid; border-color:rgba(67,209,158,.65); color:#8ff0c9; }
+  .pipeline-loop-track.loop-skipped { opacity:.42; }
+  .pipeline-loop-label { position:absolute; left:36px; top:50%; transform:translateY(-50%); padding:3px 9px; border-radius:999px; font-size:11px; background:#121931; border:1px solid currentColor; white-space:nowrap; display:inline-flex; align-items:center; gap:5px; }
+  .pipeline-detail { margin-top:10px; padding-top:8px; border-top:1px solid rgba(42,53,87,.55); display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:12px; color:var(--muted); }
   @media (max-width:900px) { .run-layout { grid-template-columns:1fr; } }
   @media (max-width:640px) { .grid { grid-template-columns:1fr; } main { padding:12px; } header { padding:12px; } }
 </style>
@@ -2654,10 +2812,12 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     retrying: "retrying", done: "done", failed: "failed", stopped: "stopped", blocked: "blocked", unknown: "unknown"
   };
   var stageLabels = {
-    preflight: "preflight", classify: "classify", grilling: "grilling", plan: "spec + tickets",
-    awaiting_approval: "approval gate", resume: "resume", execute: "execute",
-    quality: "quality", review: "code review", architecture: "architecture",
-    security: "security", finalize: "finalize", done: "done", failed: "failed", unknown: "-"
+    preflight: "preflight", classify: "classify", explore: "explore", grilling: "grilling",
+    spec: "spec", decompose: "decompose", plan: "spec + tickets",
+    awaiting_approval: "approval gate", resume: "resume", implement: "implement", execute: "execute",
+    verify: "verify", quality: "quality", review: "review", architecture: "improve-codebase-architecture",
+    "improve-codebase-architecture": "improve-codebase-architecture", "loop-spec": "loop-spec",
+    security: "security", docs: "docs", finalize: "finalize + graphify . update", done: "done", failed: "failed", unknown: "-"
   };
   function esc(value) {
     return String(value == null ? "" : value).replace(/[&<>"']/g, function (ch) {
@@ -3319,27 +3479,96 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     var hue = (hash * 47 + 205) % 360;
     return "border-color:hsla(" + hue + ",75%,65%,.42);background:hsla(" + hue + ",75%,55%,.14);color:hsl(" + hue + ",88%,82%)";
   }
-  function renderStageChainHtml(stages) {
-    return (stages || []).map(function (stage, idx) {
+  function stageStatusIcon(status) {
+    if (status === "done") return "&#10003;";
+    if (status === "blocked") return "!";
+    if (status === "current") return "&#9679;";
+    return "&#9675;";
+  }
+  function renderStageChainHtml(stages, branch) {
+    var b = branch || { direction: "pending", loopStatus: "pending", forwardStatus: "pending", activeLoopSpecs: [], closedLoopCount: 0 };
+    var list = stages || [];
+    var rowsHtml = list.map(function (stage, idx) {
       var status = stage.status || "pending";
-      var icon = status === "done" ? "&#10003;" : (status === "blocked" ? "!" : (status === "current" ? "&#9679;" : "&#9675;"));
-      var cls = "stage-step stage-" + status;
+      var icon = stageStatusIcon(status);
       var meta = stage.meta ? '<span class="stage-meta">' + esc(stage.meta) + '</span>' : "";
-      var arrow = idx > 0 ? '<span class="stage-arrow">&#8594;</span>' : "";
-      return arrow + '<span class="' + cls + '" data-stage="' + esc(stage.id) + '" data-status="' + esc(status) + '">' +
-        '<span>' + icon + '</span><span>' + esc(stage.label) + '</span>' + meta + '</span>';
+      var nodeHtml = "";
+      if (stage.id === "review" && Array.isArray(stage.subStages) && stage.subStages.length) {
+        var subsHtml = stage.subStages.map(function (sub, subIdx) {
+          var subStatus = sub.status || "pending";
+          var subMeta = sub.meta ? '<span class="stage-meta">' + esc(sub.meta) + '</span>' : "";
+          var subArrow = subIdx > 0 ? '<div class="stage-v-arrow stage-sub-arrow">&#8595;</div>' : "";
+          return subArrow +
+            '<div class="stage-substep stage-' + esc(subStatus) + '" data-substage="' + esc(sub.id) + '" data-status="' + esc(subStatus) + '">' +
+            '<span class="stage-step-main"><span>' + stageStatusIcon(subStatus) + '</span><span>' + esc(sub.label) + '</span></span>' +
+            subMeta + '</div>';
+        }).join("");
+        nodeHtml =
+          '<div class="stage-group stage-' + esc(status) + '" data-stage="' + esc(stage.id) + '" data-status="' + esc(status) + '">' +
+          '<div class="stage-group-head"><span class="stage-step-main"><span>' + icon + '</span><span>' + esc(stage.label) + '</span></span>' + meta + '</div>' +
+          '<div class="stage-sublist">' + subsHtml + '</div>' +
+          '</div>';
+      } else {
+        nodeHtml =
+          '<div class="stage-step stage-' + esc(status) + '" data-stage="' + esc(stage.id) + '" data-status="' + esc(status) + '">' +
+          '<span class="stage-step-main"><span>' + icon + '</span><span>' + esc(stage.label) + '</span></span>' +
+          meta + '</div>';
+      }
+
+      var downArrow = "";
+      if (idx < list.length - 1) {
+        if (stage.id === "review") {
+          var fwdCls = "stage-v-arrow stage-branch-arrow" +
+            (b.forwardStatus === "taken" ? " stage-arrow-taken" : (b.forwardStatus === "paused" ? " stage-arrow-paused" : ""));
+          var fwdTag = b.forwardStatus === "taken"
+            ? '<span class="stage-edge-tag">straight</span>'
+            : (b.forwardStatus === "paused" ? '<span class="stage-edge-tag">paused (in loop)</span>' : "");
+          downArrow = '<div class="' + fwdCls + '" data-edge="review-to-docs" data-status="' + esc(b.forwardStatus) + '" title="Straight path to docs">&#8595;' + fwdTag + '</div>';
+        } else {
+          var nextStatus = list[idx + 1] && list[idx + 1].status;
+          var arrowCls = "stage-v-arrow" + (status === "done" && nextStatus !== "pending" ? " stage-arrow-taken" : "");
+          downArrow = '<div class="' + arrowCls + '">&#8595;</div>';
+        }
+      }
+      return '<div class="pipeline-row" style="grid-row:' + (idx + 1) + '">' + nodeHtml + downArrow + '</div>';
     }).join("");
+
+    var loopStatus = b.loopStatus || "pending";
+    var loopRefs = (b.activeLoopSpecs || []).map(function (ls) {
+      return ls.number != null ? "#" + ls.number : (ls.title || "loop-spec");
+    });
+    var loopText = "&#8617; loop-spec (max depth 2)";
+    if (loopStatus === "active") {
+      loopText = "&#8617; in loop" + (loopRefs.length ? " (" + loopRefs.join(", ") + ")" : "") + " &#8594; explore";
+    } else if (loopStatus === "done") {
+      loopText = "&#8617; looped (" + (b.closedLoopCount || 1) + ") &#8594; straight";
+    } else if (loopStatus === "skipped") {
+      loopText = "&#8617; no loop &#8594; straight";
+    }
+    var loopColHtml =
+      '<div class="pipeline-loop-col">' +
+      '<div class="pipeline-loop-track loop-' + esc(loopStatus) + '" data-edge="review-to-explore-loop" data-loop-status="' + esc(loopStatus) + '" data-branch="' + esc(b.direction || "pending") + '">' +
+      '<span class="pipeline-loop-label">' + loopText + '</span>' +
+      '</div></div>';
+
+    return '<div class="pipeline-flow">' + rowsHtml + loopColHtml + '</div>';
   }
   function renderSpecPipeline(state) {
     var el = document.getElementById("spec-pipeline");
     if (!el) return;
     var pipelines = state.specPipelines || [];
     var defaultStages = (state.pipelineStages || []).map(function (s) {
-      return { id: s.id, label: s.label, status: "pending", meta: null };
+      var entry = { id: s.id, label: s.label, status: "pending", meta: null };
+      if (Array.isArray(s.subStages)) {
+        entry.subStages = s.subStages.map(function (sub) {
+          return { id: sub.id, label: sub.label, status: "pending", meta: null };
+        });
+      }
+      return entry;
     });
     if (!pipelines.length) {
       el.innerHTML = '<div class="card">' +
-        (defaultStages.length ? '<div class="pipeline-chain" style="margin-top:0;margin-bottom:8px">' + renderStageChainHtml(defaultStages) + '</div>' : '') +
+        (defaultStages.length ? '<div style="margin-bottom:8px">' + renderStageChainHtml(defaultStages) + '</div>' : '') +
         '<div class="empty small" style="padding:10px">No open specs in pipeline.</div></div>';
       return;
     }
@@ -3369,15 +3598,21 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       var nextHtml = remaining.length
         ? '<span class="small muted">next: ' + esc(remaining.join(" \u2192 ")) + '</span>'
         : '';
+      var loopBadge = spec.isLoopSpec
+        ? '<span class="badge b-wait">loop-spec' +
+          (spec.loopParentNumber != null ? ' of #' + esc(spec.loopParentNumber) : '') +
+          '</span>'
+        : '';
       return '<div class="pipeline-item">' +
         '<div class="pipeline-head">' +
         projBadge +
+        loopBadge +
         '<span class="pipeline-title">' + titleHtml + '</span>' +
         opBadge(spec.opKey, spec.opUrl) +
         typeBadge(spec.ghType) +
         ghStateBadge(spec.ghState, spec.readyForHuman) +
         '</div>' +
-        '<div class="pipeline-chain">' + renderStageChainHtml(item.stages) + '</div>' +
+        renderStageChainHtml(item.stages, item.branch) +
         '<div class="pipeline-detail">' +
         (item.reason ? '<span>' + esc(item.reason) + '</span>' : '') +
         findingsHtml +

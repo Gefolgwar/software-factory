@@ -2,7 +2,7 @@
 
 This package is self-contained (zero npm dependencies) and bundles:
 - `src/live.mjs` — standalone Live Panel automatically reading from Herdr, GitHub (`gh`), and OpenProject API v3
-- `skills/` — centralized **global** skill store (`factory`, `herdr`, `grilling`, `to-spec`, `to-tickets`, `tdd`, `code-review`, `architecture`, `security`)
+- `skills/` — centralized **global** skill store (`factory`, `herdr`, `grilling`, `to-spec`, `to-tickets`, `tdd`, `code-review`, `improve-codebase-architecture`, `security`)
 - `project-skills/` — centralized **project-specific** skill store (`project-skills/<project-name>/<skill-name>/SKILL.md`)
 - `deploy/` — Docker Compose for OpenProject 15 + config/constitution templates
 

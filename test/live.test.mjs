@@ -2725,28 +2725,63 @@ describe("live state aggregation", () => {
     }
   });
 
-  it("resolves spec pipeline stages accurately across plan, approval, execute, review, architecture, security, finalize, and done", () => {
+  it("resolves spec pipeline stages accurately across explore, grilling, spec, decompose, implement, verify, review, docs, finalize, and done", () => {
     const baseSpec = { number: 482, title: "Manual apply action", url: "https://github.com/org/examde/issues/482", labels: ["spec", "feat"], closed: false };
 
-    const plan = resolveSpecPipeline({ spec: baseSpec, children: [] });
-    assert.equal(plan.currentStage, "plan");
-    assert.equal(plan.stages.length, PIPELINE_STAGES.length);
+    assert.deepEqual(
+      PIPELINE_STAGES.map((s) => s.label),
+      [
+        "explore",
+        "grilling",
+        "spec",
+        "decompose",
+        "implement",
+        "verify",
+        "review",
+        "docs",
+        "finalize + graphify . update",
+        "done",
+      ]
+    );
+    assert.deepEqual(
+      PIPELINE_STAGES.find((s) => s.id === "review").subStages.map((s) => s.id),
+      ["code-review", "improve-codebase-architecture", "security"]
+    );
 
-    const approval = resolveSpecPipeline({
-      spec: baseSpec,
-      children: [{ number: 483, title: "Slice 1", isOpen: true, labels: ["task"] }],
-    });
-    assert.equal(approval.currentStage, "awaiting_approval");
+    const explore = resolveSpecPipeline({ spec: baseSpec, children: [], run: { stage: "explore", state: "running" } });
+    assert.equal(explore.currentStage, "explore");
+    assert.equal(explore.stages.length, PIPELINE_STAGES.length);
 
-    const execute = resolveSpecPipeline({
+    const grilling = resolveSpecPipeline({ spec: baseSpec, children: [], run: { stage: "grilling", state: "running" } });
+    assert.equal(grilling.currentStage, "grilling");
+    assert.equal(grilling.stages.find((s) => s.id === "explore").status, "done");
+
+    const specStage = resolveSpecPipeline({ spec: baseSpec, children: [], run: { stage: "spec", state: "running" } });
+    assert.equal(specStage.currentStage, "spec");
+
+    const decompose = resolveSpecPipeline({ spec: baseSpec, children: [] });
+    assert.equal(decompose.currentStage, "decompose");
+
+    const implement = resolveSpecPipeline({
       spec: { ...baseSpec, labels: ["spec", "feat", "approved"] },
       children: [
         { number: 483, title: "Slice 1", isOpen: false, labels: ["task"] },
         { number: 484, title: "Slice 2", isOpen: true, labels: ["task"] },
       ],
     });
-    assert.equal(execute.currentStage, "execute");
-    assert.equal(execute.stages.find((s) => s.id === "execute").meta, "1/2");
+    assert.equal(implement.currentStage, "implement");
+    assert.equal(implement.stages.find((s) => s.id === "implement").meta, "1/2");
+
+    const verify = resolveSpecPipeline({
+      spec: baseSpec,
+      children: [
+        { number: 483, title: "Slice 1", isOpen: false, labels: ["task"] },
+        { number: 484, title: "Slice 2", isOpen: false, labels: ["task"] },
+      ],
+    });
+    assert.equal(verify.currentStage, "verify");
+    assert.equal(verify.stages.find((s) => s.id === "implement").status, "done");
+    assert.equal(verify.stages.find((s) => s.id === "verify").status, "current");
 
     const review = resolveSpecPipeline({
       spec: baseSpec,
@@ -2757,46 +2792,130 @@ describe("live state aggregation", () => {
       ],
     });
     assert.equal(review.currentStage, "review");
-    assert.equal(review.stages.find((s) => s.id === "execute").status, "done");
-    assert.equal(review.stages.find((s) => s.id === "execute").meta, "2/2");
+    assert.equal(review.stages.find((s) => s.id === "implement").status, "done");
+    assert.equal(review.stages.find((s) => s.id === "implement").meta, "2/2");
+    assert.equal(review.stages.find((s) => s.id === "verify").status, "done");
     assert.equal(review.stages.find((s) => s.id === "review").status, "current");
-    assert.equal(review.stages.find((s) => s.id === "review").meta, "1 open");
-    assert.equal(review.stages.find((s) => s.id === "architecture").status, "pending");
-    assert.equal(review.stages.find((s) => s.id === "security").status, "pending");
+    assert.equal(review.stages.find((s) => s.id === "review").meta, "code-review: 1 open");
+    assert.equal(review.stages.find((s) => s.id === "docs").status, "pending");
     assert.equal(review.activeFindings.length, 1);
     assert.equal(review.activeFindings[0].number, 488);
 
-    const afterReview = resolveSpecPipeline({
+    const afterCodeReview = resolveSpecPipeline({
       spec: baseSpec,
       children: [
         { number: 483, title: "Slice 1", isOpen: false, labels: ["task"] },
         { number: 488, title: "Review finding: handle null", isOpen: false, labels: ["factory:review"] },
       ],
     });
-    assert.equal(afterReview.currentStage, "architecture");
-    assert.equal(afterReview.stages.find((s) => s.id === "review").status, "done");
-    assert.equal(afterReview.stages.find((s) => s.id === "review").meta, "1 fixed");
-    assert.equal(afterReview.stages.find((s) => s.id === "security").status, "pending");
+    assert.equal(afterCodeReview.currentStage, "review");
+    assert.equal(afterCodeReview.stages.find((s) => s.id === "review").status, "current");
+    assert.equal(afterCodeReview.stages.find((s) => s.id === "review").meta, "1 fixed");
 
-    const security = resolveSpecPipeline({
+    const openLoopSpecParent = resolveSpecPipeline({
+      spec: baseSpec,
+      children: [
+        { number: 483, title: "Slice 1", isOpen: false, labels: ["task"] },
+        {
+          number: 490,
+          title: "loop-spec: Deepen live state aggregator",
+          isOpen: true,
+          labels: ["spec", "loop-spec", "factory:architecture"],
+        },
+      ],
+    });
+    assert.equal(openLoopSpecParent.currentStage, "review");
+    assert.equal(openLoopSpecParent.counts.loopSpecOpen, 1);
+    assert.equal(openLoopSpecParent.stages.find((s) => s.id === "review").meta, "loop-spec: 1 open");
+    assert.equal(openLoopSpecParent.activeFindings[0].number, 490);
+    assert.equal(openLoopSpecParent.activeFindings[0].kind, "loop-spec");
+    assert.equal(openLoopSpecParent.branch.direction, "loop");
+    assert.equal(openLoopSpecParent.branch.loopStatus, "active");
+    assert.equal(openLoopSpecParent.branch.forwardStatus, "paused");
+    assert.equal(openLoopSpecParent.branch.activeLoopSpecs[0].number, 490);
+    assert.deepEqual(
+      openLoopSpecParent.stages.find((s) => s.id === "review").subStages.map((s) => [s.id, s.status]),
+      [
+        ["code-review", "done"],
+        ["improve-codebase-architecture", "current"],
+        ["security", "pending"],
+      ]
+    );
+
+    const loopedThenStraight = resolveSpecPipeline({
+      spec: baseSpec,
+      children: [
+        { number: 483, title: "Slice 1", isOpen: false, labels: ["task"] },
+        { number: 490, title: "loop-spec: Deepen live state aggregator", isOpen: false, labels: ["spec", "loop-spec", "factory:architecture"] },
+        { number: 489, title: "Security finding: sanitize", isOpen: false, labels: ["factory:security"] },
+      ],
+    });
+    assert.equal(loopedThenStraight.currentStage, "docs");
+    assert.equal(loopedThenStraight.branch.direction, "straight");
+    assert.equal(loopedThenStraight.branch.loopStatus, "done");
+    assert.equal(loopedThenStraight.branch.forwardStatus, "taken");
+    assert.equal(loopedThenStraight.branch.closedLoopCount, 1);
+
+    const straightWithoutLoop = resolveSpecPipeline({
+      spec: baseSpec,
+      children: [
+        { number: 483, title: "Slice 1", isOpen: false, labels: ["task"] },
+        { number: 489, title: "Security finding: sanitize", isOpen: false, labels: ["factory:security"] },
+      ],
+    });
+    assert.equal(straightWithoutLoop.currentStage, "docs");
+    assert.equal(straightWithoutLoop.branch.direction, "straight");
+    assert.equal(straightWithoutLoop.branch.loopStatus, "skipped");
+    assert.equal(straightWithoutLoop.branch.forwardStatus, "taken");
+
+    const loopSpecOwn = resolveSpecPipeline({
+      spec: {
+        number: 490,
+        title: "loop-spec: Deepen live state aggregator",
+        labels: ["spec", "loop-spec", "factory:architecture"],
+        isLoopSpec: true,
+        loopParentNumber: 482,
+        loopDepth: 1,
+        closed: false,
+      },
+      children: [],
+      run: { stage: "grilling", state: "running" },
+    });
+    assert.equal(loopSpecOwn.spec.isLoopSpec, true);
+    assert.equal(loopSpecOwn.spec.loopParentNumber, 482);
+    assert.equal(loopSpecOwn.spec.loopDepth, 1);
+    assert.equal(loopSpecOwn.currentStage, "grilling");
+
+    const securityBlocked = resolveSpecPipeline({
       spec: baseSpec,
       children: [
         { number: 483, title: "Slice 1", isOpen: false, labels: ["task"] },
         { number: 489, title: "Security finding: sanitize", isOpen: true, labels: ["factory:security"], readyForHuman: true },
       ],
     });
-    assert.equal(security.currentStage, "security");
-    assert.equal(security.blocked, true);
-    assert.equal(security.stages.find((s) => s.id === "security").status, "blocked");
-    assert.equal(security.stages.find((s) => s.id === "architecture").status, "done");
+    assert.equal(securityBlocked.currentStage, "review");
+    assert.equal(securityBlocked.blocked, true);
+    assert.equal(securityBlocked.stages.find((s) => s.id === "review").status, "blocked");
+    assert.equal(securityBlocked.stages.find((s) => s.id === "review").meta, "sec: 1 open");
+
+    const docs = resolveSpecPipeline({
+      spec: baseSpec,
+      children: [
+        { number: 483, title: "Slice 1", isOpen: false, labels: ["task"] },
+        { number: 489, title: "Security finding: sanitize", isOpen: false, labels: ["factory:security"] },
+      ],
+    });
+    assert.equal(docs.currentStage, "docs");
+    assert.equal(docs.stages.find((s) => s.id === "review").status, "done");
+    assert.equal(docs.stages.find((s) => s.id === "docs").status, "current");
 
     const finalize = resolveSpecPipeline({
       spec: baseSpec,
       children: [{ number: 483, title: "Slice 1", isOpen: false, labels: ["task"] }],
-      run: { stage: "finalize", state: "running", detail: "Opening PR" },
+      run: { stage: "finalize", state: "running", detail: "Finalizing & graphify update" },
     });
     assert.equal(finalize.currentStage, "finalize");
-    assert.equal(finalize.stages.find((s) => s.id === "security").status, "done");
+    assert.equal(finalize.stages.find((s) => s.id === "docs").status, "done");
 
     const done = resolveSpecPipeline({
       spec: { ...baseSpec, closed: true },
@@ -2977,12 +3096,42 @@ describe("live state aggregation", () => {
       const pipelineHtml = getEl("spec-pipeline").innerHTML;
       assert.match(pipelineHtml, /#482 Manual apply action/);
       assert.match(pipelineHtml, /OP#66/);
-      assert.match(pipelineHtml, /data-stage="execute" data-status="done"/);
+      assert.match(pipelineHtml, /data-stage="explore" data-status="done"/);
+      assert.match(pipelineHtml, /data-stage="grilling" data-status="done"/);
+      assert.match(pipelineHtml, /data-stage="spec" data-status="done"/);
+      assert.match(pipelineHtml, /data-stage="decompose" data-status="done"/);
+      assert.match(pipelineHtml, /data-stage="implement" data-status="done"/);
+      assert.match(pipelineHtml, /data-stage="verify" data-status="done"/);
       assert.match(pipelineHtml, /data-stage="review" data-status="current"/);
-      assert.match(pipelineHtml, /data-stage="architecture" data-status="pending"/);
-      assert.match(pipelineHtml, /data-stage="security" data-status="pending"/);
+      assert.match(pipelineHtml, /data-substage="code-review" data-status="current"/);
+      assert.match(pipelineHtml, /data-substage="improve-codebase-architecture" data-status="pending"/);
+      assert.match(pipelineHtml, /data-substage="security" data-status="pending"/);
+      assert.match(pipelineHtml, /data-stage="docs" data-status="pending"/);
+      assert.match(pipelineHtml, /data-stage="finalize" data-status="pending"/);
+      assert.match(pipelineHtml, /finalize \+ graphify \. update/);
+      assert.match(pipelineHtml, /data-edge="review-to-docs" data-status="pending"/);
+      assert.match(pipelineHtml, /data-edge="review-to-explore-loop" data-loop-status="pending" data-branch="pending"/);
       assert.match(pipelineHtml, /#488/);
-      assert.match(pipelineHtml, /next: Architecture → Security → Finalize/);
+      assert.match(pipelineHtml, /next: docs → finalize \+ graphify \. update/);
+
+      // Render a spec currently branched into a loop-spec and verify the active backward arrow & paused straight arrow
+      sandbox.render({
+        ...state,
+        specPipelines: [
+          resolveSpecPipeline({
+            project: { id: 1, identifier: "examde", name: "examde", url: "https://op.example.test/projects/examde" },
+            spec: { number: 482, title: "Manual apply action", labels: ["spec", "feat"], closed: false },
+            children: [
+              { number: 483, title: "Slice 1", isOpen: false, labels: ["task"] },
+              { number: 490, title: "loop-spec: Deepen module", isOpen: true, labels: ["spec", "loop-spec", "factory:architecture"] },
+            ],
+          }),
+        ],
+      });
+      const loopHtml = getEl("spec-pipeline").innerHTML;
+      assert.match(loopHtml, /data-edge="review-to-docs" data-status="paused"/);
+      assert.match(loopHtml, /data-edge="review-to-explore-loop" data-loop-status="active" data-branch="loop"/);
+      assert.match(loopHtml, /in loop \(#490\)/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

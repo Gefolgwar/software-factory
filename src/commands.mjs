@@ -138,8 +138,9 @@ export const COMMAND_GROUPS = [
         description: "Read-only dual-axis code review (standards and spec compliance) with concise human-readable findings.",
       },
       {
-        command: "/architecture",
-        description: "Read-only diff-scoped architecture and deepening review with concise human-readable findings.",
+        command: "/improve-codebase-architecture",
+        description:
+          "Read-only diff-scoped architecture audit reporting ranked plain-text deepening opportunities (Strong findings can spawn nested loop-specs).",
       },
       {
         command: "/security",

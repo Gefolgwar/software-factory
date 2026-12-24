@@ -175,7 +175,13 @@ export function resolveGithubType({
 } = {}) {
   const labelSet = new Set(normalizeLabelNames(labels));
   if (labelSet.has("factory:security") || labelSet.has("security")) return "security";
-  if (labelSet.has("factory:architecture") || labelSet.has("architecture")) return "architecture";
+  if (
+    labelSet.has("factory:architecture") ||
+    labelSet.has("architecture") ||
+    labelSet.has("improve-codebase-architecture")
+  ) {
+    return "architecture";
+  }
   if (labelSet.has("factory:review") || labelSet.has("review")) return "review";
   if (labelSet.has("bug")) return "bug";
   if (labelSet.has("fix") || labelSet.has("hotfix")) return "fix";

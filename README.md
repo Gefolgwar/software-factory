@@ -1,4 +1,4 @@
-# Software Factory Plugin
+# Software Factory
 
 Autonomous spec-driven software factory orchestrator for multi-harness agent pools inside Herdr. Agents follow the skills in `skills/` and `project-skills/<project>/` using native `git`, `gh` / `gh api`, `herdr`, and OpenProject REST API v3 directly — with no wrapper CLI. The standalone Live Panel (`src/live.mjs`) automatically aggregates state from Herdr, GitHub, and OpenProject.
 
