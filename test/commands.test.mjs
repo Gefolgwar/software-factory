@@ -46,9 +46,11 @@ describe("command reference", () => {
     const html = renderDocsHtml();
     assert.match(html, /<html lang="en">/);
     assert.match(html, /Software Factory <span class="muted">Docs<\/span>/);
-    assert.match(html, /href="#pipeline"/);
-    assert.match(html, /factory-cli resume-state/);
-    assert.match(html, /factory-cli github create-subissue/);
+    assert.match(html, /href="#openproject"/);
+    assert.match(html, /href="#live"/);
+    assert.match(html, /factory-cli op list/);
+    assert.match(html, /factory-cli live/);
+    assert.doesNotMatch(html, /factory-cli (?:preflight|publish-plan|skills-list|resume-state|worktree-|github |finalize|classify|spec-check)/);
     assert.match(html, /class="usage"/);
     assert.doesNotMatch(html, /[А-Яа-яІіЇїЄєҐґ]/);
     for (const group of COMMAND_GROUPS) {

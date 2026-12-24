@@ -329,6 +329,157 @@ describe("OpenProject API v3 ledger adapter", () => {
     });
   });
 
+  it("lists work packages with query/status/parent filters and resolves GitHub links", async () => {
+    const calls = [];
+    const jsonResponse = (status, payload) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      text: async () => JSON.stringify(payload),
+    });
+    const mockFetch = async (url, options = {}) => {
+      calls.push({ url, method: options.method || "GET" });
+      if (url.includes("/api/v3/projects?filters=")) {
+        return jsonResponse(200, {
+          _embedded: {
+            elements: [
+              {
+                id: 7,
+                identifier: "software-factory",
+                _links: { self: { href: "/api/v3/projects/7" } },
+              },
+            ],
+          },
+        });
+      }
+      if (url.endsWith("/api/v3/statuses")) {
+        return jsonResponse(200, {
+          _embedded: {
+            elements: [
+              { id: 7, name: "In progress", _links: { self: { href: "/api/v3/statuses/7" } } },
+            ],
+          },
+        });
+      }
+      if (url.includes("/api/v3/projects/7/work_packages?")) {
+        return jsonResponse(200, {
+          _embedded: {
+            elements: [
+              {
+                id: 101,
+                subject: "Spec",
+                description: {
+                  raw: "GitHub: https://github.com/Gefolgwar/software-factory/issues/12",
+                },
+                updatedAt: "2026-01-02T00:00:00Z",
+                _links: {
+                  status: { title: "In progress" },
+                  type: { title: "Feature" },
+                  parent: { href: "/api/v3/work_packages/100" },
+                },
+              },
+              {
+                id: 102,
+                subject: "Task",
+                _links: {
+                  status: { title: "New" },
+                  type: { title: "Task" },
+                },
+              },
+            ],
+          },
+        });
+      }
+      if (url.endsWith("/api/v3/work_packages/101/activities")) {
+        return jsonResponse(200, { _embedded: { elements: [] } });
+      }
+      if (url.endsWith("/api/v3/work_packages/102/activities")) {
+        return jsonResponse(200, {
+          _embedded: {
+            elements: [
+              {
+                comment: {
+                  raw: "GitHub: [Task](https://github.com/Gefolgwar/software-factory/issues/13)",
+                },
+              },
+            ],
+          },
+        });
+      }
+      throw new Error(`Unexpected call: ${options.method || "GET"} ${url}`);
+    };
+
+    const op = createOpenProjectClient({ env: sampleEnv, config: sampleConfig, fetch: mockFetch });
+    const list = await op.listWorkPackages({
+      query: "Spec",
+      status: "inProgress",
+      parentKey: "OP#100",
+      pageSize: 25,
+    });
+
+    assert.equal(list.length, 2);
+    const listCall = calls.find((c) => c.url.includes("/projects/7/work_packages?"));
+    assert.ok(listCall.url.startsWith("https://openproject.example.com/api/v3/projects/7/work_packages?pageSize=25&filters="));
+    const filters = JSON.parse(decodeURIComponent(listCall.url.split("filters=")[1]));
+    assert.deepEqual(filters, [
+      { subject: { operator: "~", values: ["Spec"] } },
+      { status: { operator: "=", values: ["7"] } },
+      { parent: { operator: "=", values: ["100"] } },
+    ]);
+
+    assert.deepEqual(list[0], {
+      id: "101",
+      key: "OP#101",
+      url: "https://openproject.example.com/work_packages/101",
+      summary: "Spec",
+      status: "In progress",
+      type: "Feature",
+      parentKey: "OP#100",
+      updatedAt: "2026-01-02T00:00:00Z",
+      ghIssue: {
+        number: 12,
+        url: "https://github.com/Gefolgwar/software-factory/issues/12",
+      },
+    });
+    assert.equal(list[1].parentKey, null);
+    assert.deepEqual(list[1].ghIssue, {
+      number: 13,
+      url: "https://github.com/Gefolgwar/software-factory/issues/13",
+    });
+  });
+
+  it("lists work packages without filters using the default page size", async () => {
+    let listUrl = "";
+    const mockFetch = async (url) => {
+      if (url.includes("/api/v3/projects?filters=")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              _embedded: { elements: [{ id: 7, identifier: "software-factory" }] },
+            }),
+        };
+      }
+      if (url.includes("/api/v3/projects/7/work_packages")) {
+        listUrl = url;
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ _embedded: { elements: [] } }),
+        };
+      }
+      throw new Error(`Unexpected call: ${url}`);
+    };
+
+    const op = createOpenProjectClient({ env: sampleEnv, config: sampleConfig, fetch: mockFetch });
+    const list = await op.listWorkPackages();
+    assert.deepEqual(list, []);
+    assert.equal(
+      listUrl,
+      "https://openproject.example.com/api/v3/projects/7/work_packages?pageSize=50"
+    );
+  });
+
   it("surfaces OpenProject HTTP errors clearly and rejects missing credentials", async () => {
     assert.throws(
       () => createOpenProjectClient({ env: {}, config: sampleConfig, fetch: async () => ({}) }),

@@ -1286,7 +1286,7 @@ describe("live state aggregation", () => {
       const docs = await docsResponse.text();
       assert.match(docs, /<html lang="en">/);
       assert.match(docs, /Software Factory <span class="muted">Docs<\/span>/);
-      assert.match(docs, /factory-cli publish-plan/);
+      assert.match(docs, /factory-cli op/);
       assert.match(docs, /\/factory --resume/);
       assert.match(docs, /<a class="active" href="\/docs">Docs<\/a>/);
       assert.doesNotMatch(docs, /[А-Яа-яІіЇїЄєҐґ]/);
