@@ -24,6 +24,7 @@
     "./skills/code-review",
     "./skills/architecture",
     "./skills/security",
+    "./skills/docs",
     "./skills/pr"
   ]
 }
