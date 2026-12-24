@@ -152,4 +152,83 @@ describe("harness-agnostic skill store & package contract", () => {
     assert.match(skill, /stale/i);
     assert.match(skill, /new commits/i);
   });
+
+  it("documents target validation for all five invalid-target cases with recovery recommendations", () => {
+    const skill = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
+
+    assert.match(skill, /Target Validation/i);
+
+    // Missing issue or omitted #N
+    assert.match(skill, /missing issue|omitted `?#N`?/i);
+    assert.match(skill, /does not match `?\/factory`? workflow logic/i);
+    assert.match(skill, /gh issue list --label spec --state open/);
+    assert.match(skill, /\/factory \[prompt\]/);
+
+    // Non-spec sub-issue of parent spec #P
+    assert.match(skill, /child (?:ticket|sub-issue|finding)[^.\n]*`?#P`?/i);
+    assert.match(skill, /\/factory --<stage> #<P>/);
+    assert.match(skill, /\/factory --resume #<P>/);
+
+    // Standalone non-spec issue
+    assert.match(skill, /standalone/i);
+    assert.match(skill, /outside the `?\/factory`? workflow/i);
+    assert.match(skill, /start a new `?\/factory`? spec referencing `?#N`?/i);
+    assert.match(skill, /promote `?#N`? into a `?spec`?/i);
+    assert.match(skill, /grilling -> spec -> decompose/);
+    assert.match(skill, /existing open `?spec`?/i);
+
+    // Closed spec
+    assert.match(skill, /warn[^.\n]*`?#N`?[^.\n]*closed/i);
+    assert.match(skill, /start a new `?\/factory`? feat\/fix/i);
+    assert.match(skill, /reopen `?#N`?/i);
+
+    // Nested loop-spec allowed directly while respecting depth/parent rules
+    assert.match(skill, /allow direct single-stage execution/i);
+    assert.match(skill, /Loop-Depth/);
+    assert.match(skill, /Loop-Parent/);
+
+    assert.match(skill, /recommend/i);
+    assert.match(skill, /options? with (?:a )?recommendation/i);
+  });
+
+  it("documents ordered prerequisite gating, stale checkpoint detection, and the four recovery options", () => {
+    const skill = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
+
+    assert.match(
+      skill,
+      /spec -> approved -> decompose -> implement -> verify -> code-review -> architecture -> security -> docs -> finalize/
+    );
+    assert.match(skill, /real GitHub state/i);
+    assert.match(skill, /sub-issues/i);
+    assert.match(skill, /findings/i);
+    assert.match(skill, /`loop-spec`/);
+    assert.match(skill, /checkpoint comments/i);
+    assert.match(skill, /current (?:branch )?`?HEAD`?/i);
+    assert.match(skill, /stale/i);
+    assert.match(skill, /exact stage to start from/i);
+    assert.match(skill, /current (?:pipeline )?state/i);
+
+    // Four recovery options
+    assert.match(skill, /\(recommended\)[^\n]*missing chain[^\n]*requested stage[^\n]*stop/i);
+    assert.match(skill, /\/factory --resume #<spec-issue>`?[^\n]*`?done`?/i);
+    assert.match(skill, /force-run only the requested stage[^\n]*explicit (?:user )?confirmation/i);
+    assert.match(skill, /physically impossible/i);
+    assert.match(skill, /no (?:open )?tickets/i);
+    assert.match(skill, /no diff/i);
+    assert.match(skill, /refuse/i);
+    assert.match(skill, /Cancel/i);
+  });
+
+  it("documents explicit rerun notices without confirmation and --auto stopping at validation/prerequisite gates", () => {
+    const skill = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
+
+    assert.match(skill, /explicitly re-running a stage that already passed[^\n]*current `HEAD`/i);
+    assert.match(skill, /brief notice/i);
+    assert.match(skill, /without an extra confirmation/i);
+
+    assert.match(skill, /\/factory --auto --[a-z-]+ #<spec-issue>/);
+    assert.match(skill, /`?--auto`?[^\n]*stage flag[^\n]*skip[^\n]*approval gates/i);
+    assert.match(skill, /never bypasses target validation or (?:unmet\/stale )?prerequisite gating/i);
+    assert.match(skill, /invalid targets or unmet\/stale prerequisites/i);
+  });
 });

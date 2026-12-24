@@ -38,6 +38,38 @@ Use the current `HEAD` commit SHA of the target branch (for example from `git re
 
 A checkpoint is stale when new commits land after it: its recorded `HEAD` SHA no longer matches the current `HEAD`, so that stage must be re-run for the new `HEAD`. Both `--resume` and stage entry checks compare checkpoint SHAs against the current `HEAD` before treating a stage as complete.
 
+### Target Validation (`#<spec-issue>`)
+
+Before checking prerequisites or running a spec-based stage, validate `#N` from real GitHub state (`gh issue view <N>`, labels, state, and parent/sub-issue links). Handle all five cases:
+
+1. **Missing issue or omitted `#N`:** Explain that the request does not match `/factory` workflow logic because spec-based stages require an open `spec` issue. List recent open specs (`gh issue list --label spec --state open --limit 10`) and offer starting a new workflow with `/factory [prompt]`.
+2. **Non-spec sub-issue of parent spec `#P`:** Explain that `#N` is a child ticket/finding of parent spec `#P`, not a spec. Recommend `/factory --<stage> #<P>` or `/factory --resume #<P>`.
+3. **Non-spec standalone GitHub issue:** Explain that `#N` is outside the `/factory` workflow and offer recovery options with a recommendation: (recommended) start a new `/factory` spec referencing `#N`; promote `#N` into a `spec` and start at `grilling -> spec -> decompose`; or pick an existing open `spec`.
+4. **Closed `spec`:** Warn that `#N` is closed and offer options with a recommendation: (recommended) start a new `/factory` feat/fix for follow-up work; or reopen `#N` (`gh issue reopen <N>`) and run the requested stage.
+5. **Nested `loop-spec` (`spec` + `loop-spec`):** Allow direct single-stage execution on `#N` while respecting its `Loop-Depth` (max 2) and `Loop-Parent` rules.
+
+On any invalid target, stop before doing work and present the case-specific options with recommendations.
+
+### Prerequisite Gating & Stale Checkpoints
+
+Before executing any spec-based stage, verify the ordered prerequisite chain:
+
+`spec -> approved -> decompose -> implement -> verify -> code-review -> architecture -> security -> docs -> finalize`
+
+Check real GitHub state (spec labels/state, implementation sub-issues, open/closed findings, and `loop-spec` children) plus checkpoint comments and their recorded `HEAD` SHAs against the current branch `HEAD` (`git rev-parse HEAD`). Treat a stage as complete only when its GitHub state is satisfied and, for `verify`, `code-review`, `architecture`, `security`, and `docs`, its checkpoint comment has `Status: passed` with a `HEAD` equal to the current `HEAD`. A checkpoint from an older SHA after new commits is stale and must be re-run.
+
+When any prerequisite is incomplete or stale, stop, report the current pipeline state and the exact stage to start from to reach the requested stage, and present four options with a recommendation:
+
+1. **(recommended)** Run the missing chain from the starting stage up to the requested stage and stop.
+2. Run `/factory --resume #<spec-issue>` through to `done`.
+3. Force-run only the requested stage after explicit user confirmation. Refuse this override when the stage is physically impossible (for example, `--implement` with no open tickets or `--code-review` / `--security` with no diff/implementation).
+4. **Cancel** without making changes.
+
+### Explicit Rerun & `--auto`
+
+- Explicitly re-running a stage that already passed for the current `HEAD` (a matching passed checkpoint) emits a brief notice and executes the rerun directly without an extra confirmation prompt.
+- Combining `--auto` with a stage flag (for example, `/factory --auto --security #<spec-issue>`) skips planned approval gates only; it always stops and presents options with recommendations on invalid targets or unmet/stale prerequisites. `--auto` never bypasses target validation or prerequisite gating.
+
 ## Canonical Pipeline
 
 ```text
