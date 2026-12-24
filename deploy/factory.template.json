@@ -2,15 +2,16 @@
   "openproject": {
     "project": "software-factory",
     "types": {
-      "parent": "Feature",
-      "subTask": "Task"
+      "parent": "feat",
+      "subTask": "task"
     },
     "statuses": {
-      "todo": "New",
-      "inProgress": "In progress",
-      "inReview": "In testing",
-      "done": "Closed",
-      "blocked": "On hold"
+      "todo": "open",
+      "inProgress": "in-progress",
+      "inReview": "in-review",
+      "done": "closed",
+      "blocked": "blocked",
+      "archived": "archived"
     },
     "timeEntryActivity": "Development"
   },
@@ -26,6 +27,7 @@
     "poolOnly": true
   },
   "skills": [],
+  "worktree": true,
   "maxConcurrency": 3,
   "maxReworkPasses": 2
 }

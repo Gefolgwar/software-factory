@@ -1,23 +1,32 @@
-# Software Factory Plugin
+# Software Factory
 
-Autonomous spec-driven software factory orchestrator for multi-harness agent pools inside Herdr. It coordinates preflight verification, two-agent grilling, in-memory Spec-Kit synthesis, GitHub native `blocked_by` sub-issues, OpenProject parent/child work package tracking, isolated Git worktree execution, a 3-stage headless quality loop (code review, architecture deepening, security audit), and feat/fix finalization with zero factory Markdown clutter in target repositories.
+Autonomous spec-driven software factory orchestrator for multi-harness agent pools inside Herdr. Agents follow the skills in `skills/` and `project-skills/<project>/` using native `git`, `gh` / `gh api`, `herdr`, and OpenProject REST API v3 directly — with no wrapper CLI. The standalone Live Panel (`src/live.mjs`) automatically aggregates state from Herdr, GitHub, and OpenProject.
 
 ## Highlights
 
-- **Centralized Skill Store (`skills/` + `project-skills/`)**: Global skills (`skills/`) and per-project skills (`project-skills/<project>/<skill>/SKILL.md`) live inside `software-factory` instead of polluting every harness's global skill folder. The orchestrator indexes skill metadata and passes only relevant `SKILL.md` paths into each worker prompt.
-- **Herdr Space Pool (`--pool-only`)**: Works across any already-open idle agent panes (`claude`, `codex`, `gemini`, `opencode`, etc.) in the current Herdr workspace without spawning extra panes or tying you to a single harness.
-- **Portable Release & Setup**: Includes `deploy/` templates (OpenProject 15 Docker Compose + repo templates), `scripts/setup.ps1`, and `docs/INSTALL.md`.
+- **Skills-First Native Orchestration (`skills/` + `project-skills/`)**: Global skills (`skills/`) and per-project skills (`project-skills/<project>/<skill>/SKILL.md`) live inside `software-factory` instead of polluting target repositories.
+- **Zero Wrapper CLI**: The orchestrator interacts directly with `herdr`, `git`, `gh` / `gh api`, and OpenProject REST API v3.
+- **Herdr Space Pool**: Coordinates already-open agent panes (`claude`, `codex`, `gemini`, `opencode`, etc.) directly via `herdr` without worktrees or extra harness wrappers.
+- **Single Live Panel**: `npm run live` (or `node src/live.mjs`) serves one zero-dependency dashboard at `http://127.0.0.1:18322` automatically combining Herdr panes/agents, GitHub issues, and OpenProject work packages over SSE.
 
 ## Prerequisites
 
 - **Node.js** >= 20 (`node:test`, zero npm dependencies)
 - **Herdr** running (`HERDR_ENV=1`)
 - **GitHub CLI** (`gh`) authenticated (`gh auth status`)
-- **OpenProject API v3 credentials** in environment variables: `OPENPROJECT_BASE_URL`, `OPENPROJECT_API_TOKEN`
-- Target repository containing `.claude/factory.json` and `docs/contribution.md`
+- **OpenProject API v3 credentials**: `OPENPROJECT_BASE_URL`, `OPENPROJECT_API_TOKEN`
+- Target repository containing `.claude/factory.json` and `docs/constitution.md`
 
 ## Usage
 
-See `docs/INSTALL.md` for full setup on a new machine (or run `scripts/setup.ps1`).
+Run `/factory [prompt]` for guided execution with a single human approval gate, `/factory --auto [prompt]` for unattended execution, `/factory --resume #<spec-issue>` to resume from GitHub and OpenProject state through to `done`, or `/factory --<stage>` for isolated single-stage execution that stops after the requested stage without advancing. Pre-spec stages accept a prompt (`--explore`, `--grilling`, `--spec`) and spec stages accept `#<spec-issue>` (`--decompose`, `--implement`, `--verify`, `--code-review`, `--architecture`, `--security`, `--review`, `--docs`, `--finalize`). See the Live Panel `/docs` command reference for per-flag details and stop-after-stage semantics.
 
-Run `/factory [prompt]` for guided execution with a single human approval gate, `/factory --auto [prompt]` for unattended execution, or `/factory --resume #<spec-issue>` to resume idempotently from GitHub and OpenProject state. All CLI primitives are exposed via `factory-cli` (`bin/factory-cli.mjs`) emitting deterministic JSON on stdout (`herdr-pool`, `skills-list`, `preflight`, `grill`, `execute`, `quality-loop`, `finalize`, `run`).
+### Live panel
+
+```powershell
+npm run live
+# or: node src/live.mjs
+# http://127.0.0.1:18322
+```
+
+Flags: `--port 18322`, `--host 127.0.0.1`, `--state-dir <dir>`, `--interval 1500`, `--no-model-detect`.

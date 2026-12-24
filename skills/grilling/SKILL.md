@@ -1,17 +1,18 @@
 ---
 name: grilling
-description: Autonomous two-agent design-tree grilling inside Herdr against docs/contribution.md and CLAUDE.md, escalating only irreducible human decisions.
+description: Interactive design-tree grilling of the orchestrator in a neighboring Herdr pane; asks one frontier round at a time and never edits files.
 ---
 
-# Headless Grilling (`/grilling`)
+# Interactive Grilling (`/grilling`)
 
-Run an autonomous Griller + Codebase Expert design-tree session in Herdr without creating any files inside the target repository.
+You are the **Griller**. The **Orchestrator** is your user in this session and answers your questions in the neighboring Herdr pane. Do not spawn another agent and do not wait for a human.
 
 ## Rules
 
-- Do NOT write any `.md`, `.specify/`, `.scratch/`, `jobs/`, `GLOSSARY.md`, or `docs/adr/` files inside the target repository; store any temporary prompts or output fallbacks strictly in `os.tmpdir()`.
-- Ground every round in `docs/contribution.md` and `CLAUDE.md`.
-- The Codebase Expert must resolve all technical and codebase questions directly by inspecting the repo.
-- Emit `[USER ACTION NEEDED] <question and recommended default>` ONLY for irreducible product, UX, or business decisions.
-- When all branches of the design tree are settled, emit `FRONTIER_EMPTY` followed by a concise synthesis summary.
-- Support multi-round continuation via `factory-cli grill --answers "..."` or `--answers-file <tmpdir-path>`.
+- Do NOT edit files or write any `.md`, `.specify/`, `.scratch/`, `jobs/`, `GLOSSARY.md`, or `docs/adr/` files inside the target repository. Keep any temporary files strictly in `os.tmpdir()`.
+- **Language:** You may ask questions and hold the dialog in the user's language. Write any synthesis, decision list, or content intended for the spec in English, because it will become GitHub/OpenProject documentation.
+- Ground every round in `docs/constitution.md` and `CLAUDE.md`.
+- **Finding facts is your job, never the Orchestrator's.** Inspect the repository, tests, and docs yourself. Only ask decisions that cannot be derived from the codebase.
+- Work the design tree in **rounds**. Ask the current frontier decisions in one concise round with recommended answers, then stop and wait for the Orchestrator's replies.
+- Do not synthesize the final spec or tickets — the Orchestrator does that after grilling.
+- Once all decisions are settled, present a concise standalone synthesis in English and ask the Orchestrator to confirm that you understood everything correctly.

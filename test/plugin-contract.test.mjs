@@ -12,25 +12,28 @@ const EXPECTED_SUBSKILLS = [
   "to-tickets",
   "tdd",
   "code-review",
-  "architecture",
+  "improve-codebase-architecture",
   "security",
-  "pr",
 ];
 
-describe("plugin manifest & package contract", () => {
-  it("provides a valid .claude-plugin/plugin.json with zero external dependencies and registers all factory skills", () => {
-    const manifestPath = path.join(rootDir, ".claude-plugin", "plugin.json");
-    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+describe("harness-agnostic skill store & package contract", () => {
+  it("keeps zero external dependencies, no .claude-plugin manifest, and registers all global skills", () => {
+    assert.equal(
+      existsSync(path.join(rootDir, ".claude-plugin", "plugin.json")),
+      false,
+      "expected .claude-plugin/plugin.json to be absent for harness-agnostic orchestration"
+    );
+    assert.equal(
+      existsSync(path.join(rootDir, "skills", "architecture")),
+      false,
+      "expected legacy skills/architecture to be replaced by skills/improve-codebase-architecture"
+    );
 
-    assert.equal(manifest.name, "software-factory");
-    assert.equal(typeof manifest.version, "string");
-    assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
-    assert.equal(typeof manifest.description, "string");
-    assert.ok(manifest.description.length > 0);
-    assert.ok(Array.isArray(manifest.skills));
-    assert.ok(manifest.skills.includes("./skills/factory"));
+    const herdrSkillMd = path.join(rootDir, "skills", "herdr", "SKILL.md");
+    assert.equal(existsSync(herdrSkillMd), true, "expected skills/herdr/SKILL.md to exist");
+    assert.match(readFileSync(herdrSkillMd, "utf8"), /^---\r?\n[\s\S]*name:\s*herdr[\s\S]*---/);
+
     for (const sub of EXPECTED_SUBSKILLS) {
-      assert.ok(manifest.skills.includes(`./skills/${sub}`), `expected ./skills/${sub} in plugin.json`);
       const skillMd = path.join(rootDir, "skills", sub, "SKILL.md");
       assert.equal(existsSync(skillMd), true, `expected skills/${sub}/SKILL.md to exist`);
       const text = readFileSync(skillMd, "utf8");
@@ -38,8 +41,16 @@ describe("plugin manifest & package contract", () => {
       assert.match(text, /os\.tmpdir|Zero.*Repo|target repository|\.scratch|HTML|CLAUDE-SECURITY-/i);
     }
 
+    const archSkill = readFileSync(
+      path.join(rootDir, "skills", "improve-codebase-architecture", "SKILL.md"),
+      "utf8"
+    );
+    assert.match(archSkill, /Strong/);
+    assert.match(archSkill, /loop-spec/);
+    assert.match(archSkill, /Headless, Text-Only, Zero Files/i);
+
     const readmePath = path.join(rootDir, "README.md");
-    assert.equal(existsSync(readmePath), true, "expected root README.md for plugin validation");
+    assert.equal(existsSync(readmePath), true, "expected root README.md");
     const readmeText = readFileSync(readmePath, "utf8");
     const wordCount = readmeText.trim().split(/\s+/).filter(Boolean).length;
     assert.ok(wordCount >= 40, `expected README.md >= 40 words, got ${wordCount}`);
@@ -47,13 +58,15 @@ describe("plugin manifest & package contract", () => {
     const pkgPath = path.join(rootDir, "package.json");
     const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
     assert.equal(pkg.type, "module");
-    assert.deepEqual(pkg.bin, { "factory-cli": "./bin/factory-cli.mjs" });
+    assert.equal(pkg.bin, undefined);
+    assert.equal(pkg.scripts?.live, "node ./src/live.mjs");
     assert.equal(pkg.scripts?.test, "node --test");
     assert.equal(pkg.dependencies, undefined);
     assert.equal(pkg.devDependencies, undefined);
+    assert.equal(existsSync(path.join(rootDir, "bin", "factory-cli.mjs")), false);
   });
 
-  it("defines /factory orchestrator skill with --auto, --resume, approval gate, Herdr pane reuse/spawn, and Zero-Repo-MD guardrails", () => {
+  it("defines /factory orchestrator skill with full pipeline, nested improve-codebase-architecture loop-spec (max depth 2), and Zero-Repo-MD guardrails", () => {
     const skillPath = path.join(rootDir, "skills", "factory", "SKILL.md");
     const skill = readFileSync(skillPath, "utf8");
 
@@ -61,20 +74,161 @@ describe("plugin manifest & package contract", () => {
     assert.match(skill, /--auto/);
     assert.match(skill, /--resume\s+#<spec-issue>/);
     assert.match(skill, /Approve spec & tickets to start implementation\?/);
-    assert.match(skill, /--reuse-idle|free.*pane|reuse/i);
-    assert.match(skill, /factory-cli/);
+    assert.match(skill, /skills\/herdr\/SKILL\.md/);
+    assert.match(skill, /herdr agent (?:prompt|read|list)/);
+    assert.doesNotMatch(skill, /factory-cli/);
+    assert.doesNotMatch(skill, /skills\/architecture\/SKILL\.md/);
+    assert.match(skill, /skills\/improve-codebase-architecture\/SKILL\.md/);
+    assert.match(skill, /loop-spec/);
+    assert.match(skill, /Loop-Parent:/);
+    assert.match(skill, /Loop-Depth:/);
+    assert.match(skill, /max depth 2|max 2|depth 2/i);
+    assert.match(skill, /Strong/);
+    assert.match(skill, /gh issue create/);
+    assert.match(skill, /gh api repos\/\{owner\}\/\{repo\}\/issues\/<parent>\/sub_issues/);
+    assert.match(skill, /\/api\/v3\/projects\/<id>\/work_packages/);
     assert.match(skill, /\.specify\//);
     assert.match(skill, /jobs\//);
     assert.match(skill, /GLOSSARY\.md/);
     assert.match(skill, /docs\/adr\//);
     assert.match(skill, /os\.tmpdir|OS temp|tmpdir/i);
-    assert.match(skill, /quality-loop/);
+    assert.match(skill, /Explore/i);
     assert.match(skill, /Code Review/i);
-    assert.match(skill, /Architecture/i);
+    assert.match(skill, /Improve Codebase Architecture/i);
     assert.match(skill, /Security Audit/i);
+    assert.match(skill, /Docs/i);
+    assert.match(skill, /graphify \. update/);
     assert.match(skill, /CLAUDE-SECURITY-/);
     assert.match(skill, /HTML/i);
-    assert.match(skill, /finding-run|Finding.*Fix.*Report/i);
-    assert.match(skill, /finalize/);
+    assert.match(skill, /Fix Report/i);
+    assert.match(skill, /Finalize/i);
+  });
+
+  it("documents all 12 isolated single-stage flags, stop-after-stage semantics, and English stage checkpoint comments", () => {
+    const skillPath = path.join(rootDir, "skills", "factory", "SKILL.md");
+    const skill = readFileSync(skillPath, "utf8");
+    const frontmatter = skill.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? "";
+
+    const promptFlags = ["--explore", "--grilling", "--spec"];
+    for (const flag of promptFlags) {
+      assert.ok(frontmatter.includes(flag), `expected frontmatter to document ${flag}`);
+      assert.match(
+        skill,
+        new RegExp(`/factory\\s+${flag}\\s+\\[prompt\\]`),
+        `expected prompt usage for ${flag}`
+      );
+    }
+    assert.match(skill, /\/factory\s+--spec\s+#<spec-issue>/, "expected --spec to accept #<spec-issue>");
+
+    const specFlags = [
+      "--decompose",
+      "--implement",
+      "--verify",
+      "--code-review",
+      "--architecture",
+      "--security",
+      "--review",
+      "--docs",
+      "--finalize",
+    ];
+    for (const flag of specFlags) {
+      assert.ok(frontmatter.includes(flag), `expected frontmatter to document ${flag}`);
+      assert.match(
+        skill,
+        new RegExp(`/factory\\s+${flag}\\s+#<spec-issue>`),
+        `expected spec usage for ${flag}`
+      );
+    }
+
+    assert.match(skill, /only (?:that|the requested) stage/i);
+    assert.match(skill, /stop(?:s|ping)?[\s\S]{0,160}(?:subsequent|remaining|rest|done)/i);
+    assert.match(skill, /\/factory --resume #<spec-issue>/);
+
+    assert.match(skill, /Stage Checkpoint Comment/i);
+    assert.match(skill, /\bStage:\*\*\s*`<(?:verify\|code-review\|architecture\|security\|docs)>`/);
+    assert.match(skill, /\bStatus:\*\*\s*`passed`/);
+    assert.match(skill, /\bHEAD:\*\*\s*`<[^`]*SHA[^`]*>`/);
+    assert.match(skill, /English/);
+    assert.match(skill, /stale/i);
+    assert.match(skill, /new commits/i);
+  });
+
+  it("documents target validation for all five invalid-target cases with recovery recommendations", () => {
+    const skill = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
+
+    assert.match(skill, /Target Validation/i);
+
+    // Missing issue or omitted #N
+    assert.match(skill, /missing issue|omitted `?#N`?/i);
+    assert.match(skill, /does not match `?\/factory`? workflow logic/i);
+    assert.match(skill, /gh issue list --label spec --state open/);
+    assert.match(skill, /\/factory \[prompt\]/);
+
+    // Non-spec sub-issue of parent spec #P
+    assert.match(skill, /child (?:ticket|sub-issue|finding)[^.\n]*`?#P`?/i);
+    assert.match(skill, /\/factory --<stage> #<P>/);
+    assert.match(skill, /\/factory --resume #<P>/);
+
+    // Standalone non-spec issue
+    assert.match(skill, /standalone/i);
+    assert.match(skill, /outside the `?\/factory`? workflow/i);
+    assert.match(skill, /start a new `?\/factory`? spec referencing `?#N`?/i);
+    assert.match(skill, /promote `?#N`? into a `?spec`?/i);
+    assert.match(skill, /grilling -> spec -> decompose/);
+    assert.match(skill, /existing open `?spec`?/i);
+
+    // Closed spec
+    assert.match(skill, /warn[^.\n]*`?#N`?[^.\n]*closed/i);
+    assert.match(skill, /start a new `?\/factory`? feat\/fix/i);
+    assert.match(skill, /reopen `?#N`?/i);
+
+    // Nested loop-spec allowed directly while respecting depth/parent rules
+    assert.match(skill, /allow direct single-stage execution/i);
+    assert.match(skill, /Loop-Depth/);
+    assert.match(skill, /Loop-Parent/);
+
+    assert.match(skill, /recommend/i);
+    assert.match(skill, /options? with (?:a )?recommendation/i);
+  });
+
+  it("documents ordered prerequisite gating, stale checkpoint detection, and the four recovery options", () => {
+    const skill = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
+
+    assert.match(
+      skill,
+      /spec -> approved -> decompose -> implement -> verify -> code-review -> architecture -> security -> docs -> finalize/
+    );
+    assert.match(skill, /real GitHub state/i);
+    assert.match(skill, /sub-issues/i);
+    assert.match(skill, /findings/i);
+    assert.match(skill, /`loop-spec`/);
+    assert.match(skill, /checkpoint comments/i);
+    assert.match(skill, /current (?:branch )?`?HEAD`?/i);
+    assert.match(skill, /stale/i);
+    assert.match(skill, /exact stage to start from/i);
+    assert.match(skill, /current (?:pipeline )?state/i);
+
+    // Four recovery options
+    assert.match(skill, /\(recommended\)[^\n]*missing chain[^\n]*requested stage[^\n]*stop/i);
+    assert.match(skill, /\/factory --resume #<spec-issue>`?[^\n]*`?done`?/i);
+    assert.match(skill, /force-run only the requested stage[^\n]*explicit (?:user )?confirmation/i);
+    assert.match(skill, /physically impossible/i);
+    assert.match(skill, /no (?:open )?tickets/i);
+    assert.match(skill, /no diff/i);
+    assert.match(skill, /refuse/i);
+    assert.match(skill, /Cancel/i);
+  });
+
+  it("documents explicit rerun notices without confirmation and --auto stopping at validation/prerequisite gates", () => {
+    const skill = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
+
+    assert.match(skill, /explicitly re-running a stage that already passed[^\n]*current `HEAD`/i);
+    assert.match(skill, /brief notice/i);
+    assert.match(skill, /without an extra confirmation/i);
+
+    assert.match(skill, /\/factory --auto --[a-z-]+ #<spec-issue>/);
+    assert.match(skill, /`?--auto`?[^\n]*stage flag[^\n]*skip[^\n]*approval gates/i);
+    assert.match(skill, /never bypasses target validation or (?:unmet\/stale )?prerequisite gating/i);
+    assert.match(skill, /invalid targets or unmet\/stale prerequisites/i);
   });
 });
