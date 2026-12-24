@@ -98,10 +98,14 @@ Inside the target repository:
    - `"worktree": false` *(optional, defaults to `true`)* — executes tickets sequentially directly in the repo directory without creating temporary `git worktree` copies on disk (forces `maxConcurrency: 1`).
 2. Create `docs/constitution.md` (using `deploy/constitution.template.md` / Spec-Kit `/speckit.constitution` structure) and fill in project principles and governance rules.
 3. Commit `.claude/factory.json` and `docs/constitution.md` so `git status` is clean.
-4. Verify:
+4. Verify the native toolchain and OpenProject connection:
    ```powershell
-   factory-cli preflight --cwd <target-repo>
+   gh auth status
+   git -C <target-repo> remote -v
+   herdr api snapshot
+   factory-cli op list --cwd <target-repo>
    ```
+   Start `factory-cli live` to confirm the target project and its GitHub issues appear in the panel.
 
 *(You can also run `.\scripts\setup.ps1 -TargetRepo <path> -Project <op-project>` to scaffold these two files automatically.)*
 
@@ -115,12 +119,10 @@ Inside the target repository:
   software-factory/project-skills/<openproject-project-or-repo-name>/<skill-name>/SKILL.md
   ```
   (Repo-local `<repo>/.agents/skills/<skill-name>/SKILL.md` is also discovered automatically.)
-- Inspect what the orchestrator sees for a project:
+- Inspect what the orchestrator sees for a project by listing the matching `SKILL.md` files in `skills/` and `project-skills/<openproject-project-or-repo-name>/`, plus repo-local `<target-repo>/.agents/skills/`.
+- Inspect available agent panes in your current Herdr space with native Herdr commands:
   ```powershell
-  factory-cli skills-list --cwd <target-repo>
+  herdr pane list --workspace $env:HERDR_WORKSPACE_ID
+  herdr agent list
   ```
-- Inspect available agent panes in your current Herdr space:
-  ```powershell
-  factory-cli herdr-pool --workspace $env:HERDR_WORKSPACE_ID
-  ```
-- During `/factory`, the orchestrator reads only the compact skill index and injects the exact `SKILL.md` paths into each Herdr agent prompt (compatible with `claude`, `codex`, `gemini`, `opencode`, etc.).
+- During `/factory`, the orchestrator uses native `gh`, `git`, `herdr`, and `graphify` commands plus `factory-cli op` for OpenProject, reads only the compact skill index, and injects the exact `SKILL.md` paths into each Herdr agent prompt (compatible with `claude`, `codex`, `gemini`, `opencode`, etc.). Use `factory-cli live` to monitor active runs and assigned panes.

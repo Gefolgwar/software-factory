@@ -59,7 +59,7 @@ function extractIdFromHref(href) {
 
 function extractGitHubIssueFromText(text) {
   const match = String(text ?? "").match(
-    /GitHub:[^\n]*?(https?:\/\/[^\s)\]]+\/issues\/(\d+))/i
+    /GitHub:[^\n]*?(https:\/\/github\.com\/[^/\s)\]]+\/[^/\s#?)\]]+\/issues\/(\d+))/i
   );
   return match ? { number: Number(match[2]), url: match[1] } : null;
 }
@@ -467,7 +467,7 @@ export function createOpenProjectClient({
       };
     },
 
-    async listWorkPackages({ query, status, parentKey, pageSize = 50 } = {}) {
+    async listWorkPackages({ query, status, parentKey, pageSize = 100 } = {}) {
       const project = await resolveProject();
       const filters = [];
       const queryText = String(query ?? "").trim();
@@ -483,11 +483,7 @@ export function createOpenProjectClient({
         const parentId = normalizeOpenProjectId(parentKey);
         filters.push({ parent: { operator: "=", values: [parentId] } });
       }
-      const numericPageSize = Number(pageSize);
-      const effectivePageSize =
-        Number.isFinite(numericPageSize) && numericPageSize > 0
-          ? Math.floor(numericPageSize)
-          : 50;
+      const effectivePageSize = Math.min(Math.max(1, Number(pageSize) || 100), 100);
       const params = [`pageSize=${effectivePageSize}`];
       if (filters.length > 0) {
         params.push(`filters=${encodeURIComponent(JSON.stringify(filters))}`);

@@ -69,7 +69,11 @@ export function parseIssueMetadata(body = "") {
     ownerPane: null,
     reworkPasses: null,
   };
-  const lines = String(body ?? "").split(/\r?\n/);
+  const text = String(body ?? "");
+  const blockMatch = text.match(
+    /<!--\s*factory:meta\s*-->([\s\S]*?)<!--\s*\/factory:meta\s*-->/i
+  );
+  const lines = (blockMatch ? blockMatch[1] : text).split(/\r?\n/);
   for (const rawLine of lines) {
     let line = rawLine.trim();
     if (!line) continue;
@@ -467,7 +471,7 @@ async function readOpenProjectState({ env, exec, fetch: fetchFn, cache }) {
   const ghLinkCache = (cache.ghLinks ??= new Map());
   async function readGithubIssue(wpId, descriptionRaw, subjectRaw = "") {
     const descMatch = String(descriptionRaw ?? "").match(
-      /GitHub:[^\n]*?(https?:\/\/[^\s)\]]+\/issues\/(\d+))/i
+      /GitHub:[^\n]*?(https:\/\/github\.com\/[^/\s)\]]+\/[^/\s#?)\]]+\/issues\/(\d+))/i
     );
     if (descMatch) {
       return { number: Number(descMatch[2]), url: descMatch[1] };
@@ -482,7 +486,7 @@ async function readOpenProjectState({ env, exec, fetch: fetchFn, cache }) {
       );
       for (const activity of data?._embedded?.elements ?? []) {
         const match = String(activity?.comment?.raw ?? "").match(
-          /GitHub:[^\n]*?(https?:\/\/[^\s)\]]+\/issues\/(\d+))/i
+          /GitHub:[^\n]*?(https:\/\/github\.com\/[^/\s)\]]+\/[^/\s#?)\]]+\/issues\/(\d+))/i
         );
         if (match) {
           value = { number: Number(match[2]), url: match[1] };
@@ -1459,7 +1463,7 @@ export async function buildLiveState({
       if (!repoName) return true;
       const workspace = String(agent.workspaceLabel || agent.workspaceId || "").toLowerCase();
       const cwd = String(agent.cwd || "").toLowerCase();
-      return workspace.includes(repoName) || cwd.includes(repoName) || true;
+      return workspace.includes(repoName) || cwd.includes(repoName);
     });
     const match = candidates[0] || null;
     if (match) {

@@ -476,8 +476,73 @@ describe("OpenProject API v3 ledger adapter", () => {
     assert.deepEqual(list, []);
     assert.equal(
       listUrl,
-      "https://openproject.example.com/api/v3/projects/7/work_packages?pageSize=50"
+      "https://openproject.example.com/api/v3/projects/7/work_packages?pageSize=100"
     );
+  });
+
+  it("caps listWorkPackages pageSize and only extracts github.com issue URLs", async () => {
+    const listUrls = [];
+    const mockFetch = async (url) => {
+      if (url.includes("/api/v3/projects?filters=")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              _embedded: { elements: [{ id: 7, identifier: "software-factory" }] },
+            }),
+        };
+      }
+      if (url.includes("/api/v3/projects/7/work_packages")) {
+        listUrls.push(url);
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              _embedded: {
+                elements: [
+                  {
+                    id: 201,
+                    subject: "Untrusted link",
+                    description: {
+                      raw: "GitHub: https://evil.example/owner/repo/issues/99",
+                    },
+                    _links: { status: { title: "New" }, type: { title: "Task" } },
+                  },
+                ],
+              },
+            }),
+        };
+      }
+      if (url.endsWith("/api/v3/work_packages/201/activities")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              _embedded: {
+                elements: [
+                  {
+                    comment: {
+                      raw: "GitHub: https://evil.example/owner/repo/issues/100",
+                    },
+                  },
+                ],
+              },
+            }),
+        };
+      }
+      throw new Error(`Unexpected call: ${url}`);
+    };
+
+    const op = createOpenProjectClient({ env: sampleEnv, config: sampleConfig, fetch: mockFetch });
+    const list = await op.listWorkPackages({ pageSize: 500 });
+    assert.match(listUrls[0], /\?pageSize=100$/);
+    assert.equal(list[0].ghIssue, null);
+
+    await op.listWorkPackages({ pageSize: 0 });
+    assert.match(listUrls[1], /\?pageSize=100$/);
   });
 
   it("surfaces OpenProject HTTP errors clearly and rejects missing credentials", async () => {
