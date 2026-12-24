@@ -136,8 +136,19 @@ function reconcileLiveStatuses(runs, agents, closedOpKeys = new Set(), { herdrAv
       }
       if (task.state === "running") workingTask = task;
     }
-    if (run.opKey && closedOpKeys.has(run.opKey)) {
+    const orchPaneId = run.orchestrator?.paneId ?? null;
+    const orchPane = orchPaneId ? agentByPane.get(orchPaneId) : null;
+    const specClosedInOp = Boolean(run.opKey && closedOpKeys.has(run.opKey));
+    if (specClosedInOp) {
       run.state = "done";
+    } else if (
+      run.stage === "plan" &&
+      run.state === "done" &&
+      (run.tasks.some((task) => task.state !== "done") ||
+        orchPane?.factorySkillUsed ||
+        orchPane?.status === "working")
+    ) {
+      run.state = "running";
     } else if (pausedTask && (run.state === "failed" || run.state === "waiting_human")) {
       run.state = "running";
     }
@@ -148,16 +159,23 @@ function reconcileLiveStatuses(runs, agents, closedOpKeys = new Set(), { herdrAv
       run.detail = "Agent is still working in Herdr";
     }
     if (herdrAvailable) {
-      const orchPaneId = run.orchestrator?.paneId ?? null;
-      const orchPane = orchPaneId ? agentByPane.get(orchPaneId) : null;
       const hasWorkingAssignedAgent = agents.some(
         (agent) =>
           agent.assignment?.runId === run.runId &&
           (agent.status === "working" || Boolean(agent.providerPause))
       );
+      const hasWorkingWorkspacePeer =
+        Boolean(orchPane?.factorySkillUsed && orchPane?.workspaceId) &&
+        agents.some(
+          (agent) =>
+            agent.paneId !== orchPaneId &&
+            agent.workspaceId === orchPane.workspaceId &&
+            (agent.status === "working" || Boolean(agent.providerPause))
+        );
       const hasLiveActivity =
         orchPane?.status === "working" ||
         hasWorkingAssignedAgent ||
+        hasWorkingWorkspacePeer ||
         Boolean(workingTask) ||
         Boolean(pausedTask);
       const hasHerdrAnchor = Boolean(
@@ -857,6 +875,20 @@ async function listClaudeSessions(env) {
   return sessions;
 }
 
+const FACTORY_SKILL_RE = /^\/?(?:software-factory:)?factory$/i;
+
+function matchTerminalTitle(sessionTitle, terminalTitle) {
+  const target = String(sessionTitle ?? "").trim();
+  const title = String(terminalTitle ?? "").trim();
+  if (!target || !title) return false;
+  if (target === title) return true;
+  if (/(?:…|\.{3})$/.test(title)) {
+    const prefix = title.replace(/(?:…|\.{3})$/, "").trim();
+    if (prefix.length >= 6 && target.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
 function findClaudeSessionForAgent(agent, claudeSessions) {
   if ((agent.agent ?? null) !== "claude" || !agent.cwd || !claudeSessions.length) return null;
   const cwdKey = normalizeFsPath(agent.cwd);
@@ -869,7 +901,10 @@ function findClaudeSessionForAgent(agent, claudeSessions) {
   const isGenericTitle = !title || /^claude code$/i.test(title);
   let target = null;
   if (!isGenericTitle) {
-    target = matchingCwd.find((s) => s.name && s.name === title) || null;
+    target =
+      matchingCwd.find((s) => s.name && s.name === title) ||
+      matchingCwd.find((s) => s.name && matchTerminalTitle(s.name, title)) ||
+      null;
   }
   if (!target && matchingCwd.length === 1) {
     target = matchingCwd[0];
@@ -892,6 +927,7 @@ export function detectFactorySkillInSessionJsonl(text) {
     if (
       !line.includes("/clear") &&
       !line.includes("/factory") &&
+      !line.includes("software-factory:factory") &&
       !line.includes('"Skill"') &&
       !line.includes('"factory"')
     ) {
@@ -904,7 +940,7 @@ export function detectFactorySkillInSessionJsonl(text) {
         if (content.includes("<command-name>/clear</command-name>")) {
           active = false;
         }
-        if (/<command-name>\s*\/factory\s*<\/command-name>/i.test(content)) {
+        if (/<command-name>\s*\/(?:software-factory:)?factory\s*<\/command-name>/i.test(content)) {
           active = true;
         }
       } else if (entry?.type === "assistant" && Array.isArray(entry?.message?.content)) {
@@ -912,7 +948,7 @@ export function detectFactorySkillInSessionJsonl(text) {
           if (
             block?.type === "tool_use" &&
             block?.name === "Skill" &&
-            /^\/?factory$/i.test(String(block?.input?.skill ?? "").trim())
+            FACTORY_SKILL_RE.test(String(block?.input?.skill ?? "").trim())
           ) {
             active = true;
           }
@@ -920,7 +956,7 @@ export function detectFactorySkillInSessionJsonl(text) {
       } else if (
         entry?.type === "call-started" &&
         entry?.name === "Skill" &&
-        /^\/?factory$/i.test(String(entry?.input?.skill ?? "").trim())
+        FACTORY_SKILL_RE.test(String(entry?.input?.skill ?? "").trim())
       ) {
         active = true;
       }
@@ -929,6 +965,136 @@ export function detectFactorySkillInSessionJsonl(text) {
     }
   }
   return active;
+}
+
+export function detectFactorySkillInOpenCodeParts(parts) {
+  for (const part of parts ?? []) {
+    const rawData = part?.data;
+    if (!rawData) continue;
+    let parsed = rawData;
+    if (typeof rawData === "string") {
+      if (!/factory/i.test(rawData)) continue;
+      try {
+        parsed = JSON.parse(rawData);
+      } catch {
+        continue;
+      }
+    }
+    const kind = String(part?.type ?? parsed?.type ?? "").toLowerCase();
+    const toolName = String(parsed?.name ?? parsed?.tool ?? "").trim();
+    if (kind !== "tool" || !/^skill$/i.test(toolName)) continue;
+    const input = parsed?.state?.input ?? parsed?.input ?? {};
+    const skillName = String(input.id ?? input.name ?? input.skill ?? "").trim();
+    if (FACTORY_SKILL_RE.test(skillName)) return true;
+    const content = parsed?.state?.content;
+    if (
+      Array.isArray(content) &&
+      content.some((block) => /<skill_content\s+name=["'](?:software-factory:)?factory["']/i.test(String(block?.text ?? "")))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveOpenCodeDbPath(env) {
+  const explicitDir = String(env?.OPENCODE_DATA_DIR ?? "").trim();
+  if (explicitDir) return path.join(explicitDir, "opencode.db");
+  const xdgData = String(env?.XDG_DATA_HOME ?? "").trim();
+  if (xdgData) return path.join(xdgData, "opencode", "opencode.db");
+  const home = String(env?.USERPROFILE ?? env?.HOME ?? homedir()).trim();
+  if (!home) return null;
+  return path.join(home, ".local", "share", "opencode", "opencode.db");
+}
+
+async function listOpenCodeSessions(env, cwdKeys) {
+  if (!cwdKeys?.size) return [];
+  const dbPath = resolveOpenCodeDbPath(env);
+  if (!dbPath) return [];
+  try {
+    await stat(dbPath);
+  } catch {
+    return [];
+  }
+  let DatabaseSync;
+  try {
+    ({ DatabaseSync } = await import("node:sqlite"));
+  } catch {
+    return [];
+  }
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const tables = new Set(
+      db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((row) => String(row.name))
+    );
+    const sessionTable = tables.has("session_v2") ? "session_v2" : tables.has("session") ? "session" : null;
+    const partTable =
+      sessionTable === "session_v2" && tables.has("session_part")
+        ? "session_part"
+        : tables.has("part")
+          ? "part"
+          : null;
+    if (!sessionTable || !partTable) return [];
+
+    const rows = db
+      .prepare(
+        `SELECT id, directory, title, time_updated FROM ${sessionTable} WHERE directory IS NOT NULL AND title IS NOT NULL AND title != '' ORDER BY time_updated DESC LIMIT 200`
+      )
+      .all();
+    const matched = [];
+    for (const row of rows) {
+      const cwdKey = normalizeFsPath(row.directory);
+      if (!cwdKeys.has(cwdKey)) continue;
+      matched.push({
+        id: String(row.id),
+        cwdKey,
+        title: String(row.title).trim(),
+        timeUpdated: Number(row.time_updated) || 0,
+      });
+    }
+    if (!matched.length) return [];
+
+    const partCols = new Set(
+      db.prepare(`PRAGMA table_info(${partTable})`).all().map((col) => String(col.name))
+    );
+    const hasTypeCol = partCols.has("type");
+    const partStmt = hasTypeCol
+      ? db.prepare(`SELECT type, data FROM ${partTable} WHERE session_id = ? AND type = 'tool' AND data LIKE '%factory%'`)
+      : db.prepare(`SELECT data FROM ${partTable} WHERE session_id = ? AND data LIKE '%factory%'`);
+
+    return matched.map((session) => ({
+      ...session,
+      factorySkillUsed: detectFactorySkillInOpenCodeParts(partStmt.all(session.id)),
+    }));
+  } catch {
+    return [];
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close error.
+    }
+  }
+}
+
+function findOpenCodeSessionForAgent(agent, openCodeSessions) {
+  if ((agent.agent ?? null) !== "opencode" || !agent.cwd || !openCodeSessions.length) return null;
+  const cwdKey = normalizeFsPath(agent.cwd);
+  const matchingCwd = openCodeSessions.filter((s) => s.cwdKey === cwdKey);
+  if (!matchingCwd.length) return null;
+
+  const title = String(agent.terminal_title_stripped ?? agent.terminal_title ?? "")
+    .replace(/^OC\s*\|\s*/i, "")
+    .replace(/^[^\p{L}\p{N}]+/u, "")
+    .trim();
+  if (!title || /^opencode$/i.test(title)) return null;
+
+  return (
+    matchingCwd.find((s) => s.title === title) ||
+    matchingCwd.find((s) => matchTerminalTitle(s.title, title)) ||
+    null
+  );
 }
 
 async function readClaudeSessionFactorySkill(session) {
@@ -948,10 +1114,16 @@ async function resolveClaudeSessionModel(agent, claudeSessions) {
   return readClaudeSessionModel(target);
 }
 
-async function resolveClaudeSessionFactorySkill(agent, claudeSessions) {
-  const target = findClaudeSessionForAgent(agent, claudeSessions);
-  if (!target) return false;
-  return readClaudeSessionFactorySkill(target);
+async function resolveAgentFactorySkill(agent, { claudeSessions, openCodeSessions }) {
+  if ((agent.agent ?? null) === "claude") {
+    const target = findClaudeSessionForAgent(agent, claudeSessions);
+    return target ? readClaudeSessionFactorySkill(target) : false;
+  }
+  if ((agent.agent ?? null) === "opencode") {
+    const target = findOpenCodeSessionForAgent(agent, openCodeSessions);
+    return Boolean(target?.factorySkillUsed);
+  }
+  return false;
 }
 
 async function readAgentBuffer({ exec, env, paneId }) {
@@ -1287,6 +1459,442 @@ function buildOpenProjectTasks({ openIssues, flatWorkPackages, opByGhNumber, wpB
   return roots;
 }
 
+export const PIPELINE_STAGES = Object.freeze([
+  { id: "plan", label: "Spec + Tickets" },
+  { id: "awaiting_approval", label: "Approval" },
+  { id: "execute", label: "Execute" },
+  { id: "review", label: "Code Review" },
+  { id: "architecture", label: "Architecture" },
+  { id: "security", label: "Security" },
+  { id: "finalize", label: "Finalize" },
+  { id: "done", label: "Done" },
+]);
+
+function classifyChildKind(child = {}) {
+  const labels = new Set(
+    (Array.isArray(child.labels) ? child.labels : [])
+      .map((l) => String(typeof l === "string" ? l : l?.name ?? "").trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const type = String(child.ghType ?? child.type ?? "").trim().toLowerCase();
+  if (labels.has("factory:security") || labels.has("security") || type === "security") return "security";
+  if (labels.has("factory:architecture") || labels.has("architecture") || type === "architecture") return "architecture";
+  if (labels.has("factory:review") || labels.has("review") || type === "review") return "review";
+  return "task";
+}
+
+export function resolveSpecPipeline({ spec, project = null, children = [], run = null } = {}) {
+  const normalizedChildren = (children || []).map((child) => ({
+    ...child,
+    kind: child.kind || classifyChildKind(child),
+    isOpen: Boolean(child.isOpen),
+    inProgress: Boolean(child.inProgress),
+    readyForHuman: Boolean(child.readyForHuman),
+  }));
+
+  const implTasks = normalizedChildren.filter((c) => c.kind === "task");
+  const openImplTasks = implTasks.filter((c) => c.isOpen);
+  const closedImplTasks = implTasks.filter((c) => !c.isOpen);
+
+  const reviewFindings = normalizedChildren.filter((c) => c.kind === "review");
+  const openReviewFindings = reviewFindings.filter((c) => c.isOpen);
+  const closedReviewFindings = reviewFindings.filter((c) => !c.isOpen);
+
+  const archFindings = normalizedChildren.filter((c) => c.kind === "architecture");
+  const openArchFindings = archFindings.filter((c) => c.isOpen);
+  const closedArchFindings = archFindings.filter((c) => !c.isOpen);
+
+  const secFindings = normalizedChildren.filter((c) => c.kind === "security");
+  const openSecFindings = secFindings.filter((c) => c.isOpen);
+  const closedSecFindings = secFindings.filter((c) => !c.isOpen);
+
+  const specLabels = new Set(
+    (Array.isArray(spec?.labels) ? spec.labels : [])
+      .map((l) => String(l ?? "").trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const hasApprovedLabel = specLabels.has("approved");
+  const hasStartedWork =
+    closedImplTasks.length > 0 ||
+    implTasks.some((t) => t.inProgress) ||
+    reviewFindings.length > 0 ||
+    archFindings.length > 0 ||
+    secFindings.length > 0;
+  const specClosed = Boolean(spec?.closed);
+  const runStage = run?.stage || null;
+  const runState = run?.state || null;
+
+  let currentStage = "plan";
+  let reason = "";
+
+  if (specClosed || (runStage === "done" && runState === "done")) {
+    currentStage = "done";
+    reason = "Spec closed";
+  } else if (
+    runStage === "finalize" &&
+    openImplTasks.length === 0 &&
+    openReviewFindings.length === 0 &&
+    openArchFindings.length === 0 &&
+    openSecFindings.length === 0
+  ) {
+    currentStage = "finalize";
+    reason = run?.detail || "Finalizing spec";
+  } else if (normalizedChildren.length === 0) {
+    currentStage = "plan";
+    reason = run?.detail || "Spec created; tickets not decomposed yet";
+  } else if (openImplTasks.length > 0 && !hasApprovedLabel && !hasStartedWork) {
+    currentStage = "awaiting_approval";
+    reason = `Awaiting approval (${openImplTasks.length} ticket(s))`;
+  } else if (openImplTasks.length > 0) {
+    currentStage = "execute";
+    reason = `${closedImplTasks.length}/${implTasks.length} ticket(s) done`;
+  } else if (openReviewFindings.length > 0) {
+    currentStage = "review";
+    reason = `${openReviewFindings.length} open review finding(s)`;
+  } else if (openArchFindings.length > 0) {
+    currentStage = "architecture";
+    reason = `${openArchFindings.length} open architecture finding(s)`;
+  } else if (openSecFindings.length > 0) {
+    currentStage = "security";
+    reason = `${openSecFindings.length} open security finding(s)`;
+  } else if (
+    runStage === "review" ||
+    runStage === "architecture" ||
+    runStage === "security" ||
+    runStage === "finalize"
+  ) {
+    currentStage = runStage;
+    reason = run?.detail || `In ${runStage} stage`;
+  } else if (secFindings.length > 0) {
+    currentStage = "finalize";
+    reason = "All tickets & findings closed — ready to finalize";
+  } else if (archFindings.length > 0) {
+    currentStage = "security";
+    reason = "Architecture findings closed — next: security audit";
+  } else if (reviewFindings.length > 0) {
+    currentStage = "architecture";
+    reason = "Review findings closed — next: architecture & security";
+  } else {
+    currentStage = "review";
+    reason = `All ${implTasks.length} ticket(s) closed — awaiting code review`;
+  }
+
+  const currentStageIndex = PIPELINE_STAGES.findIndex((s) => s.id === currentStage);
+  const activeStageOpenItems =
+    currentStage === "execute"
+      ? openImplTasks
+      : currentStage === "review"
+        ? openReviewFindings
+        : currentStage === "architecture"
+          ? openArchFindings
+          : currentStage === "security"
+            ? openSecFindings
+            : [];
+  const blocked =
+    currentStage !== "done" &&
+    (Boolean(spec?.readyForHuman) ||
+      activeStageOpenItems.some((item) => item.readyForHuman) ||
+      runState === "failed");
+
+  const metaForStage = (id) => {
+    if (id === "execute" && implTasks.length > 0) return `${closedImplTasks.length}/${implTasks.length}`;
+    if (id === "review") {
+      if (openReviewFindings.length > 0) return `${openReviewFindings.length} open`;
+      if (closedReviewFindings.length > 0) return `${closedReviewFindings.length} fixed`;
+    }
+    if (id === "architecture") {
+      if (openArchFindings.length > 0) return `${openArchFindings.length} open`;
+      if (closedArchFindings.length > 0) return `${closedArchFindings.length} fixed`;
+    }
+    if (id === "security") {
+      if (openSecFindings.length > 0) return `${openSecFindings.length} open`;
+      if (closedSecFindings.length > 0) return `${closedSecFindings.length} fixed`;
+    }
+    return null;
+  };
+
+  const stages = PIPELINE_STAGES.map((stage, idx) => {
+    let status = "pending";
+    if (currentStage === "done" || idx < currentStageIndex) status = "done";
+    else if (idx === currentStageIndex) status = blocked ? "blocked" : "current";
+    return {
+      id: stage.id,
+      label: stage.label,
+      status,
+      meta: metaForStage(stage.id),
+    };
+  });
+
+  const activeFindings = (
+    currentStage === "review"
+      ? openReviewFindings
+      : currentStage === "architecture"
+        ? openArchFindings
+        : currentStage === "security"
+          ? openSecFindings
+          : []
+  ).map((f) => ({
+    number: f.number ?? null,
+    title: f.title ?? "",
+    url: f.url ?? null,
+    opKey: f.opKey ?? null,
+    opUrl: f.opUrl ?? null,
+    kind: f.kind,
+    readyForHuman: Boolean(f.readyForHuman),
+  }));
+
+  return {
+    project: project
+      ? {
+          id: project.id ?? null,
+          identifier: project.identifier ?? null,
+          name: project.name ?? project.identifier ?? null,
+          url: project.url ?? null,
+        }
+      : null,
+    spec: {
+      number: spec?.number ?? null,
+      title: stripGithubPrefix(spec?.title ?? ""),
+      url: spec?.url ?? null,
+      opKey: spec?.opKey ?? null,
+      opUrl: spec?.opUrl ?? null,
+      ghType: spec?.ghType ?? "feat",
+      ghState: spec?.ghState ?? (specClosed ? "closed" : "open"),
+      readyForHuman: Boolean(spec?.readyForHuman),
+    },
+    currentStage,
+    reason,
+    blocked,
+    runId: run?.runId ?? null,
+    runState,
+    counts: {
+      implTotal: implTasks.length,
+      implClosed: closedImplTasks.length,
+      reviewOpen: openReviewFindings.length,
+      reviewClosed: closedReviewFindings.length,
+      architectureOpen: openArchFindings.length,
+      architectureClosed: closedArchFindings.length,
+      securityOpen: openSecFindings.length,
+      securityClosed: closedSecFindings.length,
+    },
+    activeFindings,
+    stages,
+  };
+}
+
+function collectProjectSpecPipelines({
+  project,
+  ghSnapshot,
+  enrichedFlatWps,
+  enrichedOpByGhNumber,
+  projectRuns,
+  opUrlForKey,
+}) {
+  const issuesByNumber = ghSnapshot?.issuesByNumber ?? new Map();
+  const openIssues = ghSnapshot?.openIssues ?? [];
+  const runBySpecNumber = new Map();
+  const runByOpKey = new Map();
+  for (const run of projectRuns || []) {
+    if (run.spec?.number != null && !runBySpecNumber.has(Number(run.spec.number))) {
+      runBySpecNumber.set(Number(run.spec.number), run);
+    }
+    if (run.opKey && !runByOpKey.has(run.opKey)) {
+      runByOpKey.set(run.opKey, run);
+    }
+  }
+
+  const childrenByParentGh = new Map();
+  for (const issue of issuesByNumber.values()) {
+    const parentNum = issue.parent?.number;
+    if (parentNum == null) continue;
+    const list = childrenByParentGh.get(parentNum) ?? [];
+    list.push(issue);
+    childrenByParentGh.set(parentNum, list);
+  }
+
+  const childrenByParentOp = new Map();
+  for (const wp of enrichedFlatWps || []) {
+    if (!wp.parentKey) continue;
+    const list = childrenByParentOp.get(wp.parentKey) ?? [];
+    list.push(wp);
+    childrenByParentOp.set(wp.parentKey, list);
+  }
+
+  const collectChildrenForSpec = (specNumber, specOpKey) => {
+    const map = new Map();
+    const upsert = (key, data) => {
+      const prev = map.get(key);
+      if (!prev) {
+        map.set(key, data);
+        return;
+      }
+      map.set(key, {
+        ...prev,
+        ...data,
+        number: data.number ?? prev.number,
+        title: data.title || prev.title,
+        url: data.url || prev.url,
+        opKey: data.opKey || prev.opKey,
+        opUrl: data.opUrl || prev.opUrl,
+        labels: data.labels?.length ? data.labels : prev.labels,
+        ghType: data.ghType || prev.ghType,
+        isOpen: data.ghKnown ? data.isOpen : prev.ghKnown ? prev.isOpen : data.isOpen,
+        ghKnown: Boolean(data.ghKnown || prev.ghKnown),
+        inProgress: Boolean(data.inProgress || prev.inProgress),
+        readyForHuman: Boolean(data.readyForHuman || prev.readyForHuman),
+      });
+    };
+
+    if (specNumber != null) {
+      for (const issue of childrenByParentGh.get(Number(specNumber)) ?? []) {
+        const linkedWp = enrichedOpByGhNumber.get(issue.number) || null;
+        upsert(`gh:${issue.number}`, {
+          number: issue.number,
+          title: issue.title,
+          url: issue.url,
+          opKey: linkedWp?.key ?? null,
+          opUrl: linkedWp?.url ?? null,
+          labels: issue.labels ?? [],
+          ghType: issue.type,
+          isOpen: issue.rawState !== "closed",
+          ghKnown: true,
+          inProgress: issue.state === "in-progress" || linkedWp?.live?.state === "running",
+          readyForHuman: Boolean(issue.readyForHuman),
+        });
+      }
+    }
+
+    if (specOpKey) {
+      for (const wp of childrenByParentOp.get(specOpKey) ?? []) {
+        const ghNum = wp.ghIssue?.number != null ? Number(wp.ghIssue.number) : null;
+        const ghNode = ghNum != null ? issuesByNumber.get(ghNum) : null;
+        const key = ghNum != null ? `gh:${ghNum}` : `op:${wp.key}`;
+        upsert(key, {
+          number: ghNum,
+          title: stripGithubPrefix(ghNode?.title || wp.subject),
+          url: ghNode?.url ?? wp.ghIssue?.url ?? null,
+          opKey: wp.key,
+          opUrl: wp.url ?? opUrlForKey(wp.key),
+          labels: ghNode?.labels ?? [],
+          ghType: ghNode?.type ?? wp.ghType,
+          isOpen: ghNode ? ghNode.rawState !== "closed" : !isClosedOpStatus(wp.status),
+          ghKnown: Boolean(ghNode),
+          inProgress:
+            ghNode?.state === "in-progress" ||
+            wp.ghState === "in-progress" ||
+            wp.live?.state === "running",
+          readyForHuman: Boolean(ghNode?.readyForHuman || wp.readyForHuman),
+        });
+      }
+    }
+
+    for (const run of projectRuns || []) {
+      const matches =
+        (specNumber != null && run.spec?.number === Number(specNumber)) ||
+        (specOpKey && run.opKey === specOpKey);
+      if (!matches) continue;
+      for (const task of run.tasks || []) {
+        const ghNum = task.issueNumber != null ? Number(task.issueNumber) : null;
+        const ghNode = ghNum != null ? issuesByNumber.get(ghNum) : null;
+        const key = ghNum != null ? `gh:${ghNum}` : task.opKey ? `op:${task.opKey}` : `task:${task.key}`;
+        upsert(key, {
+          number: ghNum,
+          title: ghNode?.title || task.title,
+          url: ghNode?.url ?? task.url ?? null,
+          opKey: task.opKey ?? null,
+          opUrl: task.opKey ? opUrlForKey(task.opKey) : null,
+          labels: ghNode?.labels ?? [],
+          ghType: ghNode?.type ?? task.ghType ?? null,
+          isOpen: ghNode ? ghNode.rawState !== "closed" : task.state !== "done",
+          ghKnown: Boolean(ghNode),
+          inProgress: ghNode?.state === "in-progress" || task.state === "running",
+          readyForHuman: Boolean(ghNode?.readyForHuman),
+        });
+      }
+    }
+
+    return [...map.values()];
+  };
+
+  const results = [];
+  const seenGh = new Set();
+  const seenOp = new Set();
+
+  for (const issue of openIssues) {
+    if (issue.parent) continue;
+    const linkedWp = enrichedOpByGhNumber.get(issue.number) || null;
+    const opKey = linkedWp?.key ?? null;
+    const hasSpecLabel = (issue.labels || []).some((l) => String(l).trim().toLowerCase() === "spec");
+    const hasChildren =
+      (childrenByParentGh.get(issue.number)?.length ?? 0) > 0 ||
+      (opKey ? (childrenByParentOp.get(opKey)?.length ?? 0) > 0 : false);
+    const matchingRun =
+      runBySpecNumber.get(issue.number) || (opKey ? runByOpKey.get(opKey) : null) || null;
+    if (!hasSpecLabel && !hasChildren && !matchingRun) continue;
+
+    seenGh.add(issue.number);
+    if (opKey) seenOp.add(opKey);
+    const children = collectChildrenForSpec(issue.number, opKey);
+    results.push(
+      resolveSpecPipeline({
+        project,
+        spec: {
+          number: issue.number,
+          title: issue.title,
+          url: issue.url,
+          opKey,
+          opUrl: linkedWp?.url ?? (opKey ? opUrlForKey(opKey) : null),
+          labels: issue.labels ?? [],
+          ghType: issue.type,
+          ghState: issue.state,
+          readyForHuman: issue.readyForHuman,
+          closed: false,
+        },
+        children,
+        run: matchingRun,
+      })
+    );
+  }
+
+  for (const wp of enrichedFlatWps || []) {
+    if (wp.parentKey || isClosedOpStatus(wp.status)) continue;
+    if (seenOp.has(wp.key)) continue;
+    const ghNum = wp.ghIssue?.number != null ? Number(wp.ghIssue.number) : null;
+    if (ghNum != null && seenGh.has(ghNum)) continue;
+    const ghNode = ghNum != null ? issuesByNumber.get(ghNum) : null;
+    if (ghNode && ghNode.rawState === "closed") continue;
+    const hasChildren = (childrenByParentOp.get(wp.key)?.length ?? 0) > 0;
+    const matchingRun =
+      (ghNum != null ? runBySpecNumber.get(ghNum) : null) || runByOpKey.get(wp.key) || null;
+    if (!hasChildren && !matchingRun) continue;
+
+    seenOp.add(wp.key);
+    if (ghNum != null) seenGh.add(ghNum);
+    const children = collectChildrenForSpec(ghNum, wp.key);
+    results.push(
+      resolveSpecPipeline({
+        project,
+        spec: {
+          number: ghNum,
+          title: stripGithubPrefix(ghNode?.title || wp.subject),
+          url: ghNode?.url ?? wp.ghIssue?.url ?? null,
+          opKey: wp.key,
+          opUrl: wp.url ?? opUrlForKey(wp.key),
+          labels: ghNode?.labels ?? [],
+          ghType: ghNode?.type ?? wp.ghType,
+          ghState: ghNode?.state ?? wp.ghState,
+          readyForHuman: Boolean(ghNode?.readyForHuman || wp.readyForHuman),
+          closed: false,
+        },
+        children,
+        run: matchingRun,
+      })
+    );
+  }
+
+  return results;
+}
+
 export async function buildLiveState({
   env = process.env,
   exec = defaultExec,
@@ -1328,7 +1936,15 @@ export async function buildLiveState({
     })
   );
   const overrides = await readModelOverrides(resolvedStateDir);
-  const claudeSessions = await listClaudeSessions(env);
+  const openCodeCwdKeys = new Set(
+    (herdr.agents ?? [])
+      .filter((agent) => (agent.agent ?? null) === "opencode" && agent.cwd)
+      .map((agent) => normalizeFsPath(agent.cwd))
+  );
+  const [claudeSessions, openCodeSessions] = await Promise.all([
+    listClaudeSessions(env),
+    listOpenCodeSessions(env, openCodeCwdKeys),
+  ]);
   const agents = await Promise.all(
     (herdr.agents ?? []).map(async (agent) => {
       const assignment = assignments.get(agent.pane_id) || null;
@@ -1343,7 +1959,7 @@ export async function buildLiveState({
           detectModels,
           now,
         }),
-        resolveClaudeSessionFactorySkill(agent, claudeSessions),
+        resolveAgentFactorySkill(agent, { claudeSessions, openCodeSessions }),
       ]);
       return {
         paneId: agent.pane_id,
@@ -1423,17 +2039,26 @@ export async function buildLiveState({
     run.orchestrator = enrichAgent(run.orchestrator);
   }
 
+  const specByOpKey = new Map();
   const specByProject = new Map();
   for (const run of runs) {
-    if (run.project && run.spec?.number != null && !specByProject.has(run.project)) {
-      specByProject.set(run.project, { spec: run.spec, opKey: run.opKey || null });
+    if (run.spec?.number != null) {
+      if (run.opKey && !specByOpKey.has(run.opKey)) {
+        specByOpKey.set(run.opKey, run.spec);
+      }
+      if (run.project && !specByProject.has(run.project)) {
+        specByProject.set(run.project, { spec: run.spec, opKey: run.opKey || null });
+      }
     }
   }
   for (const run of runs) {
-    if (!run.spec && run.project && specByProject.has(run.project)) {
+    if (run.spec) continue;
+    if (run.opKey && specByOpKey.has(run.opKey)) {
+      run.spec = specByOpKey.get(run.opKey);
+    } else if (!run.opKey && run.project && specByProject.has(run.project)) {
       const inferred = specByProject.get(run.project);
       run.spec = inferred.spec;
-      if (!run.opKey && inferred.opKey) run.opKey = inferred.opKey;
+      if (inferred.opKey) run.opKey = inferred.opKey;
     }
   }
 
@@ -1722,6 +2347,15 @@ export async function buildLiveState({
             return nested.map((wp) => mapWpNode(wp, false));
           })();
 
+      const specPipelines = collectProjectSpecPipelines({
+        project,
+        ghSnapshot,
+        enrichedFlatWps,
+        enrichedOpByGhNumber,
+        projectRuns,
+        opUrlForKey,
+      });
+
       return {
         ...project,
         boards,
@@ -1729,6 +2363,7 @@ export async function buildLiveState({
         runs: projectRuns,
         workPackages: nestWorkPackages(enrichedFlatWps),
         openTasks,
+        specPipelines,
       };
     })
   );
@@ -1769,6 +2404,71 @@ export async function buildLiveState({
     }
   }
 
+  const specPipelines = [];
+  const seenPipelineSpecs = new Set();
+  const pipelineKey = (projectId, specNumber, opKey) =>
+    `${projectId || ""}|${specNumber != null ? `gh:${specNumber}` : opKey ? `op:${opKey}` : ""}`;
+  for (const project of projects) {
+    for (const entry of project.specPipelines || []) {
+      const key = pipelineKey(project.identifier, entry.spec?.number, entry.spec?.opKey);
+      if (seenPipelineSpecs.has(key)) continue;
+      seenPipelineSpecs.add(key);
+      specPipelines.push(entry);
+    }
+  }
+  for (const run of runs) {
+    if (!run.spec) continue;
+    const specNumber = run.spec.number != null ? Number(run.spec.number) : null;
+    const key = pipelineKey(run.project, specNumber, run.opKey);
+    if (seenPipelineSpecs.has(key)) continue;
+    const specGh = specNumber != null ? allGithubIssuesByNumber.get(specNumber) : null;
+    const isClosed =
+      (specGh && specGh.rawState === "closed") ||
+      (run.opKey && closedOpKeys.has(run.opKey)) ||
+      (run.stage === "done" && run.state === "done");
+    if (isClosed) continue;
+    seenPipelineSpecs.add(key);
+    const children = (run.tasks || []).map((task) => {
+      const taskGh = task.issueNumber != null ? allGithubIssuesByNumber.get(Number(task.issueNumber)) : null;
+      return {
+        number: task.issueNumber ?? null,
+        title: taskGh?.title || task.title,
+        url: taskGh?.url ?? task.url ?? null,
+        opKey: task.opKey ?? null,
+        opUrl: task.opUrl ?? null,
+        labels: taskGh?.labels ?? [],
+        ghType: taskGh?.type ?? task.ghType,
+        isOpen: taskGh ? taskGh.rawState !== "closed" : task.state !== "done",
+        inProgress: taskGh?.state === "in-progress" || task.state === "running",
+        readyForHuman: Boolean(taskGh?.readyForHuman || task.readyForHuman),
+      };
+    });
+    specPipelines.push(
+      resolveSpecPipeline({
+        project: run.project ? { id: null, identifier: run.project, name: run.project, url: null } : null,
+        spec: {
+          number: specNumber,
+          title: specGh?.title || run.spec.title,
+          url: specGh?.url ?? run.spec.url ?? null,
+          opKey: run.opKey ?? null,
+          opUrl: run.opUrl ?? null,
+          labels: specGh?.labels ?? [],
+          ghType: run.spec.ghType,
+          ghState: run.spec.ghState,
+          readyForHuman: run.spec.readyForHuman,
+          closed: false,
+        },
+        children,
+        run,
+      })
+    );
+  }
+  specPipelines.sort((a, b) => {
+    const pCmp = String(a.project?.name || "").localeCompare(String(b.project?.name || ""));
+    if (pCmp !== 0) return pCmp;
+    return (Number(b.spec?.number) || 0) - (Number(a.spec?.number) || 0);
+  });
+
   return {
     ok: true,
     generatedAt: now().toISOString(),
@@ -1779,6 +2479,8 @@ export async function buildLiveState({
       user: openProject.user ?? null,
       error: openProject.error ?? null,
     },
+    pipelineStages: PIPELINE_STAGES,
+    specPipelines,
     projects,
     runs,
     agents,
@@ -1891,6 +2593,20 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   .board-card { background:rgba(20,27,49,.82); border:1px solid var(--line); border-radius:10px; padding:8px 10px; font-size:12.5px; }
   .board-card-title { line-height:1.35; overflow-wrap:anywhere; }
   .board-card-meta { margin-top:6px; display:flex; gap:5px; flex-wrap:wrap; align-items:center; }
+  .spec-pipeline { display:flex; flex-direction:column; gap:10px; }
+  .pipeline-list { display:flex; flex-direction:column; gap:10px; }
+  .pipeline-item { background:rgba(11,16,32,.48); border:1px solid var(--line); border-radius:12px; padding:10px 12px; }
+  .pipeline-head { display:flex; align-items:center; gap:7px; flex-wrap:wrap; }
+  .pipeline-title { font-size:13.5px; font-weight:600; overflow-wrap:anywhere; }
+  .pipeline-chain { margin-top:8px; display:flex; align-items:center; gap:5px; flex-wrap:wrap; }
+  .stage-step { display:inline-flex; align-items:center; gap:5px; padding:4px 9px; border-radius:999px; font-size:12px; border:1px solid var(--line); line-height:1.2; white-space:nowrap; }
+  .stage-done { background:rgba(67,209,158,.12); border-color:rgba(67,209,158,.38); color:#8ff0c9; }
+  .stage-current { background:rgba(110,168,254,.2); border-color:rgba(110,168,254,.65); color:#dce9ff; font-weight:600; box-shadow:0 0 0 1px rgba(110,168,254,.22); }
+  .stage-blocked { background:rgba(255,107,129,.16); border-color:rgba(255,107,129,.55); color:#ff9aa9; font-weight:600; }
+  .stage-pending { background:rgba(142,155,184,.06); border-color:rgba(42,53,87,.8); color:var(--muted); }
+  .stage-arrow { color:var(--muted); font-size:11px; user-select:none; }
+  .stage-meta { font-size:11px; padding:0 5px; border-radius:999px; background:rgba(11,16,32,.48); opacity:.92; }
+  .pipeline-detail { margin-top:6px; display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:12px; color:var(--muted); }
   @media (max-width:900px) { .run-layout { grid-template-columns:1fr; } }
   @media (max-width:640px) { .grid { grid-template-columns:1fr; } main { padding:12px; } header { padding:12px; } }
 </style>
@@ -1921,6 +2637,8 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   </div>
   <h2>Herdr agents</h2>
   <div class="card scroll" id="agents"><div class="empty">Loading...</div></div>
+  <h2>Spec pipeline</h2>
+  <div class="spec-pipeline" id="spec-pipeline"><div class="empty">Loading...</div></div>
   <h2>OpenProject boards</h2>
   <div class="boards" id="boards"><div class="empty">Loading...</div></div>
   <h2>OpenProject projects</h2>
@@ -2079,7 +2797,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       }
     }
     for (i = 0; i < runs.length; i += 1) {
-      if (runs[i].orchestrator && runs[i].orchestrator.paneId === agent.paneId) return runs[i];
+      if (isActiveState(runs[i].state) && runs[i].orchestrator && runs[i].orchestrator.paneId === agent.paneId) return runs[i];
     }
     var match = String(agent.title || "").match(/(?:run|spec)\\s*#(\\d+)/i);
     if (match) {
@@ -2213,10 +2931,13 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   function activeExecutorsForRun(run, agents) {
     var result = [];
     var seen = {};
+    var runActive = isActiveState(run.state);
     (agents || []).forEach(function (agent) {
       if (!isRunningAgent(agent) || seen[agent.paneId]) return;
-      var isOrch = agent.orchestratingRunId === run.runId ||
-        (run.orchestrator && run.orchestrator.paneId === agent.paneId);
+      var isOrch = runActive &&
+        agentRole(agent) === "orchestrator" &&
+        (agent.orchestratingRunId === run.runId ||
+          (!agent.orchestratingRunId && run.orchestrator && run.orchestrator.paneId === agent.paneId));
       var isRunWorker = agent.assignment &&
         agent.assignment.runId === run.runId &&
         !agent.assignment.task &&
@@ -2595,6 +3316,74 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     var hue = (hash * 47 + 205) % 360;
     return "border-color:hsla(" + hue + ",75%,65%,.42);background:hsla(" + hue + ",75%,55%,.14);color:hsl(" + hue + ",88%,82%)";
   }
+  function renderStageChainHtml(stages) {
+    return (stages || []).map(function (stage, idx) {
+      var status = stage.status || "pending";
+      var icon = status === "done" ? "&#10003;" : (status === "blocked" ? "!" : (status === "current" ? "&#9679;" : "&#9675;"));
+      var cls = "stage-step stage-" + status;
+      var meta = stage.meta ? '<span class="stage-meta">' + esc(stage.meta) + '</span>' : "";
+      var arrow = idx > 0 ? '<span class="stage-arrow">&#8594;</span>' : "";
+      return arrow + '<span class="' + cls + '" data-stage="' + esc(stage.id) + '" data-status="' + esc(status) + '">' +
+        '<span>' + icon + '</span><span>' + esc(stage.label) + '</span>' + meta + '</span>';
+    }).join("");
+  }
+  function renderSpecPipeline(state) {
+    var el = document.getElementById("spec-pipeline");
+    if (!el) return;
+    var pipelines = state.specPipelines || [];
+    var defaultStages = (state.pipelineStages || []).map(function (s) {
+      return { id: s.id, label: s.label, status: "pending", meta: null };
+    });
+    if (!pipelines.length) {
+      el.innerHTML = '<div class="card">' +
+        (defaultStages.length ? '<div class="pipeline-chain" style="margin-top:0;margin-bottom:8px">' + renderStageChainHtml(defaultStages) + '</div>' : '') +
+        '<div class="empty small" style="padding:10px">No open specs in pipeline.</div></div>';
+      return;
+    }
+    var rows = pipelines.map(function (item) {
+      var spec = item.spec || {};
+      var proj = item.project;
+      var projBadge = proj && (proj.name || proj.identifier)
+        ? (proj.url
+          ? '<a class="board-proj" style="' + projectColorStyle(proj.identifier || proj.name) + '" href="' + esc(proj.url) + '" target="_blank" rel="noreferrer">' + esc(proj.name || proj.identifier) + '</a>'
+          : '<span class="board-proj" style="' + projectColorStyle(proj.identifier || proj.name) + '">' + esc(proj.name || proj.identifier) + '</span>')
+        : '';
+      var titleHtml = spec.number != null
+        ? issueLink(spec.number, spec.title, spec.url)
+        : (spec.opUrl
+          ? '<a class="wp-link" href="' + esc(spec.opUrl) + '" target="_blank" rel="noreferrer">' + esc(spec.title || spec.opKey || "Spec") + '</a>'
+          : esc(spec.title || spec.opKey || "Spec"));
+      var findingsHtml = (item.activeFindings || []).map(function (f) {
+        var label = f.number != null ? "#" + f.number : (f.opKey || f.title || "finding");
+        var link = f.url
+          ? '<a class="gh-ref" href="' + esc(f.url) + '" target="_blank" rel="noreferrer" title="' + esc(f.title || "") + '">' + esc(label) + '</a>'
+          : '<span class="gh-ref" title="' + esc(f.title || "") + '">' + esc(label) + '</span>';
+        return link;
+      }).join("");
+      var remaining = (item.stages || [])
+        .filter(function (s) { return s.status === "pending" && s.id !== "done"; })
+        .map(function (s) { return s.label; });
+      var nextHtml = remaining.length
+        ? '<span class="small muted">next: ' + esc(remaining.join(" \u2192 ")) + '</span>'
+        : '';
+      return '<div class="pipeline-item">' +
+        '<div class="pipeline-head">' +
+        projBadge +
+        '<span class="pipeline-title">' + titleHtml + '</span>' +
+        opBadge(spec.opKey, spec.opUrl) +
+        typeBadge(spec.ghType) +
+        ghStateBadge(spec.ghState, spec.readyForHuman) +
+        '</div>' +
+        '<div class="pipeline-chain">' + renderStageChainHtml(item.stages) + '</div>' +
+        '<div class="pipeline-detail">' +
+        (item.reason ? '<span>' + esc(item.reason) + '</span>' : '') +
+        findingsHtml +
+        nextHtml +
+        '</div>' +
+        '</div>';
+    }).join("");
+    el.innerHTML = '<div class="card"><div class="pipeline-list">' + rows + '</div></div>';
+  }
   function renderBoards(state) {
     var el = document.getElementById("boards");
     var projects = state.projects || [];
@@ -2816,6 +3605,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     renderRunProjects(state);
     renderRunAgents(state);
     renderAgents(state);
+    renderSpecPipeline(state);
     renderBoards(state);
     renderProjects(state);
   }
@@ -2875,6 +3665,8 @@ export async function startLiveServer({
     ok: false,
     generatedAt: now().toISOString(),
     liveUrl: null,
+    pipelineStages: PIPELINE_STAGES,
+    specPipelines: [],
     projects: [],
     runs: [],
     agents: [],

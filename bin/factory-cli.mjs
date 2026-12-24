@@ -473,7 +473,7 @@ async function handlePublishPlan(rest, deps) {
       project: config?.openproject?.project ?? null,
       mode: values.mode || "feat",
       stage: "plan",
-      state: "done",
+      state: "running",
       spec: specRef,
       opKey: result.opParent?.key ?? null,
       detail: `Published spec and ${result.tickets?.length ?? 0} ticket(s)`,

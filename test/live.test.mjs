@@ -7,11 +7,14 @@ import vm from "node:vm";
 import { createRunJournal } from "../src/journal.mjs";
 import {
   buildLiveState,
+  detectFactorySkillInOpenCodeParts,
   detectFactorySkillInSessionJsonl,
   detectModelFromText,
   detectProviderPause,
   nestWorkPackages,
+  PIPELINE_STAGES,
   renderDashboardHtml,
+  resolveSpecPipeline,
   startLiveServer,
 } from "../src/live.mjs";
 
@@ -2466,6 +2469,519 @@ describe("live state aggregation", () => {
         openproject: { ok: false, baseUrl: base, user: null, error: "offline" },
       });
       assert.equal(getEl("op-user").textContent, "");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("detects /factory skill invocations in OpenCode session parts", () => {
+    assert.equal(
+      detectFactorySkillInOpenCodeParts([
+        {
+          type: "tool",
+          data: JSON.stringify({
+            type: "tool",
+            name: "skill",
+            state: { status: "completed", input: { id: "factory" } },
+          }),
+        },
+      ]),
+      true
+    );
+    assert.equal(
+      detectFactorySkillInOpenCodeParts([
+        {
+          type: "tool",
+          data: JSON.stringify({
+            type: "tool",
+            name: "skill",
+            state: { status: "completed", input: { name: "software-factory:factory" } },
+          }),
+        },
+      ]),
+      true
+    );
+    assert.equal(
+      detectFactorySkillInOpenCodeParts([
+        {
+          type: "tool",
+          data: JSON.stringify({
+            type: "tool",
+            name: "shell",
+            state: { status: "completed", input: { command: "echo /factory" } },
+          }),
+        },
+      ]),
+      false
+    );
+  });
+
+  it("detects OpenCode orchestrator from opencode.db, reconciles active publish-plan runs, and excludes finished runs from active executors", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-oc-orch-"));
+    const homeDir = mkdtempSync(path.join(tmpdir(), "sf-live-oc-home-"));
+    const repoCwd = path.join(dir, "ExamDE");
+    mkdirSync(repoCwd, { recursive: true });
+    try {
+      const ocDataDir = path.join(homeDir, ".local", "share", "opencode");
+      mkdirSync(ocDataDir, { recursive: true });
+      const db = new DatabaseSync(path.join(ocDataDir, "opencode.db"));
+      db.exec(`
+        CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_updated INTEGER);
+        CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT, time_created INTEGER);
+      `);
+      db.prepare("INSERT INTO session_v2 VALUES (?, ?, ?, ?)").run(
+        "ses-orch",
+        repoCwd.replace(/\\/g, "/"),
+        "Manual apply button for audio results",
+        2000
+      );
+      db.prepare("INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?)").run(
+        "m1",
+        "ses-orch",
+        0,
+        "tool",
+        JSON.stringify({
+          type: "tool",
+          name: "skill",
+          state: { status: "completed", input: { id: "factory" } },
+        }),
+        2000
+      );
+      db.prepare("INSERT INTO session_v2 VALUES (?, ?, ?, ?)").run(
+        "ses-worker",
+        repoCwd.replace(/\\/g, "/"),
+        "Implement ticket #484",
+        2100
+      );
+      db.prepare("INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?)").run(
+        "m2",
+        "ses-worker",
+        0,
+        "tool",
+        JSON.stringify({
+          type: "tool",
+          name: "shell",
+          state: { status: "completed", input: { command: "gh issue view 484" } },
+        }),
+        2100
+      );
+      db.close();
+
+      // Historical finished run on the same orchestrator pane (OP#46 -> #460)
+      const oldRun = createRunJournal({
+        runId: "sf-old-done",
+        base: { project: "examde", mode: "fix", orchestrator: { paneId: "wK:p1", workspaceId: "wK" } },
+        dir,
+        now: () => new Date("2026-01-01T00:00:00.000Z"),
+      });
+      await oldRun.emit({
+        stage: "review",
+        state: "done",
+        spec: { number: 460, title: "Old closed fix", url: "http://gh/460" },
+        opKey: "OP#46",
+      });
+      const oldFinalize = createRunJournal({
+        runId: "sf-old-finalize",
+        base: { project: "examde", mode: "fix", orchestrator: { paneId: "wK:p1", workspaceId: "wK" } },
+        dir,
+        now: () => new Date("2026-01-01T01:00:00.000Z"),
+      });
+      await oldFinalize.emit({
+        stage: "done",
+        state: "done",
+        opKey: "OP#46",
+        detail: "Spec closed and OpenProject marked done",
+      });
+
+      // Current active run published via publish-plan (stage: "plan", state: "done" with open tasks)
+      const activeRun = createRunJournal({
+        runId: "sf-active-plan",
+        base: { project: "examde", mode: "feat", orchestrator: { paneId: "wK:p1", workspaceId: "wK" } },
+        dir,
+        now: () => new Date("2026-01-01T02:00:00.000Z"),
+      });
+      await activeRun.emit({
+        stage: "plan",
+        state: "done",
+        spec: { number: 482, title: "Manual apply action", url: "http://gh/482" },
+        opKey: "OP#66",
+        detail: "Published spec and 1 ticket(s)",
+      });
+      await activeRun.emit({
+        stage: "plan",
+        spec: { number: 482, title: "Manual apply action", url: "http://gh/482" },
+        task: { id: "apply-btn", issueNumber: 484, title: "Add apply button", url: "http://gh/484", opKey: "OP#68" },
+        state: "queued",
+        detail: "Ticket is ready in the frontier",
+      });
+
+      const state = await buildLiveState({
+        env: { USERPROFILE: homeDir, HOME: homeDir },
+        stateDir: dir,
+        exec: async (cmd, args) => {
+          if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
+          if (args[0] === "api" && args[1] === "snapshot") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({
+                result: {
+                  snapshot: {
+                    agents: [
+                      {
+                        pane_id: "wK:p1",
+                        tab_id: "wK:t1",
+                        agent: "opencode",
+                        agent_status: "working",
+                        workspace_id: "wK",
+                        cwd: repoCwd,
+                        terminal_title_stripped: "OC | Manual apply button for au…",
+                      },
+                      {
+                        pane_id: "wK:p3",
+                        tab_id: "wK:t3",
+                        agent: "opencode",
+                        agent_status: "working",
+                        workspace_id: "wK",
+                        cwd: repoCwd,
+                        terminal_title_stripped: "OC | Implement ticket #484",
+                      },
+                      {
+                        pane_id: "wK:p4",
+                        tab_id: "wK:t4",
+                        agent: "opencode",
+                        agent_status: "idle",
+                        workspace_id: "wK",
+                        cwd: repoCwd,
+                        terminal_title_stripped: "OpenCode",
+                      },
+                    ],
+                    workspaces: [{ workspace_id: "wK", label: "ExamDE" }],
+                    tabs: [
+                      { tab_id: "wK:t1", label: "1o" },
+                      { tab_id: "wK:t3", label: "2o" },
+                      { tab_id: "wK:t4", label: "3o" },
+                    ],
+                  },
+                },
+              }),
+            };
+          }
+          throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
+        },
+        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+        detectModels: false,
+      });
+
+      const orch = state.agents.find((a) => a.paneId === "wK:p1");
+      const worker = state.agents.find((a) => a.paneId === "wK:p3");
+      const resetPane = state.agents.find((a) => a.paneId === "wK:p4");
+      assert.equal(orch.factorySkillUsed, true);
+      assert.equal(orch.role, "orchestrator");
+      assert.equal(orch.orchestratingRunId, "sf-active-plan");
+      assert.equal(worker.factorySkillUsed, false);
+      assert.equal(worker.role, "worker");
+      assert.equal(resetPane.factorySkillUsed, false);
+      assert.equal(resetPane.role, "worker");
+
+      const planRun = state.runs.find((r) => r.runId === "sf-active-plan");
+      const finalizeRun = state.runs.find((r) => r.runId === "sf-old-finalize");
+      assert.equal(planRun.state, "running");
+      assert.equal(finalizeRun.spec?.number, 460);
+
+      // Verify dashboard rendering: wK:p1 is orchestrator with wK:p3 nested underneath,
+      // and Projects & issues shows only #482 (OP#66), NOT finished #460 (OP#46).
+      const html = renderDashboardHtml();
+      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+      assert.ok(scriptMatch);
+      const elements = new Map();
+      const getEl = (id) => {
+        if (!elements.has(id)) elements.set(id, { innerHTML: "", textContent: "", className: "", href: "" });
+        return elements.get(id);
+      };
+      const sandbox = {
+        document: { getElementById: getEl },
+        setInterval: () => {},
+        fetch: async () => ({ json: async () => ({}) }),
+        Date,
+      };
+      vm.runInNewContext(scriptMatch[1], sandbox);
+      sandbox.render(state);
+
+      const agentsHtml = getEl("run-agents").innerHTML;
+      assert.match(agentsHtml, /class="tree-row orchestrator"/);
+      assert.match(agentsHtml, /#482 Manual apply action/);
+      assert.match(agentsHtml, /class="tree-children"[\s\S]*wK:p3/);
+
+      const projectsHtml = getEl("run-projects").innerHTML;
+      assert.match(projectsHtml, /#482 Manual apply action/);
+      assert.doesNotMatch(projectsHtml, /Old closed fix/);
+      assert.doesNotMatch(projectsHtml, /OP#46/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves spec pipeline stages accurately across plan, approval, execute, review, architecture, security, finalize, and done", () => {
+    const baseSpec = { number: 482, title: "Manual apply action", url: "https://github.com/org/examde/issues/482", labels: ["spec", "feat"], closed: false };
+
+    const plan = resolveSpecPipeline({ spec: baseSpec, children: [] });
+    assert.equal(plan.currentStage, "plan");
+    assert.equal(plan.stages.length, PIPELINE_STAGES.length);
+
+    const approval = resolveSpecPipeline({
+      spec: baseSpec,
+      children: [{ number: 483, title: "Slice 1", isOpen: true, labels: ["task"] }],
+    });
+    assert.equal(approval.currentStage, "awaiting_approval");
+
+    const execute = resolveSpecPipeline({
+      spec: { ...baseSpec, labels: ["spec", "feat", "approved"] },
+      children: [
+        { number: 483, title: "Slice 1", isOpen: false, labels: ["task"] },
+        { number: 484, title: "Slice 2", isOpen: true, labels: ["task"] },
+      ],
+    });
+    assert.equal(execute.currentStage, "execute");
+    assert.equal(execute.stages.find((s) => s.id === "execute").meta, "1/2");
+
+    const review = resolveSpecPipeline({
+      spec: baseSpec,
+      children: [
+        { number: 483, title: "Slice 1", isOpen: false, labels: ["task"] },
+        { number: 484, title: "Slice 2", isOpen: false, labels: ["task"] },
+        { number: 488, title: "Review finding: handle null", isOpen: true, labels: ["factory:review"] },
+      ],
+    });
+    assert.equal(review.currentStage, "review");
+    assert.equal(review.stages.find((s) => s.id === "execute").status, "done");
+    assert.equal(review.stages.find((s) => s.id === "execute").meta, "2/2");
+    assert.equal(review.stages.find((s) => s.id === "review").status, "current");
+    assert.equal(review.stages.find((s) => s.id === "review").meta, "1 open");
+    assert.equal(review.stages.find((s) => s.id === "architecture").status, "pending");
+    assert.equal(review.stages.find((s) => s.id === "security").status, "pending");
+    assert.equal(review.activeFindings.length, 1);
+    assert.equal(review.activeFindings[0].number, 488);
+
+    const afterReview = resolveSpecPipeline({
+      spec: baseSpec,
+      children: [
+        { number: 483, title: "Slice 1", isOpen: false, labels: ["task"] },
+        { number: 488, title: "Review finding: handle null", isOpen: false, labels: ["factory:review"] },
+      ],
+    });
+    assert.equal(afterReview.currentStage, "architecture");
+    assert.equal(afterReview.stages.find((s) => s.id === "review").status, "done");
+    assert.equal(afterReview.stages.find((s) => s.id === "review").meta, "1 fixed");
+    assert.equal(afterReview.stages.find((s) => s.id === "security").status, "pending");
+
+    const security = resolveSpecPipeline({
+      spec: baseSpec,
+      children: [
+        { number: 483, title: "Slice 1", isOpen: false, labels: ["task"] },
+        { number: 489, title: "Security finding: sanitize", isOpen: true, labels: ["factory:security"], readyForHuman: true },
+      ],
+    });
+    assert.equal(security.currentStage, "security");
+    assert.equal(security.blocked, true);
+    assert.equal(security.stages.find((s) => s.id === "security").status, "blocked");
+    assert.equal(security.stages.find((s) => s.id === "architecture").status, "done");
+
+    const finalize = resolveSpecPipeline({
+      spec: baseSpec,
+      children: [{ number: 483, title: "Slice 1", isOpen: false, labels: ["task"] }],
+      run: { stage: "finalize", state: "running", detail: "Opening PR" },
+    });
+    assert.equal(finalize.currentStage, "finalize");
+    assert.equal(finalize.stages.find((s) => s.id === "security").status, "done");
+
+    const done = resolveSpecPipeline({
+      spec: { ...baseSpec, closed: true },
+      children: [{ number: 483, title: "Slice 1", isOpen: false, labels: ["task"] }],
+    });
+    assert.equal(done.currentStage, "done");
+    assert.ok(done.stages.every((s) => s.status === "done"));
+  });
+
+  it("aggregates spec pipelines in buildLiveState and renders the Spec pipeline panel above OpenProject boards", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-spec-pipeline-"));
+    try {
+      const base = "http://op.local";
+      const wpFilters = encodeURIComponent(JSON.stringify([{ status: { operator: "*", values: [] } }]));
+      const wpSort = encodeURIComponent(JSON.stringify([["id", "desc"]]));
+      const responses = new Map([
+        [`${base}/api/v3/projects?pageSize=100`, { _embedded: { elements: [{ id: 1, identifier: "examde", name: "ExamDE" }] } }],
+        [`${base}/api/v3/users/me`, { id: 1, login: "gefolgwar", name: "Gefolgwar" }],
+        [`${base}/api/v3/grids?pageSize=100`, { _embedded: { elements: [] } }],
+        [`${base}/api/v3/statuses`, { _embedded: { elements: [] } }],
+        [
+          `${base}/api/v3/projects/1/work_packages?pageSize=100&filters=${wpFilters}&sortBy=${wpSort}`,
+          {
+            _embedded: {
+              elements: [
+                {
+                  id: 66,
+                  subject: "[#482] Manual apply action",
+                  description: { raw: "GitHub: https://github.com/Gefolgwar/ExamDE/issues/482" },
+                  _links: { status: { title: "In progress" }, type: { title: "Feature" } },
+                },
+                {
+                  id: 67,
+                  subject: "[#483] Implement backend handler",
+                  description: { raw: "GitHub: https://github.com/Gefolgwar/ExamDE/issues/483" },
+                  _links: {
+                    status: { title: "Closed" },
+                    type: { title: "Task" },
+                    parent: { href: "/api/v3/work_packages/66" },
+                  },
+                },
+                {
+                  id: 68,
+                  subject: "[#484] Implement UI button",
+                  description: { raw: "GitHub: https://github.com/Gefolgwar/ExamDE/issues/484" },
+                  _links: {
+                    status: { title: "Closed" },
+                    type: { title: "Task" },
+                    parent: { href: "/api/v3/work_packages/66" },
+                  },
+                },
+                {
+                  id: 70,
+                  subject: "[#488] Fix edge case from code review",
+                  description: { raw: "GitHub: https://github.com/Gefolgwar/ExamDE/issues/488" },
+                  _links: {
+                    status: { title: "New" },
+                    type: { title: "Task" },
+                    parent: { href: "/api/v3/work_packages/66" },
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      ]);
+
+      const state = await buildLiveState({
+        env: { OPENPROJECT_BASE_URL: base, OPENPROJECT_API_TOKEN: "tok" },
+        stateDir: dir,
+        exec: async (cmd, args) => {
+          if (cmd === "herdr" && args[0] === "api" && args[1] === "snapshot") {
+            return { exitCode: 0, stderr: "", stdout: JSON.stringify({ result: { snapshot: { agents: [], workspaces: [] } } }) };
+          }
+          if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({
+                data: {
+                  repository: {
+                    nameWithOwner: "Gefolgwar/ExamDE",
+                    url: "https://github.com/Gefolgwar/ExamDE",
+                    openIssues: {
+                      totalCount: 2,
+                      nodes: [
+                        {
+                          number: 482,
+                          title: "Manual apply action",
+                          state: "OPEN",
+                          url: "https://github.com/Gefolgwar/ExamDE/issues/482",
+                          body: "- Mode: `feat`",
+                          labels: { nodes: [{ name: "spec" }, { name: "feat" }, { name: "approved" }] },
+                          parent: null,
+                          blockedBy: { nodes: [] },
+                        },
+                        {
+                          number: 488,
+                          title: "Fix edge case from code review",
+                          state: "OPEN",
+                          url: "https://github.com/Gefolgwar/ExamDE/issues/488",
+                          body: "",
+                          labels: { nodes: [{ name: "factory:review" }, { name: "ready-for-agent" }] },
+                          parent: { number: 482, title: "Manual apply action", state: "OPEN", url: "https://github.com/Gefolgwar/ExamDE/issues/482" },
+                          blockedBy: { nodes: [] },
+                        },
+                      ],
+                    },
+                    closedIssues: { totalCount: 2 },
+                    openPrs: { totalCount: 0 },
+                    mergedPrs: { totalCount: 0 },
+                    i483: {
+                      number: 483,
+                      title: "Implement backend handler",
+                      state: "CLOSED",
+                      url: "https://github.com/Gefolgwar/ExamDE/issues/483",
+                      body: "",
+                      labels: { nodes: [{ name: "task" }] },
+                      parent: { number: 482, title: "Manual apply action", state: "OPEN", url: "https://github.com/Gefolgwar/ExamDE/issues/482" },
+                      blockedBy: { nodes: [] },
+                    },
+                    i484: {
+                      number: 484,
+                      title: "Implement UI button",
+                      state: "CLOSED",
+                      url: "https://github.com/Gefolgwar/ExamDE/issues/484",
+                      body: "",
+                      labels: { nodes: [{ name: "task" }] },
+                      parent: { number: 482, title: "Manual apply action", state: "OPEN", url: "https://github.com/Gefolgwar/ExamDE/issues/482" },
+                      blockedBy: { nodes: [] },
+                    },
+                  },
+                },
+              }),
+            };
+          }
+          return { exitCode: 1, stdout: "", stderr: "" };
+        },
+        fetch: async (url) => {
+          const data = responses.get(String(url));
+          if (!data) return { ok: false, status: 404, json: async () => ({}) };
+          return { ok: true, status: 200, json: async () => data };
+        },
+        detectModels: false,
+      });
+
+      assert.equal(state.pipelineStages.length, PIPELINE_STAGES.length);
+      assert.equal(state.specPipelines.length, 1);
+      const item = state.specPipelines[0];
+      assert.equal(item.spec.number, 482);
+      assert.equal(item.spec.opKey, "OP#66");
+      assert.equal(item.currentStage, "review");
+      assert.equal(item.counts.implTotal, 2);
+      assert.equal(item.counts.implClosed, 2);
+      assert.equal(item.counts.reviewOpen, 1);
+      assert.equal(item.activeFindings[0].number, 488);
+
+      const html = renderDashboardHtml();
+      const pipelineIdx = html.indexOf('id="spec-pipeline"');
+      const boardsIdx = html.indexOf('id="boards"');
+      assert.ok(pipelineIdx > 0 && boardsIdx > pipelineIdx, "Spec pipeline panel must appear above OpenProject boards");
+
+      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+      const elements = new Map();
+      const getEl = (id) => {
+        if (!elements.has(id)) elements.set(id, { innerHTML: "", textContent: "", className: "", href: "" });
+        return elements.get(id);
+      };
+      const sandbox = {
+        document: { getElementById: getEl },
+        setInterval: () => {},
+        fetch: async () => ({ json: async () => ({}) }),
+        Date,
+      };
+      vm.runInNewContext(scriptMatch[1], sandbox);
+      sandbox.render(state);
+
+      const pipelineHtml = getEl("spec-pipeline").innerHTML;
+      assert.match(pipelineHtml, /#482 Manual apply action/);
+      assert.match(pipelineHtml, /OP#66/);
+      assert.match(pipelineHtml, /data-stage="execute" data-status="done"/);
+      assert.match(pipelineHtml, /data-stage="review" data-status="current"/);
+      assert.match(pipelineHtml, /data-stage="architecture" data-status="pending"/);
+      assert.match(pipelineHtml, /data-stage="security" data-status="pending"/);
+      assert.match(pipelineHtml, /#488/);
+      assert.match(pipelineHtml, /next: Architecture → Security → Finalize/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
