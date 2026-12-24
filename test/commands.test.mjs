@@ -1,6 +1,22 @@
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { COMMAND_GROUPS, renderDocsHtml } from "../src/commands.mjs";
+
+const STAGE_FLAGS = [
+  "--explore",
+  "--grilling",
+  "--spec",
+  "--decompose",
+  "--implement",
+  "--verify",
+  "--code-review",
+  "--architecture",
+  "--security",
+  "--review",
+  "--docs",
+  "--finalize",
+];
 
 describe("command reference", () => {
   it("documents native entry points, GitHub, OpenProject, live panel, and skills without factory-cli", () => {
@@ -42,5 +58,42 @@ describe("command reference", () => {
     for (const group of COMMAND_GROUPS) {
       assert.match(html, new RegExp(`id="${group.id}"`));
     }
+  });
+
+  it("documents /factory --<stage> single-stage execution and all stage flags", () => {
+    const entryPoints = COMMAND_GROUPS.find((group) => group.id === "entry-points");
+    const stageCommand = entryPoints.commands.find((command) => command.command === "/factory --<stage>");
+    assert.ok(stageCommand, "/factory --<stage> entry point is missing");
+    assert.match(stageCommand.usage, /--<stage>/);
+    assert.match(stageCommand.usage, /#<spec-issue>/);
+    assert.match(stageCommand.usage, /\[prompt\]/);
+    assert.match(stageCommand.description, /single stage/i);
+    assert.match(stageCommand.description, /stop/i);
+    assert.match(stageCommand.description, /--resume/);
+    assert.deepEqual(
+      stageCommand.options.map((option) => option.flag),
+      STAGE_FLAGS
+    );
+    for (const option of stageCommand.options) {
+      assert.match(option.flag, /^--[a-z]+(?:-[a-z]+)*$/);
+      assert.ok(option.description.trim().length > 0, `${option.flag} has no description`);
+    }
+  });
+
+  it("renders single-stage entries and flags in English-only /docs output", () => {
+    const html = renderDocsHtml();
+    assert.match(html, /\/factory --&lt;stage&gt;/);
+    for (const flag of STAGE_FLAGS) {
+      assert.match(html, new RegExp(`class="mono flag">${flag}</td>`));
+    }
+    assert.doesNotMatch(html, /[А-Яа-яІіЇїЄєҐґ]/);
+  });
+
+  it("mentions single-stage usage alongside /factory, --auto, and --resume in README", () => {
+    const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+    for (const token of ["/factory --<stage>", "/factory --auto", "/factory --resume", ...STAGE_FLAGS]) {
+      assert.ok(readme.includes(token), `README is missing ${token}`);
+    }
+    assert.match(readme, /stop/i);
   });
 });

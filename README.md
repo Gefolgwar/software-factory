@@ -19,7 +19,7 @@ Autonomous spec-driven software factory orchestrator for multi-harness agent poo
 
 ## Usage
 
-Run `/factory [prompt]` for guided execution with a single human approval gate, `/factory --auto [prompt]` for unattended execution, or `/factory --resume #<spec-issue>` to resume from GitHub and OpenProject state.
+Run `/factory [prompt]` for guided execution with a single human approval gate, `/factory --auto [prompt]` for unattended execution, `/factory --resume #<spec-issue>` to resume from GitHub and OpenProject state through to `done`, or `/factory --<stage>` for isolated single-stage execution that stops after the requested stage without advancing. Pre-spec stages accept a prompt (`--explore`, `--grilling`, `--spec`) and spec stages accept `#<spec-issue>` (`--decompose`, `--implement`, `--verify`, `--code-review`, `--architecture`, `--security`, `--review`, `--docs`, `--finalize`). See the Live Panel `/docs` command reference for per-flag details and stop-after-stage semantics.
 
 ### Live panel
 

@@ -21,6 +21,26 @@ export const COMMAND_GROUPS = [
         description:
           "Resume from existing GitHub and OpenProject state without duplicating issues. Add --auto to skip the approval gate.",
       },
+      {
+        command: "/factory --<stage>",
+        usage: "/factory --<stage> [prompt] | /factory --<stage> #<spec-issue>",
+        description:
+          "Run one single stage in isolation, including its bounded rework loop when applicable, and stop after that stage without advancing. Pre-spec flags (--explore, --grilling, --spec) accept a prompt; spec flags accept #<spec-issue>. Use /factory --resume #<spec-issue> to continue to done. Combine with --auto to skip planned approval gates while still enforcing target validation and prerequisite gates.",
+        options: [
+          { flag: "--explore", description: "Inspect the repository and context for a feature or fix, then stop before grilling." },
+          { flag: "--grilling", description: "Run the interactive design-tree interview in a neighboring pane and stop once synthesis is confirmed." },
+          { flag: "--spec", description: "Synthesize or update a spec issue from a prompt or #<spec-issue>, then stop before decompose." },
+          { flag: "--decompose", description: "Generate vertical-slice sub-issues and OpenProject subtasks for a spec, then stop before implementation." },
+          { flag: "--implement", description: "Execute open implementation tickets and basic verification, then stop before review." },
+          { flag: "--verify", description: "Run configured test, lint, and typecheck verification, post a checkpoint, and stop." },
+          { flag: "--code-review", description: "Run read-only code review with bounded rework, post a checkpoint, and stop." },
+          { flag: "--architecture", description: "Run improve-codebase-architecture including nested loop-specs up to depth 2, post a checkpoint, and stop." },
+          { flag: "--security", description: "Run the read-only security audit with bounded rework, post a checkpoint, and stop." },
+          { flag: "--review", description: "Run code-review, architecture, and security in order, then stop before docs and finalize." },
+          { flag: "--docs", description: "Update project documentation, post a checkpoint, and stop before finalize." },
+          { flag: "--finalize", description: "Run graphify update, post the Final Factory Summary, and close the spec in GitHub and OpenProject." },
+        ],
+      },
     ],
   },
   {
