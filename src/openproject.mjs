@@ -57,6 +57,18 @@ function extractIdFromHref(href) {
   return match ? match[1] : null;
 }
 
+function extractGitHubIssueFromText(text) {
+  const match = String(text ?? "").match(
+    /GitHub:[^\n]*?(https?:\/\/[^\s)\]]+\/issues\/(\d+))/i
+  );
+  return match ? { number: Number(match[2]), url: match[1] } : null;
+}
+
+function extractGitHubIssueFromSubject(subject) {
+  const match = String(subject ?? "").match(/^\s*\[#(\d+)\]/);
+  return match ? { number: Number(match[1]), url: null } : null;
+}
+
 export function createOpenProjectClient({
   env = process.env,
   config,
@@ -453,6 +465,72 @@ export function createOpenProjectClient({
         fromKey: formatOpenProjectKey(fromId),
         toKey: formatOpenProjectKey(toId),
       };
+    },
+
+    async listWorkPackages({ query, status, parentKey, pageSize = 50 } = {}) {
+      const project = await resolveProject();
+      const filters = [];
+      const queryText = String(query ?? "").trim();
+      if (queryText) {
+        filters.push({ subject: { operator: "~", values: [queryText] } });
+      }
+      const statusRef = String(status ?? "").trim();
+      if (statusRef) {
+        const resolved = await resolveStatus(statusRef);
+        filters.push({ status: { operator: "=", values: [resolved.id] } });
+      }
+      if (parentKey) {
+        const parentId = normalizeOpenProjectId(parentKey);
+        filters.push({ parent: { operator: "=", values: [parentId] } });
+      }
+      const numericPageSize = Number(pageSize);
+      const effectivePageSize =
+        Number.isFinite(numericPageSize) && numericPageSize > 0
+          ? Math.floor(numericPageSize)
+          : 50;
+      const params = [`pageSize=${effectivePageSize}`];
+      if (filters.length > 0) {
+        params.push(`filters=${encodeURIComponent(JSON.stringify(filters))}`);
+      }
+      const data = await request(
+        `/api/v3/projects/${encodeURIComponent(project.id)}/work_packages?${params.join("&")}`
+      );
+      const elements = Array.isArray(data?._embedded?.elements) ? data._embedded.elements : [];
+
+      return Promise.all(
+        elements.map(async (wp) => {
+          const id = String(wp.id);
+          let ghIssue = extractGitHubIssueFromText(wp.description?.raw);
+          if (!ghIssue) {
+            try {
+              const activities = await request(
+                `/api/v3/work_packages/${encodeURIComponent(id)}/activities`
+              );
+              for (const activity of activities?._embedded?.elements ?? []) {
+                ghIssue = extractGitHubIssueFromText(activity?.comment?.raw);
+                if (ghIssue) break;
+              }
+            } catch {
+              ghIssue = null;
+            }
+          }
+          if (!ghIssue) {
+            ghIssue = extractGitHubIssueFromSubject(wp.subject);
+          }
+          const parentId = extractIdFromHref(wp?._links?.parent?.href);
+          return {
+            id,
+            key: formatOpenProjectKey(id),
+            url: `${baseUrl}/work_packages/${id}`,
+            summary: wp.subject ?? "",
+            status: wp?._links?.status?.title ?? "",
+            type: wp?._links?.type?.title ?? "",
+            parentKey: parentId ? formatOpenProjectKey(parentId) : null,
+            updatedAt: wp.updatedAt ?? null,
+            ghIssue,
+          };
+        })
+      );
     },
 
     async getWorkPackage(keyOrId) {
