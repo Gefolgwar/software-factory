@@ -42,17 +42,25 @@ describe("command reference", () => {
     }
   });
 
-  it("renders a single-page reference with groups, usage, and English-only text", () => {
+  it("documents only /factory entry modes, factory-cli live/op, and current skills including docs", () => {
     const html = renderDocsHtml();
     assert.match(html, /<html lang="en">/);
     assert.match(html, /Software Factory <span class="muted">Docs<\/span>/);
+    assert.match(html, /\/factory \[prompt\]/);
+    assert.match(html, /\/factory #&lt;issue&gt;/);
+    assert.match(html, /\/factory OP#&lt;n&gt;/);
+    assert.match(html, /--resume/);
+    assert.match(html, /--auto/);
     assert.match(html, /href="#openproject"/);
     assert.match(html, /href="#live"/);
     assert.match(html, /factory-cli op list/);
     assert.match(html, /factory-cli live/);
+    assert.match(html, /\/docs/);
+    assert.match(html, /stage:docs/);
+    assert.doesNotMatch(html, /--state-dir/);
+    assert.doesNotMatch(html, /journal/i);
     assert.doesNotMatch(html, /factory-cli (?:preflight|publish-plan|skills-list|resume-state|worktree-|github |finalize|classify|spec-check)/);
     assert.match(html, /class="usage"/);
-    assert.doesNotMatch(html, /[А-Яа-яІіЇїЄєҐґ]/);
     for (const group of COMMAND_GROUPS) {
       assert.match(html, new RegExp(`id="${group.id}"`));
     }

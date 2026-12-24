@@ -8,18 +8,30 @@ export const COMMAND_GROUPS = [
         command: "/factory",
         usage: "/factory [prompt]",
         description:
-          "Run the Software Factory orchestration lifecycle from prompt intake through planning, implementation, quality review, and finalization. Pauses for grilling questions and human approval unless --auto is set.",
+          "Run the sequential GitHub-first lifecycle directly from a free-form task prompt: explore, grilling, spec, decompose, implement, verify, review, docs, finalize, and done. Pauses at grilling questions and the spec/tickets approval gate unless --auto is set.",
+      },
+      {
+        command: "/factory #<issue>",
+        usage: "/factory #<issue> [notes]",
+        description:
+          "Attach to an existing GitHub issue and either start from exploration or resume from its current stage:* label without creating a duplicate issue.",
+      },
+      {
+        command: "/factory OP#<n>",
+        usage: "/factory OP#<n> [notes]",
+        description:
+          "Start from an existing OpenProject work package, find or create its linked GitHub issue, and keep both trackers synchronized through the pipeline.",
       },
       {
         command: "/factory --auto",
-        usage: "/factory --auto [prompt]",
-        description: "Same pipeline as /factory without the approval gate.",
+        usage: "/factory --auto [task | #<issue> | OP#<n>]",
+        description: "Run the same pipeline as /factory unattended, skipping the approval gate.",
       },
       {
         command: "/factory --resume",
-        usage: "/factory --resume #<spec-issue>",
+        usage: "/factory --resume [#<issue> | OP#<n>]",
         description:
-          "Resume from existing GitHub and OpenProject state without duplicating issues. Add --auto to skip the approval gate.",
+          "Resume from the GitHub stage:* label and issue metadata block without local state files or duplicate issues. Add --auto to skip the approval gate.",
       },
     ],
   },
@@ -132,18 +144,17 @@ export const COMMAND_GROUPS = [
   {
     id: "live",
     title: "Live panel",
-    summary: "One dashboard for every run, pane, and OpenProject project.",
+    summary: "GitHub-first observability for every stage:* issue, Herdr pane, and OpenProject project.",
     commands: [
       {
         command: "factory-cli live",
         aliases: ["dashboard"],
         usage: "factory-cli live [--port 18322] [--host 127.0.0.1]",
         description:
-          "Serve the live dashboard at / and this command reference at /docs, over SSE with a JSON snapshot at /api/state.",
+          "Serve the live dashboard at / and this command reference at /docs, over SSE with a JSON snapshot at /api/state. Reads GitHub Issues (stage:* labels and issue metadata), OpenProject, and herdr api snapshot with zero local state files.",
         options: [
           { flag: "--port <n>", description: "Port to listen on (default 18322)." },
           { flag: "--host <addr>", description: "Host to bind (default 127.0.0.1)." },
-          { flag: "--state-dir <dir>", description: "Run journal directory (default ~/.software-factory/runs)." },
           { flag: "--interval <ms>", description: "Refresh interval (default 1500)." },
           { flag: "--no-model-detect", description: "Disable model detection from pane buffers." },
         ],
@@ -192,6 +203,11 @@ export const COMMAND_GROUPS = [
       {
         command: "/security",
         description: "Read-only diff-scoped security audit of sources, sinks, guards, injection, traversal, and secrets.",
+      },
+      {
+        command: "/docs",
+        description:
+          "Update real project documentation for stage:docs when public behavior, CLI, API, or configuration changed, without adding factory Markdown.",
       },
       {
         command: "/pr",
@@ -314,8 +330,8 @@ export function renderDocsHtml() {
   <span class="small muted">${total} commands</span>
 </header>
 <main>
-  <p class="lede">Every command that ships with Software Factory: slash entry points, factory-cli live and op subcommands, and headless skills.</p>
-  <p class="muted small">Every factory-cli command prints deterministic JSON on stdout and exits non-zero on failure. Published artifacts are English only.</p>
+  <p class="lede">Every command that ships with Software Factory: the /factory entry point (task, #issue, OP#n, --resume, --auto), factory-cli live and op subcommands, and the current skills.</p>
+  <p class="muted small">GitHub Issues are the single source of truth for pipeline state, stage:* labels, and run metadata. Every factory-cli command prints deterministic JSON on stdout and exits non-zero on failure. Published artifacts are English only.</p>
   <div class="toc">${toc}</div>
   ${groups}
 </main>

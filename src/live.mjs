@@ -10,10 +10,130 @@ import {
   resolveGithubType,
   stripGithubPrefix,
 } from "./shared.mjs";
-import { readRunEvents, resolveStateDir } from "./journal.mjs";
 import { renderDocsHtml } from "./commands.mjs";
 
-const TERMINAL_STATES = new Set(["done", "failed", "stopped", "waiting_human"]);
+export const PIPELINE_STAGES = Object.freeze([
+  "explore",
+  "grilling",
+  "spec",
+  "decompose",
+  "implement",
+  "verify",
+  "review",
+  "docs",
+  "finalize",
+  "done",
+]);
+
+const ACTIVE_STATES = new Set(["running", "retrying", "waiting_human", "waiting_agent", "queued"]);
+const METADATA_FIELDS = {
+  mode: "mode",
+  openproject: "openProject",
+  branch: "branch",
+  "owner/pane": "ownerPane",
+  ownerpane: "ownerPane",
+  "owner pane": "ownerPane",
+  "rework passes": "reworkPasses",
+  reworkpasses: "reworkPasses",
+};
+
+function labelNames(labels = []) {
+  return (Array.isArray(labels) ? labels : [])
+    .map((label) => (typeof label === "string" ? label : label?.name ?? ""))
+    .map((name) => String(name).trim())
+    .filter(Boolean);
+}
+
+export function parseStageLabel(labels = []) {
+  for (const name of labelNames(labels)) {
+    const match = name.match(/^stage:([a-z][a-z-]*)$/i);
+    if (!match) continue;
+    const stage = match[1].toLowerCase();
+    if (PIPELINE_STAGES.includes(stage)) return stage;
+  }
+  return null;
+}
+
+function cleanMetadataValue(value) {
+  let text = String(value ?? "").trim();
+  text = text.replace(/^\|+|\|+$/g, "").trim();
+  text = text.replace(/^[`'"]+|[`'"]+$/g, "").trim();
+  return text;
+}
+
+export function parseIssueMetadata(body = "") {
+  const result = {
+    mode: null,
+    openProject: null,
+    branch: null,
+    ownerPane: null,
+    reworkPasses: null,
+  };
+  const lines = String(body ?? "").split(/\r?\n/);
+  for (const rawLine of lines) {
+    let line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith("|")) {
+      const cells = line
+        .replace(/^\|/, "")
+        .replace(/\|$/, "")
+        .split("|")
+        .map((cell) => cell.trim());
+      if (cells.length < 2) continue;
+      const key = cells[0].replace(/\*/g, "").trim().toLowerCase();
+      const field = METADATA_FIELDS[key];
+      if (!field) continue;
+      result[field] = cleanMetadataValue(cells[1]);
+      continue;
+    }
+    line = line.replace(/^[-*+]\s+/, "").replace(/\*\*/g, "").trim();
+    const match = line.match(/^([^:]+):\s*(.*)$/);
+    if (!match) continue;
+    const key = match[1].replace(/`/g, "").trim().toLowerCase();
+    const field = METADATA_FIELDS[key];
+    if (!field) continue;
+    result[field] = cleanMetadataValue(match[2]);
+  }
+
+  if (result.mode) {
+    const mode = result.mode.toLowerCase();
+    result.mode = /^(feat|feature)$/.test(mode)
+      ? "feat"
+      : /^(fix|hotfix)$/.test(mode)
+        ? "fix"
+        : /^bug$/.test(mode)
+          ? "bug"
+          : null;
+  }
+  if (result.openProject) {
+    const match = result.openProject.match(/(?:OP#)?(\d+)/i);
+    result.openProject = match ? `OP#${match[1]}` : null;
+  }
+  if (result.branch) result.branch = result.branch || null;
+  if (result.ownerPane) {
+    const match = result.ownerPane.match(/([^\s,;()]+:[^\s,;()]+)/);
+    const pane = match ? match[1] : result.ownerPane.split(/\s+/)[0];
+    result.ownerPane = pane && !/^(-|none|null|n\/a)$/i.test(pane) ? pane : null;
+  }
+  if (result.reworkPasses) {
+    const match = result.reworkPasses.match(/(\d+)\s*\/\s*(\d+)/);
+    result.reworkPasses = match ? `${match[1]}/${match[2]}` : result.reworkPasses;
+  }
+  return result;
+}
+
+function parseReworkPasses(raw) {
+  const match = String(raw ?? "").match(/^(\d+)\/(\d+)$/);
+  if (!match) return null;
+  return { used: Number(match[1]), max: Number(match[2]), label: `${match[1]}/${match[2]}` };
+}
+
+function hasRunMetadata(metadata, issue) {
+  if (!metadata) return false;
+  if (metadata.mode || metadata.openProject || metadata.branch || metadata.reworkPasses) return true;
+  return Boolean(metadata.ownerPane && !issue?.parent);
+}
+
 const MODEL_CACHE_TTL_MS = 5_000;
 const GITHUB_CACHE_TTL_MS = 30_000;
 const STATUS_MODEL_PATTERNS = [
@@ -69,184 +189,8 @@ export function humanizeDetail(detail) {
   return message.charAt(0).toUpperCase() + message.slice(1);
 }
 
-function normalizeState(state, detail) {
-  if (state !== "waiting_human") return state;
-  if (structuredErrorMessage(detail)) return "failed";
-  const text = String(detail ?? "").trim();
-  if (/^(spawn\b|timed out\b|verification failed\b|post-merge verification failed\b|quality stage\b|fixer pane\b|rework cap exceeded\b|quality loop escalated\b)/i.test(text)) {
-    return "failed";
-  }
-  return state;
-}
-
-function lowerFirst(text) {
-  const value = String(text ?? "");
-  return value ? value.charAt(0).toLowerCase() + value.slice(1) : value;
-}
-
 function isClosedOpStatus(status) {
   return /^(closed|rejected|done|archived)$/i.test(String(status ?? "").trim());
-}
-
-function isPaneAssignedToTask(pane, run, task) {
-  const assignment = pane?.assignment;
-  if (!assignment || assignment.runId !== run.runId) return false;
-  return assignment.task?.key === task.key;
-}
-
-function reconcileLiveStatuses(runs, agents, closedOpKeys = new Set(), { herdrAvailable = true } = {}) {
-  const agentByPane = new Map(agents.map((agent) => [agent.paneId, agent]));
-  const runsById = new Map(runs.map((run) => [run.runId, run]));
-  for (const run of runs) {
-    let workingTask = null;
-    let pausedTask = null;
-    for (const task of run.tasks) {
-      if (task.opKey && closedOpKeys.has(task.opKey)) {
-        if (task.state !== "done") {
-          task.state = "done";
-          task.detail = "Closed in OpenProject";
-        }
-        if (task.agent?.providerPause) {
-          task.agent = { ...task.agent, providerPause: null };
-        }
-        continue;
-      }
-      const paneId = task.agent?.paneId;
-      const pane = paneId ? agentByPane.get(paneId) : null;
-      if (!isPaneAssignedToTask(pane, run, task)) {
-        if (task.agent?.providerPause) {
-          task.agent = { ...task.agent, providerPause: null };
-        }
-        continue;
-      }
-      if (task.state === "done") continue;
-      if (pane?.providerPause) {
-        task.state = "retrying";
-        task.detail = pane.providerPause.detail;
-        pausedTask = task;
-        continue;
-      }
-      if (!paneId || pane?.status !== "working") continue;
-      if (/\bprovider error\b/i.test(task.detail || "")) continue;
-      if (["waiting_human", "failed", "waiting_agent"].includes(task.state)) {
-        task.state = "running";
-        task.detail = task.detail
-          ? `Agent is still working; ${lowerFirst(task.detail)}`
-          : "Agent is still working";
-      }
-      if (task.state === "running") workingTask = task;
-    }
-    if (run.opKey && closedOpKeys.has(run.opKey)) {
-      run.state = "done";
-    } else if (pausedTask && (run.state === "failed" || run.state === "waiting_human")) {
-      run.state = "running";
-    }
-    if (pausedTask) {
-      run.detail = pausedTask.detail;
-    } else if (workingTask && (run.state === "failed" || run.state === "waiting_human")) {
-      run.state = "running";
-      run.detail = "Agent is still working in Herdr";
-    }
-    if (herdrAvailable) {
-      const orchPaneId = run.orchestrator?.paneId ?? null;
-      const orchPane = orchPaneId ? agentByPane.get(orchPaneId) : null;
-      const hasWorkingAssignedAgent = agents.some(
-        (agent) =>
-          agent.assignment?.runId === run.runId &&
-          (agent.status === "working" || Boolean(agent.providerPause))
-      );
-      const hasLiveActivity =
-        orchPane?.status === "working" ||
-        hasWorkingAssignedAgent ||
-        Boolean(workingTask) ||
-        Boolean(pausedTask);
-      const hasHerdrAnchor = Boolean(
-        orchPaneId || run.agent?.paneId || run.tasks.some((task) => Boolean(task.agent?.paneId))
-      );
-      if (!hasLiveActivity && hasHerdrAnchor) {
-        if (!TERMINAL_STATES.has(run.state)) {
-          run.state = "stopped";
-          run.detail = "Stopped (no active Herdr panes)";
-        } else if (run.state === "waiting_human" && orchPaneId && !orchPane) {
-          run.state = "stopped";
-          run.detail = "Stopped (orchestrator pane closed)";
-        }
-        if (run.state !== "waiting_human") {
-          for (const task of run.tasks) {
-            if (!TERMINAL_STATES.has(task.state)) {
-              task.state = "stopped";
-              task.detail = "Stopped (no active Herdr panes)";
-            }
-          }
-        }
-      }
-    }
-  }
-  const activeRunByOrchestrator = new Map();
-  for (const run of runs) {
-    const orchPane = run.orchestrator?.paneId;
-    if (!orchPane) continue;
-    if (TERMINAL_STATES.has(run.state) && run.state !== "waiting_human") continue;
-    const prev = activeRunByOrchestrator.get(orchPane);
-    if (!prev || String(run.updatedAt || "") > String(prev.updatedAt || "")) {
-      activeRunByOrchestrator.set(orchPane, run);
-    }
-  }
-  for (const agent of agents) {
-    const orchRun = activeRunByOrchestrator.get(agent.paneId);
-    if (orchRun) {
-      agent.role = "orchestrator";
-      agent.orchestratingRunId = orchRun.runId;
-      if (
-        agent.assignment &&
-        agent.assignment.runId !== orchRun.runId &&
-        (TERMINAL_STATES.has(String(agent.assignment.state ?? "")) ||
-          String(orchRun.updatedAt || "") >= String(agent.assignment.updatedAt || ""))
-      ) {
-        agent.assignment = null;
-      }
-    } else if (agent.factorySkillUsed) {
-      agent.role = "orchestrator";
-    } else {
-      agent.role = "worker";
-    }
-    const assignment = agent.assignment;
-    if (!assignment) continue;
-    if (assignment.task?.opKey && closedOpKeys.has(assignment.task.opKey)) {
-      assignment.state = "done";
-      assignment.active = false;
-      assignment.detail = "Closed in OpenProject";
-      continue;
-    }
-    const run = runsById.get(assignment.runId);
-    if (run && run.state === "stopped" && !TERMINAL_STATES.has(String(assignment.state ?? ""))) {
-      assignment.state = "stopped";
-      assignment.active = false;
-      assignment.detail = "Stopped (no active Herdr panes)";
-      continue;
-    }
-    if (!assignment.task && agent.status !== "working" && run && (run.tasks.length > 0 || TERMINAL_STATES.has(run.state))) {
-      assignment.state = TERMINAL_STATES.has(run.state) ? run.state : "done";
-      assignment.active = false;
-      continue;
-    }
-    if (agent.providerPause) {
-      assignment.state = "retrying";
-      assignment.active = false;
-      assignment.detail = agent.providerPause.detail;
-      continue;
-    }
-    const providerPause = /\bprovider error\b/i.test(assignment.detail || "");
-    if (agent.status === "working" && !providerPause && ["waiting_human", "failed", "waiting_agent"].includes(assignment.state)) {
-      assignment.state = "running";
-      assignment.active = true;
-      assignment.detail = assignment.detail
-        ? `Agent is still working; ${lowerFirst(assignment.detail)}`
-        : "Agent is still working";
-    } else {
-      assignment.active = !TERMINAL_STATES.has(String(assignment.state ?? ""));
-    }
-  }
 }
 
 function isValidDetectedModel(value) {
@@ -301,132 +245,6 @@ export function detectProviderPause(text) {
     model: model ? model[1].replace(/[.,;:!?)\]}]+$/, "") : null,
     detail: `Retrying in ${match[1]}s · attempt ${match[2]} · ${message}`,
   };
-}
-
-function normalizeTask(task = {}) {
-  const issueNumber = task.issueNumber ?? task.number ?? null;
-  const opKey = task.opKey ?? task.openProjectKey ?? null;
-  return {
-    key: String(opKey || issueNumber || task.id || task.title || "task"),
-    id: task.id ?? null,
-    issueNumber,
-    title: task.title ?? "",
-    url: task.url ?? null,
-    opKey,
-    blockedBy: Array.isArray(task.blockedBy) ? task.blockedBy : [],
-  };
-}
-
-function reduceRuns(events) {
-  const runs = new Map();
-
-  for (const event of events) {
-    if (!event?.runId) continue;
-    let run = runs.get(event.runId);
-    if (!run) {
-      run = {
-        runId: event.runId,
-        project: null,
-        repo: null,
-        mode: null,
-        spec: null,
-        opKey: null,
-        orchestrator: null,
-        stage: "unknown",
-        state: "running",
-        agent: null,
-        detail: "",
-        startedAt: event.ts || null,
-        updatedAt: event.ts || null,
-        tasks: new Map(),
-      };
-      runs.set(event.runId, run);
-    }
-
-    run.updatedAt = event.ts || run.updatedAt;
-    if (event.project) run.project = event.project;
-    if (event.repo) run.repo = event.repo;
-    if (event.mode) run.mode = event.mode;
-    if (event.spec) run.spec = event.spec;
-    if (event.opKey) run.opKey = event.opKey;
-    if (event.orchestrator?.paneId) run.orchestrator = event.orchestrator;
-
-    if (event.task) {
-      const normalized = normalizeTask(event.task);
-      const existing = run.tasks.get(normalized.key) || {
-        ...normalized,
-        stage: null,
-        state: "queued",
-        agent: null,
-        detail: "",
-        updatedAt: event.ts || null,
-      };
-      const next = { ...existing, ...normalized };
-      if (event.stage) next.stage = event.stage;
-      if (event.state) next.state = normalizeState(event.state, event.detail);
-      if (event.agentReleased && next.state === "running") {
-        next.agent = null;
-      } else if (Object.prototype.hasOwnProperty.call(event, "agent")) {
-        next.agent = event.agent;
-      }
-      if (event.detail) next.detail = humanizeDetail(event.detail);
-      next.updatedAt = event.ts || next.updatedAt;
-      run.tasks.set(normalized.key, next);
-      if (event.stage) run.stage = event.stage;
-      continue;
-    }
-
-    if (event.stage) run.stage = event.stage;
-    if (event.state) run.state = normalizeState(event.state, event.detail);
-    if (event.detail) run.detail = humanizeDetail(event.detail);
-    if (Object.prototype.hasOwnProperty.call(event, "agent")) run.agent = event.agent;
-  }
-
-  return [...runs.values()]
-    .map((run) => ({
-      ...run,
-      tasks: [...run.tasks.values()].sort((a, b) =>
-        String(a.updatedAt || "").localeCompare(String(b.updatedAt || ""))
-      ),
-    }))
-    .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
-}
-
-function collectAssignments(events) {
-  const assignments = new Map();
-  for (const event of events) {
-    const orchPane = event?.orchestrator?.paneId;
-    if (orchPane && event?.runId) {
-      const existing = assignments.get(orchPane);
-      if (existing && existing.runId !== event.runId) {
-        assignments.delete(orchPane);
-      }
-    }
-    if (event?.runId && !event.task && TERMINAL_STATES.has(String(event.state ?? ""))) {
-      const normalizedState = normalizeState(event.state, event.detail);
-      for (const [, existing] of assignments.entries()) {
-        if (existing.runId === event.runId && !existing.task && !TERMINAL_STATES.has(String(existing.state ?? ""))) {
-          existing.state = normalizedState;
-        }
-      }
-    }
-    const agent = event?.agent;
-    if (!agent?.paneId) continue;
-    if (event.agentReleased) {
-      assignments.delete(agent.paneId);
-      continue;
-    }
-    assignments.set(agent.paneId, {
-      runId: event.runId,
-      project: event.project || null,
-      stage: event.stage || null,
-      state: event.state ? normalizeState(event.state, event.detail) : null,
-      task: event.task ? normalizeTask(event.task) : null,
-      detail: humanizeDetail(event.detail || ""),
-      updatedAt: event.ts || null,
-    });
-  }
-  return assignments;
 }
 
 async function readHerdrSnapshot({ exec, env }) {
@@ -729,16 +547,6 @@ async function readOpenProjectState({ env, exec, fetch: fetchFn, cache }) {
   return value;
 }
 
-async function readModelOverrides(stateDir) {
-  try {
-    const raw = await readFile(path.join(stateDir, "agent-models.json"), "utf8");
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
 function normalizeFsPath(value) {
   if (!value) return "";
   const resolved = path.resolve(String(value));
@@ -965,7 +773,7 @@ async function readAgentBuffer({ exec, env, paneId }) {
 
 async function resolveAgentSignals({
   agent,
-  overrides,
+  overrides = {},
   claudeSessions,
   cache,
   exec,
@@ -973,7 +781,7 @@ async function resolveAgentSignals({
   detectModels,
   now,
 }) {
-  const override = overrides[agent.pane_id];
+  const override = overrides?.[agent.pane_id];
   const overrideModel = typeof override === "string" && override.trim() ? override.trim() : null;
   if (!detectModels) {
     return {
@@ -1099,7 +907,7 @@ async function readGithubRepoSnapshot({ repo, issueNumbers = [], exec, env, cach
 
   const [owner, name] = repo.split("/", 2);
   const issueFields =
-    "number title state url body labels(first: 20) { nodes { name } } parent { number title state url } blockedBy(first: 20) { nodes { number state } }";
+    "number title state url body updatedAt labels(first: 20) { nodes { name } } parent { number title state url } blockedBy(first: 20) { nodes { number state } }";
   const extraAliases = uniqueExtras
     .slice(0, 60)
     .map((num) => `i${num}: issue(number: ${num}) { ${issueFields} }`)
@@ -1126,12 +934,15 @@ async function readGithubRepoSnapshot({ repo, issueNumbers = [], exec, env, cach
       labels,
       openBlockers,
     });
+    const body = node.body || "";
+    const metadata = parseIssueMetadata(body);
     const ghType = resolveGithubType({
       labels,
-      body: node.body || "",
+      body,
       title: node.title || "",
       isSubtask: Boolean(parent),
     });
+    const stage = parseStageLabel(labels);
     return {
       number: Number(node.number),
       title: node.title || "",
@@ -1141,6 +952,15 @@ async function readGithubRepoSnapshot({ repo, issueNumbers = [], exec, env, cach
       readyForHuman,
       type: ghType,
       labels,
+      body,
+      metadata,
+      stage,
+      stageIndex: stage ? PIPELINE_STAGES.indexOf(stage) : -1,
+      ownerPane: metadata.ownerPane,
+      openProject: metadata.openProject,
+      branch: metadata.branch,
+      reworkPasses: metadata.reworkPasses,
+      updatedAt: node.updatedAt ?? null,
       openBlockers,
       parent,
     };
@@ -1287,24 +1107,65 @@ function buildOpenProjectTasks({ openIssues, flatWorkPackages, opByGhNumber, wpB
   return roots;
 }
 
+async function collectGithubRepos({ openProject, agents, env, exec }) {
+  const repos = new Set();
+  const add = (value) => {
+    const slug = String(value ?? "").trim().replace(/\.git$/i, "");
+    if (/^[^/\s]+\/[^/\s]+$/.test(slug)) {
+      repos.add(slug);
+      return true;
+    }
+    return false;
+  };
+  add(env?.GITHUB_REPOSITORY);
+  add(env?.FACTORY_GITHUB_REPO);
+  for (const project of openProject.projects ?? []) {
+    for (const wp of project.workPackages ?? []) {
+      add(extractGithubRepoFromUrl(wp.ghIssue?.url));
+    }
+  }
+  const cwds = [...new Set(agents.map((agent) => agent.cwd).filter(Boolean))];
+  for (const cwd of cwds) {
+    try {
+      const res = await exec("git", ["remote", "get-url", "origin"], { cwd, env });
+      if (res.exitCode === 0) add(extractGithubRepoFromUrl(res.stdout.trim()));
+    } catch {
+      // Ignore agents whose working directory has no reachable git remote.
+    }
+  }
+  return [...repos];
+}
+
+function normalizeOpKeyInput(value) {
+  const match = String(value ?? "").match(/(\d+)/);
+  return match ? `OP#${match[1]}` : null;
+}
+
+function findAncestorRunIssue(issue, issueByKey, runKeys) {
+  let parent = issue.parent?.number ?? null;
+  const seen = new Set();
+  while (parent != null && !seen.has(parent)) {
+    seen.add(parent);
+    const key = `${issue.repo}#${parent}`;
+    if (runKeys.has(key)) return issueByKey.get(key) ?? null;
+    const parentIssue = issueByKey.get(key);
+    parent = parentIssue?.parent?.number ?? null;
+  }
+  return null;
+}
+
 export async function buildLiveState({
   env = process.env,
   exec = defaultExec,
   fetch: fetchFn = globalThis.fetch,
-  stateDir,
   liveUrl = null,
   detectModels = true,
   now = () => new Date(),
   modelCache = new Map(),
   openProjectCache = { at: 0, value: null },
   githubCache = new Map(),
-  events = null,
 } = {}) {
-  const resolvedStateDir = stateDir || resolveStateDir(env);
   const warnings = [];
-  const journalEvents = events || (await readRunEvents({ dir: resolvedStateDir, env }));
-  const runs = reduceRuns(journalEvents);
-  const assignments = collectAssignments(journalEvents);
 
   let herdr = { agents: [], workspaces: [] };
   let herdrAvailable = false;
@@ -1327,15 +1188,12 @@ export async function buildLiveState({
       return [tab.tab_id, label];
     })
   );
-  const overrides = await readModelOverrides(resolvedStateDir);
   const claudeSessions = await listClaudeSessions(env);
   const agents = await Promise.all(
     (herdr.agents ?? []).map(async (agent) => {
-      const assignment = assignments.get(agent.pane_id) || null;
       const [signals, factorySkillUsed] = await Promise.all([
         resolveAgentSignals({
           agent,
-          overrides,
           claudeSessions,
           cache: modelCache,
           exec,
@@ -1362,12 +1220,7 @@ export async function buildLiveState({
         model: signals.model,
         modelSource: signals.modelSource,
         providerPause: signals.providerPause,
-        assignment: assignment
-          ? {
-              ...assignment,
-              active: !TERMINAL_STATES.has(String(assignment.state ?? "")),
-            }
-          : null,
+        assignment: null,
       };
     })
   );
@@ -1387,117 +1240,442 @@ export async function buildLiveState({
     warnings.push(`OpenProject: ${openProject.error}`);
   }
 
-  const resolvedByPane = new Map(agents.map((agent) => [agent.paneId, agent]));
-  const enrichAgent = (agent) => {
-    if (!agent?.paneId) return agent;
-    const info = resolvedByPane.get(agent.paneId);
-    if (!info) return agent;
-    return {
-      ...agent,
-      harness: agent.harness || info.harness || null,
-      model: agent.model || info.model || null,
-      modelSource: agent.modelSource || info.modelSource || null,
-      providerPause: agent.providerPause || info.providerPause || null,
-      tabId: agent.tabId || info.tabId || null,
-      tabLabel: agent.tabLabel || info.tabLabel || null,
-      workspaceId: agent.workspaceId || info.workspaceId || null,
-      workspaceLabel: agent.workspaceLabel || info.workspaceLabel || null,
-      title: agent.title || info.title || null,
-    };
-  };
-  for (const run of runs) {
-    run.orchestrator = enrichAgent(run.orchestrator);
-    run.agent = enrichAgent(run.agent);
-    run.tasks = run.tasks.map((task) => ({ ...task, agent: enrichAgent(task.agent) }));
-  }
-  const closedOpKeys = new Set();
+  const wpEntries = [];
   for (const project of openProject.projects ?? []) {
     for (const wp of project.workPackages ?? []) {
-      if (isClosedOpStatus(wp.status)) {
-        closedOpKeys.add(wp.key);
-      }
+      wpEntries.push({ project, wp });
     }
   }
-  reconcileLiveStatuses(runs, agents, closedOpKeys, { herdrAvailable });
-  for (const run of runs) {
-    run.orchestrator = enrichAgent(run.orchestrator);
-  }
-
-  const specByProject = new Map();
-  for (const run of runs) {
-    if (run.project && run.spec?.number != null && !specByProject.has(run.project)) {
-      specByProject.set(run.project, { spec: run.spec, opKey: run.opKey || null });
-    }
-  }
-  for (const run of runs) {
-    if (!run.spec && run.project && specByProject.has(run.project)) {
-      const inferred = specByProject.get(run.project);
-      run.spec = inferred.spec;
-      if (!run.opKey && inferred.opKey) run.opKey = inferred.opKey;
+  const wpByKey = new Map(wpEntries.map((entry) => [entry.wp.key, entry]));
+  const wpByGhNumber = new Map();
+  for (const entry of wpEntries) {
+    const number = entry.wp.ghIssue?.number;
+    if (number != null && !wpByGhNumber.has(Number(number))) {
+      wpByGhNumber.set(Number(number), entry);
     }
   }
 
-  const tasksByOpKey = new Map();
-  const tasksByGhNumber = new Map();
-  for (const run of runs) {
-    for (const task of run.tasks) {
-      if (task.opKey) {
-        const prev = tasksByOpKey.get(task.opKey);
-        if (!prev || String(task.updatedAt || "") > String(prev.task.updatedAt || "")) {
-          tasksByOpKey.set(task.opKey, { run, task });
-        }
-      }
-      if (task.issueNumber != null) {
-        const num = Number(task.issueNumber);
-        const prev = tasksByGhNumber.get(num);
-        if (!prev || String(task.updatedAt || "") > String(prev.task.updatedAt || "")) {
-          tasksByGhNumber.set(num, { run, task });
-        }
-      }
+  const repos = await collectGithubRepos({ openProject, agents, env, exec });
+  const repoSnapshots = new Map();
+  const allIssues = [];
+  const linkedIssueNumbers = [...new Set(
+    wpEntries
+      .map((entry) => Number(entry.wp.ghIssue?.number))
+      .filter((number) => Number.isInteger(number) && number > 0)
+  )];
+  for (const repo of repos) {
+    const snapshot = await readGithubRepoSnapshot({
+      repo,
+      issueNumbers: linkedIssueNumbers,
+      exec,
+      env,
+      cache: githubCache,
+    });
+    repoSnapshots.set(repo, snapshot);
+    const seen = new Set();
+    for (const issue of snapshot.issuesByNumber.values()) {
+      if (seen.has(issue.number)) continue;
+      seen.add(issue.number);
+      allIssues.push({ ...issue, repo });
     }
   }
 
-  const runsByOpKey = new Map();
-  for (const run of runs) {
-    if (run.opKey && !runsByOpKey.has(run.opKey)) runsByOpKey.set(run.opKey, run);
+  const issueByKey = new Map(allIssues.map((issue) => [`${issue.repo}#${issue.number}`, issue]));
+  const issueByNumber = new Map();
+  for (const issue of allIssues) {
+    if (!issueByNumber.has(issue.number)) issueByNumber.set(issue.number, issue);
   }
+  const runCandidates = allIssues.filter(
+    (issue) => issue.stage != null || hasRunMetadata(issue.metadata, issue)
+  );
+  const runKeySet = new Set(runCandidates.map((issue) => `${issue.repo}#${issue.number}`));
+  const runIssues = runCandidates.filter(
+    (issue) => !(issue.parent?.number != null && runKeySet.has(`${issue.repo}#${issue.parent.number}`))
+  );
 
   const opBaseUrl = openProject.baseUrl ?? String(env?.OPENPROJECT_BASE_URL ?? "").replace(/\/+$/, "");
   const opUrlForKey = (opKey) => {
     const match = String(opKey ?? "").match(/^(?:OP#)?(\d+)$/i);
     return match && opBaseUrl ? `${opBaseUrl}/work_packages/${match[1]}` : null;
   };
+
+  const runs = [];
+  const runByIssueKey = new Map();
+  for (const issue of runIssues) {
+    const metadata = issue.metadata ?? parseIssueMetadata(issue.body);
+    const requestedOpKey = normalizeOpKeyInput(metadata.openProject);
+    const opEntry =
+      (requestedOpKey && wpByKey.get(requestedOpKey)) ||
+      wpByGhNumber.get(issue.number) ||
+      null;
+    const opKey = requestedOpKey || opEntry?.wp.key || null;
+    const mode =
+      metadata.mode ||
+      (issue.type === "feat" || issue.type === "fix" ? issue.type : null);
+    const run = {
+      runId: `gh:${issue.repo}#${issue.number}`,
+      issueNumber: issue.number,
+      project: opEntry?.project.identifier ?? null,
+      repo: issue.repo,
+      mode,
+      spec: {
+        number: issue.number,
+        title: issue.title,
+        url: issue.url,
+        ghType: issue.type,
+        ghState: issue.state,
+        readyForHuman: issue.readyForHuman,
+        labels: issue.labels,
+      },
+      opKey,
+      opUrl: opUrlForKey(opKey),
+      branch: metadata.branch || null,
+      ownerPane: metadata.ownerPane || null,
+      reworkPasses: metadata.reworkPasses || null,
+      rework: parseReworkPasses(metadata.reworkPasses),
+      metadata,
+      stage: issue.stage || "unknown",
+      stageIndex: issue.stage ? PIPELINE_STAGES.indexOf(issue.stage) : -1,
+      pipeline: PIPELINE_STAGES,
+      state: "queued",
+      detail: "",
+      agent: null,
+      orchestrator: null,
+      startedAt: null,
+      updatedAt: issue.updatedAt ?? null,
+      tasks: [],
+    };
+    runs.push(run);
+    runByIssueKey.set(`${issue.repo}#${issue.number}`, run);
+  }
+
+  for (const issue of allIssues) {
+    const key = `${issue.repo}#${issue.number}`;
+    if (runByIssueKey.has(key)) continue;
+    const parentRunIssue = findAncestorRunIssue(issue, issueByKey, runKeySet);
+    if (!parentRunIssue) continue;
+    const parentRun = runByIssueKey.get(`${parentRunIssue.repo}#${parentRunIssue.number}`);
+    if (!parentRun) continue;
+    const metadata = issue.metadata ?? parseIssueMetadata(issue.body);
+    const requestedOpKey = normalizeOpKeyInput(metadata.openProject);
+    const opEntry =
+      (requestedOpKey && wpByKey.get(requestedOpKey)) ||
+      wpByGhNumber.get(issue.number) ||
+      null;
+    const opKey = opEntry?.wp.key || requestedOpKey || null;
+    parentRun.tasks.push({
+      key: String(opKey || issue.number),
+      issueNumber: issue.number,
+      title: issue.title,
+      url: issue.url,
+      opKey,
+      opUrl: opUrlForKey(opKey),
+      ghType: issue.type,
+      ghState: issue.state,
+      readyForHuman: issue.readyForHuman,
+      blockedBy: issue.openBlockers ?? [],
+      stage: issue.stage || parentRun.stage,
+      state: issue.state === "closed" ? "done" : issue.readyForHuman ? "waiting_human" : "queued",
+      ownerPane: metadata.ownerPane || null,
+      metadata,
+      agent: null,
+      detail: "",
+      updatedAt: issue.updatedAt ?? null,
+    });
+  }
+
+  for (const run of runs) {
+    if (!run.opKey) continue;
+    for (const entry of wpEntries) {
+      const wp = entry.wp;
+      if (wp.parentKey !== run.opKey) continue;
+      const ghNumber = wp.ghIssue?.number != null ? Number(wp.ghIssue.number) : null;
+      const duplicate = run.tasks.some(
+        (task) => task.opKey === wp.key || (ghNumber != null && task.issueNumber === ghNumber)
+      );
+      if (duplicate) continue;
+      const closed = isClosedOpStatus(wp.status);
+      run.tasks.push({
+        key: wp.key,
+        issueNumber: ghNumber,
+        title: stripGithubPrefix(wp.subject),
+        url: wp.ghIssue?.url ?? wp.url ?? null,
+        opKey: wp.key,
+        opUrl: wp.url ?? opUrlForKey(wp.key),
+        ghType: resolveGithubType({
+          title: wp.subject,
+          type: wp.type,
+          isSubtask: true,
+        }),
+        ghState: normalizeOpStatusToCanonical(wp.status),
+        readyForHuman: false,
+        blockedBy: [],
+        stage: run.stage,
+        state: closed ? "done" : "queued",
+        ownerPane: null,
+        metadata: parseIssueMetadata(""),
+        agent: null,
+        detail: closed ? "Closed in OpenProject" : "",
+        updatedAt: wp.updatedAt ?? null,
+      });
+    }
+  }
+
+  const projectRepoMap = new Map();
+  for (const project of openProject.projects ?? []) {
+    const repo = await resolveProjectGithubRepo({ project, runs, agents, exec, env });
+    if (repo) projectRepoMap.set(project.identifier, repo);
+  }
+  for (const run of runs) {
+    if (!run.project && run.repo) {
+      const match = [...projectRepoMap.entries()].find(([, repo]) => repo === run.repo);
+      if (match) run.project = match[0];
+    }
+    run.opUrl = opUrlForKey(run.opKey);
+    for (const task of run.tasks) task.opUrl = task.opUrl || opUrlForKey(task.opKey);
+  }
+
+  const agentByPane = new Map(agents.map((agent) => [agent.paneId, agent]));
+  const runOrchestrator = new Map();
+  const claimedAgentRuns = new Map();
+  for (const run of runs) {
+    if (!run.ownerPane) continue;
+    const agent = agentByPane.get(run.ownerPane);
+    if (!agent) continue;
+    runOrchestrator.set(run.runId, agent);
+    claimedAgentRuns.set(agent.paneId, run.runId);
+  }
+  for (const run of runs) {
+    if (runOrchestrator.has(run.runId)) continue;
+    const issueNumber = run.spec.number;
+    const titlePattern = new RegExp(
+      `(?:#|\\bspec\\s*#?|\\bissue\\s*#?|\\brun\\s*#?)${issueNumber}\\b`,
+      "i"
+    );
+    const repoName = run.repo ? run.repo.split("/")[1].toLowerCase() : "";
+    const candidates = agents.filter((agent) => {
+      if (claimedAgentRuns.has(agent.paneId)) return false;
+      if (!titlePattern.test(String(agent.title || ""))) return false;
+      if (!repoName) return true;
+      const workspace = String(agent.workspaceLabel || agent.workspaceId || "").toLowerCase();
+      const cwd = String(agent.cwd || "").toLowerCase();
+      return workspace.includes(repoName) || cwd.includes(repoName) || true;
+    });
+    const match = candidates[0] || null;
+    if (match) {
+      runOrchestrator.set(run.runId, match);
+      claimedAgentRuns.set(match.paneId, run.runId);
+    }
+  }
+
+  const taskAgent = new Map();
+  for (const run of runs) {
+    for (const task of run.tasks) {
+      if (!task.ownerPane) continue;
+      const agent = agentByPane.get(task.ownerPane);
+      if (!agent) continue;
+      if (claimedAgentRuns.has(agent.paneId) && claimedAgentRuns.get(agent.paneId) !== run.runId) {
+        continue;
+      }
+      if (runOrchestrator.get(run.runId) === agent) continue;
+      taskAgent.set(task, agent);
+    }
+  }
+
+  for (const run of runs) {
+    const orchestrator = runOrchestrator.get(run.runId) || null;
+    let state;
+    if (run.spec.ghState === "closed" || run.stage === "done") {
+      state = "done";
+    } else if (run.spec.readyForHuman) {
+      state = "waiting_human";
+    } else if (orchestrator) {
+      if (orchestrator.providerPause) state = "retrying";
+      else if (orchestrator.status === "working") state = "running";
+      else state = "stopped";
+    } else if (!herdrAvailable) {
+      state = "waiting_agent";
+    } else if (run.ownerPane) {
+      state = "stopped";
+    } else {
+      state = "waiting_agent";
+    }
+    let detail = "";
+    if (state === "done") detail = "Completed in stage:done";
+    else if (state === "waiting_human") detail = run.spec.readyForHuman ? "Waiting for human" : "Waiting for human approval";
+    else if (state === "retrying") detail = orchestrator.providerPause.detail;
+    else if (state === "running") detail = `Orchestrator working in ${orchestrator.paneId}`;
+    else if (state === "stopped") {
+      detail = run.ownerPane
+        ? `Owner pane ${run.ownerPane} is not active`
+        : "No active Herdr pane";
+    } else {
+      detail = "Awaiting orchestrator claim";
+    }
+    run.state = state;
+    run.detail = detail;
+    run.orchestrator = orchestrator;
+    run.agent = orchestrator;
+    run.updatedAt = run.updatedAt ?? null;
+
+    if (orchestrator) {
+      orchestrator.role = "orchestrator";
+      orchestrator.orchestratingRunId = run.runId;
+      orchestrator.assignment = {
+        runId: run.runId,
+        project: run.project,
+        stage: run.stage,
+        state: run.state,
+        task: null,
+        detail: run.detail,
+        updatedAt: run.updatedAt,
+        active: ACTIVE_STATES.has(run.state),
+      };
+    }
+
+    for (const task of run.tasks) {
+      const agent = taskAgent.get(task) || null;
+      const opEntry = task.opKey ? wpByKey.get(task.opKey) : null;
+      const closedOp = Boolean(opEntry && isClosedOpStatus(opEntry.wp.status));
+      let taskState;
+      let taskDetail = "";
+      if (task.ghState === "closed" || closedOp) {
+        taskState = "done";
+        if (closedOp && task.ghState !== "closed") taskDetail = "Closed in OpenProject";
+      } else if (task.readyForHuman) {
+        taskState = "waiting_human";
+        taskDetail = "Waiting for human";
+      } else if (agent) {
+        if (agent.providerPause) {
+          taskState = "retrying";
+          taskDetail = agent.providerPause.detail;
+        } else if (agent.status === "working") {
+          taskState = "running";
+          taskDetail = `Agent ${agent.paneId} is working`;
+        } else {
+          taskState = "stopped";
+          taskDetail = `Pane ${agent.paneId} is not active`;
+        }
+      } else if (task.ownerPane) {
+        taskState = "stopped";
+        taskDetail = `Owner pane ${task.ownerPane} is not active`;
+      } else {
+        taskState = "queued";
+        taskDetail = "Waiting for a worker pane";
+      }
+      task.state = taskState;
+      task.detail = taskDetail;
+      task.agent = agent;
+      if (agent) {
+        agent.role = agent.role === "orchestrator" ? "orchestrator" : "worker";
+        agent.assignment = {
+          runId: run.runId,
+          project: run.project,
+          stage: task.stage || run.stage,
+          state: task.state,
+          task: {
+            key: task.key,
+            issueNumber: task.issueNumber,
+            title: task.title,
+            url: task.url,
+            opKey: task.opKey,
+            opUrl: task.opUrl,
+            ghType: task.ghType,
+            ghState: task.ghState,
+            readyForHuman: task.readyForHuman,
+            blockedBy: task.blockedBy,
+          },
+          detail: task.detail,
+          updatedAt: task.updatedAt,
+          active: ACTIVE_STATES.has(task.state),
+        };
+      }
+    }
+  }
+
+  for (const agent of agents) {
+    if (agent.assignment) continue;
+    agent.role = agent.factorySkillUsed ? "orchestrator" : "worker";
+  }
+
+  const liveByOpKey = new Map();
+  const liveByGhNumber = new Map();
+  const modeByOpKey = new Map();
+  const modeByGhNumber = new Map();
+  for (const run of runs) {
+    const runLive = {
+      runId: run.runId,
+      project: run.project,
+      stage: run.stage,
+      state: run.state,
+      agent: run.orchestrator,
+      detail: run.detail,
+      updatedAt: run.updatedAt,
+    };
+    if (run.opKey) {
+      liveByOpKey.set(run.opKey, runLive);
+      if (run.mode) modeByOpKey.set(run.opKey, run.mode);
+    }
+    if (run.spec.number != null) {
+      liveByGhNumber.set(Number(run.spec.number), runLive);
+      if (run.mode) modeByGhNumber.set(Number(run.spec.number), run.mode);
+    }
+    for (const task of run.tasks) {
+      const taskLive = {
+        runId: run.runId,
+        project: run.project,
+        stage: task.stage,
+        state: task.state,
+        agent: task.agent,
+        detail: task.detail,
+        updatedAt: task.updatedAt,
+      };
+      if (task.opKey) {
+        liveByOpKey.set(task.opKey, taskLive);
+        if (run.mode) modeByOpKey.set(task.opKey, run.mode);
+      }
+      if (task.issueNumber != null) {
+        liveByGhNumber.set(Number(task.issueNumber), taskLive);
+        if (run.mode) modeByGhNumber.set(Number(task.issueNumber), run.mode);
+      }
+    }
+  }
+
   const allGithubIssuesByNumber = new Map();
+  for (const issue of allIssues) {
+    if (!allGithubIssuesByNumber.has(issue.number)) {
+      allGithubIssuesByNumber.set(issue.number, issue);
+    }
+  }
 
   const projects = await Promise.all(
     (openProject.projects ?? []).map(async (project) => {
       const flatWorkPackages = (project.workPackages ?? []).map((wp) => {
-        const hit = tasksByOpKey.get(wp.key);
-        const specRun = runsByOpKey.get(wp.key);
-        const journalGh = hit
-          ? { number: hit.task.issueNumber, url: hit.task.url }
-          : { number: specRun?.spec?.number ?? null, url: specRun?.spec?.url ?? null };
-        const base = {
-          ...wp,
-          mode: hit?.run.mode ?? specRun?.mode ?? null,
-          ghIssue: journalGh.number != null ? journalGh : wp.ghIssue ?? null,
-        };
-        if (!hit) return base;
+        const ghNumber = wp.ghIssue?.number != null ? Number(wp.ghIssue.number) : null;
+        const ghIssue =
+          ghNumber != null
+            ? {
+                number: ghNumber,
+                url: wp.ghIssue?.url ?? allGithubIssuesByNumber.get(ghNumber)?.url ?? null,
+              }
+            : null;
+        const mode =
+          modeByOpKey.get(wp.key) ??
+          (ghNumber != null ? modeByGhNumber.get(ghNumber) : null) ??
+          null;
+        const live =
+          liveByOpKey.get(wp.key) ??
+          (ghNumber != null ? liveByGhNumber.get(ghNumber) : null) ??
+          null;
         return {
-          ...base,
-          live: {
-            runId: hit.run.runId,
-            project: hit.run.project,
-            stage: hit.task.stage,
-            state: hit.task.state,
-            agent: hit.task.agent,
-            detail: hit.task.detail,
-            updatedAt: hit.task.updatedAt,
-          },
+          ...wp,
+          mode,
+          ghIssue,
+          live,
         };
       });
 
-      const wpByKey = new Map(flatWorkPackages.map((wp) => [wp.key, wp]));
+      const wpByKeyForProject = new Map(flatWorkPackages.map((wp) => [wp.key, wp]));
       const opByGhNumber = new Map();
       for (const wp of flatWorkPackages) {
         if (wp.ghIssue?.number != null) {
@@ -1507,13 +1685,7 @@ export async function buildLiveState({
 
       const workPackages = nestWorkPackages(flatWorkPackages);
       const projectRuns = runs.filter((run) => run.project === project.identifier);
-      const githubRepo = await resolveProjectGithubRepo({
-        project: { ...project, workPackages },
-        runs: projectRuns,
-        agents,
-        exec,
-        env,
-      });
+      const githubRepo = projectRepoMap.get(project.identifier) || null;
 
       const referencedNumbers = [];
       for (const wp of flatWorkPackages) {
@@ -1521,19 +1693,20 @@ export async function buildLiveState({
       }
       for (const run of projectRuns) {
         if (run.spec?.number != null) referencedNumbers.push(run.spec.number);
-        for (const t of run.tasks || []) {
-          if (t.issueNumber != null) referencedNumbers.push(t.issueNumber);
+        for (const task of run.tasks ?? []) {
+          if (task.issueNumber != null) referencedNumbers.push(task.issueNumber);
         }
       }
 
       const ghSnapshot = githubRepo
-        ? await readGithubRepoSnapshot({
+        ? repoSnapshots.get(githubRepo) ||
+          (await readGithubRepoSnapshot({
             repo: githubRepo,
             issueNumbers: referencedNumbers,
             exec,
             env,
             cache: githubCache,
-          })
+          }))
         : { stats: null, openIssues: [], hasOpenIssueNodes: false, issuesByNumber: new Map() };
 
       const issuesByNumber = ghSnapshot.issuesByNumber;
@@ -1558,7 +1731,10 @@ export async function buildLiveState({
           ghNum != null
             ? {
                 number: ghNum,
-                url: ghNode?.url ?? wp.ghIssue?.url ?? (githubRepo ? `https://github.com/${githubRepo}/issues/${ghNum}` : null),
+                url:
+                  ghNode?.url ??
+                  wp.ghIssue?.url ??
+                  (githubRepo ? `https://github.com/${githubRepo}/issues/${ghNum}` : null),
               }
             : null;
         return {
@@ -1579,33 +1755,16 @@ export async function buildLiveState({
         }
       }
 
-      // Attach live status from journal by GH number for open issues without OP match.
-      for (const issue of ghSnapshot.openIssues) {
-        const linked = enrichedOpByGhNumber.get(issue.number);
-        if (linked && !linked.live) {
-          const hit = tasksByGhNumber.get(issue.number);
-          if (hit) {
-            linked.live = {
-              runId: hit.run.runId,
-              project: hit.run.project,
-              stage: hit.task.stage,
-              state: hit.task.state,
-              agent: hit.task.agent,
-              detail: hit.task.detail,
-              updatedAt: hit.task.updatedAt,
-            };
-          }
-        }
-      }
-
       const boards = (project.boards ?? []).map((board) => ({
         ...board,
         columns: (board.columns ?? []).map((col) => {
-          const isClosedCol = Boolean(col.isClosed) || /^done\b|^closed\b/i.test(String(col.name ?? "").trim());
+          const isClosedCol =
+            Boolean(col.isClosed) || /^done\b|^closed\b/i.test(String(col.name ?? "").trim());
           const enrichedItems = (col.items ?? []).map((item) => {
             const wp = enrichedWpByKey.get(item.key);
             const subjGhMatch = String(item.subject ?? "").match(/^\s*\[#(\d+)\]/);
-            const ghNum = wp?.ghIssue?.number ?? (subjGhMatch ? Number(subjGhMatch[1]) : null);
+            const ghNum =
+              wp?.ghIssue?.number ?? (subjGhMatch ? Number(subjGhMatch[1]) : null);
             const ghNode = ghNum != null ? issuesByNumber.get(ghNum) : null;
             const parentWp = item.parentKey ? enrichedWpByKey.get(item.parentKey) : null;
             const parentGhNum = ghNode?.parent?.number ?? parentWp?.ghIssue?.number ?? null;
@@ -1620,7 +1779,9 @@ export async function buildLiveState({
                     url:
                       ghNode?.url ??
                       wp?.ghIssue?.url ??
-                      (githubRepo ? `https://github.com/${githubRepo}/issues/${ghNum}` : null),
+                      (githubRepo
+                        ? `https://github.com/${githubRepo}/issues/${ghNum}`
+                        : null),
                   }
                 : null;
             const parentGhIssue =
@@ -1630,7 +1791,9 @@ export async function buildLiveState({
                     url:
                       parentGhNode?.url ??
                       parentWp?.ghIssue?.url ??
-                      (githubRepo ? `https://github.com/${githubRepo}/issues/${parentGhNum}` : null),
+                      (githubRepo
+                        ? `https://github.com/${githubRepo}/issues/${parentGhNum}`
+                        : null),
                     state: parentGhNode?.rawState ?? parentGhNode?.state ?? null,
                   }
                 : null;
@@ -1701,12 +1864,14 @@ export async function buildLiveState({
               ghIssue: wp.ghIssue ?? null,
               title: stripGithubPrefix(wp.subject),
               subject: stripGithubPrefix(wp.subject),
-              type: wp.ghType || resolveGithubType({
-                title: wp.subject,
-                mode: wp.mode,
-                type: wp.type,
-                isSubtask: isSubtask || Boolean(wp.parentKey),
-              }),
+              type:
+                wp.ghType ||
+                resolveGithubType({
+                  title: wp.subject,
+                  mode: wp.mode,
+                  type: wp.type,
+                  isSubtask: isSubtask || Boolean(wp.parentKey),
+                }),
               state: wp.ghState || normalizeOpStatusToCanonical(wp.status),
               readyForHuman: Boolean(wp.readyForHuman),
               labels: [],
@@ -1735,30 +1900,45 @@ export async function buildLiveState({
 
   for (const run of runs) {
     run.opUrl = opUrlForKey(run.opKey);
-    const specGh = run.spec?.number != null ? allGithubIssuesByNumber.get(Number(run.spec.number)) : null;
+    const specGh =
+      run.spec?.number != null ? allGithubIssuesByNumber.get(Number(run.spec.number)) : null;
     if (run.spec) {
       run.spec = {
         ...run.spec,
-        ghType: specGh?.type ?? resolveGithubType({ title: run.spec.title, mode: run.mode, isSubtask: false }),
+        ghType:
+          specGh?.type ??
+          resolveGithubType({ title: run.spec.title, mode: run.mode, isSubtask: false }),
         ghState: specGh?.state ?? (run.state === "done" ? "closed" : "open"),
-        readyForHuman: Boolean(specGh?.readyForHuman),
+        readyForHuman: Boolean(specGh?.readyForHuman ?? run.spec.readyForHuman),
       };
     }
     run.tasks = run.tasks.map((task) => {
-      const taskGh = task.issueNumber != null ? allGithubIssuesByNumber.get(Number(task.issueNumber)) : null;
+      const taskGh =
+        task.issueNumber != null
+          ? allGithubIssuesByNumber.get(Number(task.issueNumber))
+          : null;
       return {
         ...task,
         opUrl: opUrlForKey(task.opKey),
-        ghType: taskGh?.type ?? resolveGithubType({ title: task.title, mode: run.mode, isSubtask: true }),
-        ghState: taskGh?.state ?? (task.state === "done" ? "closed" : task.state === "running" ? "in-progress" : "open"),
-        readyForHuman: Boolean(taskGh?.readyForHuman),
+        ghType:
+          taskGh?.type ??
+          resolveGithubType({ title: task.title, mode: run.mode, isSubtask: true }),
+        ghState:
+          taskGh?.state ??
+          (task.state === "done"
+            ? "closed"
+            : task.state === "running"
+              ? "in-progress"
+              : "open"),
+        readyForHuman: Boolean(taskGh?.readyForHuman ?? task.readyForHuman),
       };
     });
   }
   for (const agent of agents) {
     if (agent.assignment?.task) {
       const t = agent.assignment.task;
-      const taskGh = t.issueNumber != null ? allGithubIssuesByNumber.get(Number(t.issueNumber)) : null;
+      const taskGh =
+        t.issueNumber != null ? allGithubIssuesByNumber.get(Number(t.issueNumber)) : null;
       agent.assignment.task = {
         ...t,
         opUrl: opUrlForKey(t.opKey),
@@ -1773,9 +1953,10 @@ export async function buildLiveState({
     ok: true,
     generatedAt: now().toISOString(),
     liveUrl,
+    pipeline: PIPELINE_STAGES,
     openproject: {
       ok: openProject.ok,
-      baseUrl: openProject.baseUrl ?? String(env?.OPENPROJECT_BASE_URL ?? "").replace(/\/+$/, ""),
+      baseUrl: opBaseUrl,
       user: openProject.user ?? null,
       error: openProject.error ?? null,
     },
@@ -1784,15 +1965,6 @@ export async function buildLiveState({
     agents,
     warnings,
   };
-}
-
-function escapeHtml(value) {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
 }
 
 export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
@@ -1846,6 +2018,10 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   .b-done { background:rgba(67,209,158,.14); color:#8ff0c9; border-color:rgba(67,209,158,.35); }
   .b-bad { background:rgba(255,107,129,.14); color:#ff9aa9; border-color:rgba(255,107,129,.4); }
   .b-neutral { background:rgba(142,155,184,.12); color:#b8c3dc; border-color:rgba(142,155,184,.3); }
+  .stage-chain { display:flex; gap:4px; flex-wrap:wrap; margin-top:5px; }
+  .stage-step { font-size:10px; padding:1px 6px; border-radius:999px; border:1px solid var(--line); color:var(--muted); background:rgba(142,155,184,.08); }
+  .stage-step.done { color:#8ff0c9; border-color:rgba(67,209,158,.35); background:rgba(67,209,158,.12); }
+  .stage-step.current { color:#9dc4ff; border-color:rgba(110,168,254,.5); background:rgba(110,168,254,.16); font-weight:600; }
   table { width:100%; border-collapse:collapse; margin-top:8px; }
   th, td { text-align:left; padding:7px 8px; border-bottom:1px solid rgba(42,53,87,.7); vertical-align:top; }
   th { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.08em; font-weight:600; }
@@ -1932,11 +2108,11 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     waiting_dependency: "waiting for dependency", waiting_human: "waiting for human",
     retrying: "retrying", done: "done", failed: "failed", stopped: "stopped", blocked: "blocked", unknown: "unknown"
   };
+  var pipelineStages = ["explore","grilling","spec","decompose","implement","verify","review","docs","finalize","done"];
   var stageLabels = {
-    preflight: "preflight", classify: "classify", grilling: "grilling", plan: "spec + tickets",
-    awaiting_approval: "approval gate", resume: "resume", execute: "execute",
-    quality: "quality", review: "code review", architecture: "architecture",
-    security: "security", finalize: "finalize", done: "done", failed: "failed", unknown: "-"
+    explore: "explore", grilling: "grilling", spec: "spec", decompose: "decompose",
+    implement: "implement", verify: "verify", review: "review", docs: "docs",
+    finalize: "finalize", done: "done", unknown: "-"
   };
   function esc(value) {
     return String(value == null ? "" : value).replace(/[&<>"']/g, function (ch) {
@@ -1963,6 +2139,25 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   }
   function stageBadge(stage) {
     return '<span class="badge b-neutral">' + esc(stageLabels[stage] || stage || "-") + '</span>';
+  }
+  function runStageIndex(run) {
+    if (run && typeof run.stageIndex === "number" && run.stageIndex >= 0) return run.stageIndex;
+    return pipelineStages.indexOf(run && run.stage);
+  }
+  function pipelineHtml(run) {
+    var current = runStageIndex(run);
+    return '<div class="stage-chain">' + pipelineStages.map(function (stage, index) {
+      var cls = index === current ? " current" : (index < current ? " done" : "");
+      return '<span class="stage-step' + cls + '" data-stage="' + esc(stage) + '">' + esc(stageLabels[stage] || stage) + '</span>';
+    }).join("") + '</div>';
+  }
+  function runMetaHtml(run) {
+    var parts = [];
+    if (run.mode) parts.push(typeBadge(run.mode));
+    if (run.branch) parts.push('<span class="badge b-neutral">branch ' + esc(run.branch) + '</span>');
+    if (run.reworkPasses) parts.push('<span class="badge b-neutral">rework ' + esc(run.reworkPasses) + '</span>');
+    if (run.ownerPane) parts.push('<span class="badge b-neutral">owner ' + esc(run.ownerPane) + '</span>');
+    return parts.join("");
   }
   function agentPaneHtml(agent) {
     if (!agent) return "-";
@@ -2331,7 +2526,10 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
           stateBadge(run.state) + stageBadge(run.stage) +
           runExecHtml +
           (run.detail ? '<span class="small muted">' + esc(run.detail) + '</span>' : '') +
-          '</div></div>' +
+          '</div>' +
+          '<div class="tree-meta">' + runMetaHtml(run) + '</div>' +
+          pipelineHtml(run) +
+          '</div>' +
           (issueNodes ? '<div class="tree-children">' + issueNodes + '</div>' : '') +
           '</div>';
       }
@@ -2861,12 +3059,10 @@ export async function startLiveServer({
   env = process.env,
   exec = defaultExec,
   fetch: fetchFn = globalThis.fetch,
-  stateDir,
   pollIntervalMs = 1500,
   detectModels = true,
   now = () => new Date(),
 } = {}) {
-  const resolvedStateDir = stateDir || resolveStateDir(env);
   const clients = new Set();
   const modelCache = new Map();
   const openProjectCache = { at: 0, value: null };
@@ -2889,7 +3085,6 @@ export async function startLiveServer({
         env,
         exec,
         fetch: fetchFn,
-        stateDir: resolvedStateDir,
         liveUrl: `http://${host}:${server?.address()?.port ?? port}`,
         detectModels,
         now,
