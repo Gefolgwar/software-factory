@@ -103,4 +103,53 @@ describe("harness-agnostic skill store & package contract", () => {
     assert.match(skill, /Fix Report/i);
     assert.match(skill, /Finalize/i);
   });
+
+  it("documents all 12 isolated single-stage flags, stop-after-stage semantics, and English stage checkpoint comments", () => {
+    const skillPath = path.join(rootDir, "skills", "factory", "SKILL.md");
+    const skill = readFileSync(skillPath, "utf8");
+    const frontmatter = skill.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? "";
+
+    const promptFlags = ["--explore", "--grilling", "--spec"];
+    for (const flag of promptFlags) {
+      assert.ok(frontmatter.includes(flag), `expected frontmatter to document ${flag}`);
+      assert.match(
+        skill,
+        new RegExp(`/factory\\s+${flag}\\s+\\[prompt\\]`),
+        `expected prompt usage for ${flag}`
+      );
+    }
+    assert.match(skill, /\/factory\s+--spec\s+#<spec-issue>/, "expected --spec to accept #<spec-issue>");
+
+    const specFlags = [
+      "--decompose",
+      "--implement",
+      "--verify",
+      "--code-review",
+      "--architecture",
+      "--security",
+      "--review",
+      "--docs",
+      "--finalize",
+    ];
+    for (const flag of specFlags) {
+      assert.ok(frontmatter.includes(flag), `expected frontmatter to document ${flag}`);
+      assert.match(
+        skill,
+        new RegExp(`/factory\\s+${flag}\\s+#<spec-issue>`),
+        `expected spec usage for ${flag}`
+      );
+    }
+
+    assert.match(skill, /only (?:that|the requested) stage/i);
+    assert.match(skill, /stop(?:s|ping)?[\s\S]{0,160}(?:subsequent|remaining|rest|done)/i);
+    assert.match(skill, /\/factory --resume #<spec-issue>/);
+
+    assert.match(skill, /Stage Checkpoint Comment/i);
+    assert.match(skill, /\bStage:\*\*\s*`<(?:verify\|code-review\|architecture\|security\|docs)>`/);
+    assert.match(skill, /\bStatus:\*\*\s*`passed`/);
+    assert.match(skill, /\bHEAD:\*\*\s*`<[^`]*SHA[^`]*>`/);
+    assert.match(skill, /English/);
+    assert.match(skill, /stale/i);
+    assert.match(skill, /new commits/i);
+  });
 });

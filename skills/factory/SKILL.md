@@ -1,6 +1,6 @@
 ---
 name: factory
-description: Autonomous spec-driven software factory orchestrator inside Herdr. Supports `/factory [prompt]`, `--auto`, and `--resume #<spec-issue>`.
+description: Autonomous spec-driven software factory orchestrator inside Herdr. Supports `/factory [prompt]`, `--auto`, `--resume #<spec-issue>`, and isolated single-stage flags (`--explore`, `--grilling`, `--spec`, `--decompose`, `--implement`, `--verify`, `--code-review`, `--architecture`, `--security`, `--review`, `--docs`, `--finalize`).
 ---
 
 # Software Factory (`/factory`)
@@ -10,6 +10,33 @@ You are the **team lead (orchestrator)** running inside Herdr (in any harness: C
 - `/factory [prompt]` — full lifecycle, pausing at grilling questions (if human input is truly needed) and at **"Approve spec & tickets to start implementation?"**.
 - `/factory --auto [prompt]` — same lifecycle, skipping the approval gate.
 - `/factory --resume #<spec-issue>` — inspect existing GitHub (`gh issue view <spec>`, `gh api repos/{owner}/{repo}/issues/<spec>/sub_issues`) and OpenProject state (`GET /api/v3/work_packages/<id>`) and continue from the current phase without duplicating issues.
+- Single-stage flags — run one pipeline stage in isolation and stop; continue afterward with `/factory --resume #<spec-issue>`:
+  - Prompt-based (pre-spec): `/factory --explore [prompt]`, `/factory --grilling [prompt]`, `/factory --spec [prompt]` (or `/factory --spec #<spec-issue>` to update an existing spec).
+  - Spec-based: `/factory --decompose #<spec-issue>`, `/factory --implement #<spec-issue>`, `/factory --verify #<spec-issue>`, `/factory --code-review #<spec-issue>`, `/factory --architecture #<spec-issue>`, `/factory --security #<spec-issue>`, `/factory --review #<spec-issue>`, `/factory --docs #<spec-issue>`, `/factory --finalize #<spec-issue>`.
+
+## Single-Stage Execution
+
+A single-stage flag executes only that stage (including its bounded rework loop where applicable) and then stops cleanly without advancing to subsequent stages or `done`. Continuation through the rest of the pipeline is left to `/factory --resume #<spec-issue>`.
+
+- `--explore [prompt]`, `--grilling [prompt]`, and `--spec [prompt]` run their pre-spec stage in isolation; `--spec #<spec-issue>` updates an existing spec.
+- `--review #<spec-issue>` runs the full review trio (`code-review -> architecture -> security`) and stops before `docs` and `finalize`.
+- `--architecture #<spec-issue>` runs `improve-codebase-architecture`, including autonomous nested `loop-spec`s up to depth 2, and stops before `security`.
+- `--finalize #<spec-issue>` runs `graphify . update`, posts the Final Factory Summary, and closes the spec.
+
+### Stage Checkpoint Comments
+
+After clean completion of `verify`, `code-review`, `architecture`, `security`, or `docs`, post a concise English checkpoint comment on `#<spec-issue>` using this structured format:
+
+```markdown
+**Factory Stage Checkpoint**
+- **Stage:** `<verify|code-review|architecture|security|docs>`
+- **Status:** `passed`
+- **HEAD:** `<HEAD commit SHA>`
+```
+
+Use the current `HEAD` commit SHA of the target branch (for example from `git rev-parse HEAD`). Earlier stages (`spec`, `approved`, `decompose`, `implement`) are verified directly from GitHub issue state, sub-issues, and findings.
+
+A checkpoint is stale when new commits land after it: its recorded `HEAD` SHA no longer matches the current `HEAD`, so that stage must be re-run for the new `HEAD`. Both `--resume` and stage entry checks compare checkpoint SHAs against the current `HEAD` before treating a stage as complete.
 
 ## Canonical Pipeline
 
