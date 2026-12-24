@@ -8,7 +8,7 @@ export const COMMAND_GROUPS = [
         command: "/factory",
         usage: "/factory [prompt]",
         description:
-          "Start the whole lifecycle: preflight, classify, grilling, spec and ticket synthesis, publication, approval gate, frontier execution, quality loop, and finalize. Pauses at the grilling questions and at the approval gate.",
+          "Start the whole lifecycle: preflight, classify, grilling, spec and ticket synthesis, native publication to GitHub and OpenProject, approval gate, frontier execution, quality loop, and finalize. Pauses at the grilling questions and at the approval gate.",
       },
       {
         command: "/factory --auto",
@@ -25,183 +25,77 @@ export const COMMAND_GROUPS = [
   },
   {
     id: "github",
-    title: "GitHub",
-    summary: "Native issue, sub-issue, blocker, and label primitives.",
+    title: "GitHub (native gh)",
+    summary: "Native gh CLI and GitHub REST API primitives used directly by the orchestrator.",
     commands: [
       {
-        command: "github create-issue",
-        usage: "factory-cli github create-issue --title <title> [--body <text>] [--labels a,b]",
-        description: "Create a standalone issue.",
-        options: [
-          { flag: "--title <title>", description: "Issue title." },
-          { flag: "--body <text>", description: "Issue body." },
-          { flag: "--labels <a,b>", description: "Comma-separated labels." },
-          { flag: "--cwd <dir>", description: "Target repository." },
-          { flag: "--repo <owner/name>", description: "GitHub repository override." },
-        ],
+        command: "gh issue create",
+        usage: "gh issue create --title <title> --body <text> --label <a,b>",
+        description: "Create a parent spec issue or ticket issue.",
       },
       {
-        command: "github create-subissue",
-        usage: "factory-cli github create-subissue --parent <issue> --title <title> [--labels a,b]",
-        description: "Create a native sub-issue under a parent spec issue.",
-        options: [
-          { flag: "--parent <issue>", description: "Parent issue number." },
-          { flag: "--title <title>", description: "Sub-issue title." },
-          { flag: "--body <text>", description: "Sub-issue body." },
-          { flag: "--labels <a,b>", description: "Comma-separated labels." },
-        ],
+        command: "gh api sub_issues",
+        usage: "gh api repos/{owner}/{repo}/issues/<parent>/sub_issues -X POST -F sub_issue_id=<id>",
+        description: "Attach a created issue as a native sub-issue under a parent spec issue.",
       },
       {
-        command: "github add-blocker",
-        usage: "factory-cli github add-blocker --issue <n> --blocked-by <n>",
-        description: "Add a native blocked_by edge between two issues.",
-        options: [
-          { flag: "--issue <n>", description: "Blocked issue number." },
-          { flag: "--blocked-by <n>", description: "Blocking issue number." },
-        ],
+        command: "gh api blocked_by",
+        usage: "gh api repos/{owner}/{repo}/issues/<n>/dependencies/blocked_by -X POST -F issue_id=<blocker_id>",
+        description: "Add a native blocked_by dependency edge between two issues.",
       },
       {
-        command: "github frontier",
-        usage: "factory-cli github frontier --parent <issue> [--exclude-labels a,b]",
-        description: "List open sub-issues whose blockers are closed.",
-        options: [
-          { flag: "--parent <issue>", description: "Parent spec issue number." },
-          { flag: "--exclude-labels <a,b>", description: "Labels to skip." },
-        ],
-      },
-      {
-        command: "github tree",
-        usage: "factory-cli github tree --parent <issue>",
-        description: "Read a spec issue, its sub-issues, and the frontier.",
-        options: [{ flag: "--parent <issue>", description: "Parent spec issue number." }],
-      },
-      {
-        command: "github add-labels",
-        usage: "factory-cli github add-labels --issue <n> --labels a,b",
-        description: "Add labels to an issue.",
-        options: [
-          { flag: "--issue <n>", description: "Issue number." },
-          { flag: "--labels <a,b>", description: "Comma-separated labels." },
-        ],
-      },
-      {
-        command: "github comment",
-        usage: "factory-cli github comment --issue <n> --body <text>",
-        description: "Post a comment on an issue.",
-        options: [
-          { flag: "--issue <n>", description: "Issue number." },
-          { flag: "--body <text>", description: "Comment text." },
-        ],
-      },
-      {
-        command: "github close",
-        usage: "factory-cli github close --issue <n> [--comment <text>]",
-        description: "Close an issue with an optional comment.",
-        options: [
-          { flag: "--issue <n>", description: "Issue number." },
-          { flag: "--comment <text>", description: "Closing comment." },
-        ],
+        command: "gh issue edit / comment / close",
+        usage: "gh issue edit <n> --add-label <label> | gh issue close <n> --comment <text>",
+        description: "Update labels, post comments, and close completed issues.",
       },
     ],
   },
   {
     id: "openproject",
-    title: "OpenProject",
-    summary: "Parent and child work packages, relations, comments, and worklogs.",
+    title: "OpenProject (REST API v3)",
+    summary: "Native OpenProject API v3 endpoints called directly with Basic Auth (apikey:$OPENPROJECT_API_TOKEN).",
     commands: [
       {
-        command: "openproject create-parent",
-        usage: "factory-cli openproject create-parent --summary <text> [--description <text>]",
-        description: "Create the parent work package for a spec.",
-        options: [
-          { flag: "--summary <text>", description: "Work package subject." },
-          { flag: "--description <text>", description: "Work package description." },
-          { flag: "--cwd <dir>", description: "Target repository." },
-        ],
+        command: "POST /api/v3/projects/<id>/work_packages",
+        usage: "POST $OPENPROJECT_BASE_URL/api/v3/projects/<id>/work_packages",
+        description: "Create a parent work package or child subtask (with _links.parent).",
       },
       {
-        command: "openproject create-subtask",
-        usage: "factory-cli openproject create-subtask --parent-key <OP#n> --summary <text>",
-        description: "Create a child work package under a parent.",
-        options: [
-          { flag: "--parent-key <OP#n>", description: "Parent work package key." },
-          { flag: "--summary <text>", description: "Work package subject." },
-          { flag: "--description <text>", description: "Work package description." },
-        ],
+        command: "PATCH /api/v3/work_packages/<id>",
+        usage: "PATCH $OPENPROJECT_BASE_URL/api/v3/work_packages/<id>",
+        description: "Transition a work package status using its current lockVersion.",
       },
       {
-        command: "openproject transition",
-        usage: "factory-cli openproject transition --key <OP#n> --status <status>",
-        description: "Move a work package to a status.",
-        options: [
-          { flag: "--key <OP#n>", description: "Work package key." },
-          { flag: "--status <status>", description: "Target status." },
-        ],
+        command: "POST /api/v3/work_packages/<id>/activities",
+        usage: "POST $OPENPROJECT_BASE_URL/api/v3/work_packages/<id>/activities",
+        description: "Post an activity comment or GitHub issue link on a work package.",
       },
       {
-        command: "openproject comment",
-        usage: "factory-cli openproject comment --key <OP#n> --body <text>",
-        description: "Add a comment to a work package.",
-        options: [
-          { flag: "--key <OP#n>", description: "Work package key." },
-          { flag: "--body <text>", description: "Comment text." },
-        ],
+        command: "POST /api/v3/time_entries",
+        usage: "POST $OPENPROJECT_BASE_URL/api/v3/time_entries",
+        description: "Log time spent (ISO-8601 duration) on a work package.",
       },
       {
-        command: "openproject worklog",
-        usage: "factory-cli openproject worklog --key <OP#n> --time-spent <duration> [--body <text>]",
-        description: "Log time on a work package.",
-        options: [
-          { flag: "--key <OP#n>", description: "Work package key." },
-          { flag: "--time-spent <duration>", description: "Duration such as 1m or 2h." },
-          { flag: "--body <text>", description: "Worklog comment." },
-          { flag: "--spent-on <date>", description: "Date the time was spent." },
-        ],
-      },
-      {
-        command: "openproject link-github",
-        usage: "factory-cli openproject link-github --key <OP#n> --url <url> [--title <text>]",
-        description: "Attach a GitHub issue link to a work package.",
-        options: [
-          { flag: "--key <OP#n>", description: "Work package key." },
-          { flag: "--url <url>", description: "GitHub issue URL." },
-          { flag: "--title <text>", description: "Link title." },
-        ],
-      },
-      {
-        command: "openproject add-relation",
-        usage: "factory-cli openproject add-relation --key <OP#n> --to <OP#n> [--type blocked]",
-        description: "Add a relation such as blocked between work packages.",
-        options: [
-          { flag: "--key <OP#n>", description: "Source work package key." },
-          { flag: "--to <OP#n>", description: "Target work package key." },
-          { flag: "--type <type>", description: "Relation type (default blocked)." },
-          { flag: "--description <text>", description: "Relation description." },
-        ],
-      },
-      {
-        command: "openproject get",
-        usage: "factory-cli openproject get --key <OP#n>",
-        description: "Read a work package by key.",
-        options: [{ flag: "--key <OP#n>", description: "Work package key." }],
+        command: "POST /api/v3/work_packages/<id>/relations",
+        usage: "POST $OPENPROJECT_BASE_URL/api/v3/work_packages/<id>/relations",
+        description: "Add a blocked relation between OpenProject work packages.",
       },
     ],
   },
   {
     id: "live",
     title: "Live panel",
-    summary: "One dashboard for every run, pane, and OpenProject project.",
+    summary: "One dashboard automatically aggregating Herdr panes, GitHub issues, and OpenProject work packages.",
     commands: [
       {
-        command: "factory-cli live",
-        aliases: ["dashboard"],
-        usage: "factory-cli live [--port 18322] [--host 127.0.0.1]",
+        command: "npm run live",
+        usage: "npm run live -- [--port 18322] [--host 127.0.0.1]  # or: node src/live.mjs",
         description:
-          "Serve the live dashboard at / and this command reference at /docs, over SSE with a JSON snapshot at /api/state.",
+          "Serve the live dashboard at / and this reference at /docs, over SSE with a JSON snapshot at /api/state.",
         options: [
           { flag: "--port <n>", description: "Port to listen on (default 18322)." },
           { flag: "--host <addr>", description: "Host to bind (default 127.0.0.1)." },
-          { flag: "--state-dir <dir>", description: "Run journal directory (default ~/.software-factory/runs)." },
+          { flag: "--state-dir <dir>", description: "Optional state directory for model overrides/journals (default ~/.software-factory/runs)." },
           { flag: "--interval <ms>", description: "Refresh interval (default 1500)." },
           { flag: "--no-model-detect", description: "Disable model detection from pane buffers." },
         ],
@@ -237,7 +131,7 @@ export const COMMAND_GROUPS = [
       {
         command: "/tdd",
         description:
-          "Red-green-verify vertical-slice TDD inside an isolated temporary Git worktree with target-branch merge-back verification.",
+          "Red-green-verify vertical-slice TDD on the target branch with test and lint verification.",
       },
       {
         command: "/code-review",
@@ -285,7 +179,7 @@ function renderOptions(options = []) {
 function renderCommand(command) {
   const alias = command.aliases?.length
     ? ` <span class="muted small">alias: ${command.aliases
-        .map((name) => `factory-cli ${escapeHtml(name)}`)
+        .map((name) => escapeHtml(name))
         .join(", ")}</span>`
     : "";
   const usage = command.usage
@@ -367,8 +261,8 @@ export function renderDocsHtml() {
   <span class="small muted">${total} commands</span>
 </header>
 <main>
-  <p class="lede">Every command that ships with Software Factory: slash entry points, factory-cli subcommands, Herdr controls, GitHub and OpenProject primitives, worktree helpers, and headless skills.</p>
-  <p class="muted small">Every factory-cli command prints deterministic JSON on stdout and exits non-zero on failure. Published artifacts are English only.</p>
+  <p class="lede">Reference for Software Factory: slash entry points, native GitHub (gh) and OpenProject REST API v3 calls, the Live panel, and headless skills.</p>
+  <p class="muted small">Orchestration runs natively via herdr, git, gh, and OpenProject REST API v3 with no wrapper CLI. Published artifacts are English only.</p>
   <div class="toc">${toc}</div>
   ${groups}
 </main>

@@ -1,29 +1,16 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { COMMAND_GROUPS, renderDocsHtml } from "../src/commands.mjs";
-import { COMMAND_HANDLERS } from "../bin/factory-cli.mjs";
-
-function documentedNames() {
-  const names = new Set();
-  for (const group of COMMAND_GROUPS) {
-    for (const command of group.commands) {
-      const tokens = command.command.split(" ");
-      names.add(tokens[0] === "factory-cli" ? tokens[1] : tokens[0]);
-      for (const alias of command.aliases ?? []) names.add(alias);
-    }
-  }
-  return names;
-}
 
 describe("command reference", () => {
-  it("documents every factory-cli command and no unknown ones", () => {
-    const documented = documentedNames();
-    for (const name of Object.keys(COMMAND_HANDLERS)) {
-      assert.ok(documented.has(name), `missing docs for factory-cli ${name}`);
-    }
-    for (const name of documented) {
-      if (name.startsWith("/")) continue;
-      assert.ok(name in COMMAND_HANDLERS, `unknown command documented: ${name}`);
+  it("documents native entry points, GitHub, OpenProject, live panel, and skills without factory-cli", () => {
+    const ids = COMMAND_GROUPS.map((group) => group.id);
+    assert.deepEqual(ids, ["entry-points", "github", "openproject", "live", "skills"]);
+    for (const group of COMMAND_GROUPS) {
+      for (const command of group.commands) {
+        assert.doesNotMatch(command.command, /factory-cli/);
+        if (command.usage) assert.doesNotMatch(command.usage, /factory-cli/);
+      }
     }
   });
 
@@ -47,8 +34,9 @@ describe("command reference", () => {
     assert.match(html, /<html lang="en">/);
     assert.match(html, /Software Factory <span class="muted">Docs<\/span>/);
     assert.match(html, /href="#github"/);
-    assert.match(html, /factory-cli live/);
-    assert.match(html, /factory-cli github create-subissue/);
+    assert.match(html, /npm run live/);
+    assert.match(html, /gh api repos\/\{owner\}\/\{repo\}\/issues\/&lt;parent&gt;\/sub_issues/);
+    assert.doesNotMatch(html, /factory-cli/);
     assert.match(html, /class="usage"/);
     assert.doesNotMatch(html, /[А-Яа-яІіЇїЄєҐґ]/);
     for (const group of COMMAND_GROUPS) {

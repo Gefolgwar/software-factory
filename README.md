@@ -1,13 +1,13 @@
 # Software Factory Plugin
 
-Autonomous spec-driven software factory orchestrator for multi-harness agent pools inside Herdr. Agents follow the skills in `skills/` and `project-skills/<project>/` using native `git`, `gh`, and `herdr`, while the minimal `factory-cli` handles GitHub native sub-issues/blockers, OpenProject API v3 sync, and the Live Panel.
+Autonomous spec-driven software factory orchestrator for multi-harness agent pools inside Herdr. Agents follow the skills in `skills/` and `project-skills/<project>/` using native `git`, `gh` / `gh api`, `herdr`, and OpenProject REST API v3 directly — with no wrapper CLI. The standalone Live Panel (`src/live.mjs`) automatically aggregates state from Herdr, GitHub, and OpenProject.
 
 ## Highlights
 
-- **Skills-First Orchestration (`skills/` + `project-skills/`)**: Global skills (`skills/`) and per-project skills (`project-skills/<project>/<skill>/SKILL.md`) live inside `software-factory` instead of polluting target repositories.
-- **Minimal `factory-cli`**: Only three command groups — `github` (native sub-issues, `blocked_by`, `frontier`, `tree`), `openproject` (work packages, transitions, relations, worklogs), and `live` (dashboard).
+- **Skills-First Native Orchestration (`skills/` + `project-skills/`)**: Global skills (`skills/`) and per-project skills (`project-skills/<project>/<skill>/SKILL.md`) live inside `software-factory` instead of polluting target repositories.
+- **Zero Wrapper CLI**: The orchestrator interacts directly with `herdr`, `git`, `gh` / `gh api`, and OpenProject REST API v3.
 - **Herdr Space Pool**: Coordinates already-open agent panes (`claude`, `codex`, `gemini`, `opencode`, etc.) directly via `herdr` without worktrees or extra harness wrappers.
-- **Single Live Panel**: `factory-cli live` serves one zero-dependency dashboard at `http://127.0.0.1:18322` combining Herdr panes/agents, GitHub issues, and OpenProject work packages over SSE.
+- **Single Live Panel**: `npm run live` (or `node src/live.mjs`) serves one zero-dependency dashboard at `http://127.0.0.1:18322` automatically combining Herdr panes/agents, GitHub issues, and OpenProject work packages over SSE.
 
 ## Prerequisites
 
@@ -24,7 +24,8 @@ Run `/factory [prompt]` for guided execution with a single human approval gate, 
 ### Live panel
 
 ```powershell
-factory-cli live
+npm run live
+# or: node src/live.mjs
 # http://127.0.0.1:18322
 ```
 

@@ -13,4 +13,4 @@ Break an approved specification into vertical-slice tracer-bullet tickets with e
 - **English artifacts only:** write every ticket title, description, acceptance criterion, and dependency note in English, even when the conversation was in another language.
 - Every ticket must cut a complete vertical slice, map to one or more `storyRefs`, and include verifiable `acceptanceCriteria`.
 - Dependency edges (`blockedBy`) must form a strict DAG (acyclic, referencing valid ticket IDs).
-- Publish tickets natively as GitHub sub-issues with `blocked_by` edges and synced OpenProject child work packages + `blocked` relations via `factory-cli publish-plan`.
+- Publish tickets natively as GitHub sub-issues (`gh issue create` + `gh api .../sub_issues` + `gh api .../dependencies/blocked_by`) and synced OpenProject child work packages + `blocked` relations via OpenProject REST API v3.

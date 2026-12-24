@@ -1289,7 +1289,8 @@ describe("live state aggregation", () => {
       const docs = await docsResponse.text();
       assert.match(docs, /<html lang="en">/);
       assert.match(docs, /Software Factory <span class="muted">Docs<\/span>/);
-      assert.match(docs, /factory-cli github create-subissue/);
+      assert.match(docs, /gh api repos\/\{owner\}\/\{repo\}\/issues\/&lt;parent&gt;\/sub_issues/);
+      assert.doesNotMatch(docs, /factory-cli/);
       assert.match(docs, /\/factory --resume/);
       assert.match(docs, /<a class="active" href="\/docs">Docs<\/a>/);
       assert.doesNotMatch(docs, /[А-Яа-яІіЇїЄєҐґ]/);

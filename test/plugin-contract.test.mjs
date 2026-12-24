@@ -50,13 +50,15 @@ describe("plugin manifest & package contract", () => {
     const pkgPath = path.join(rootDir, "package.json");
     const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
     assert.equal(pkg.type, "module");
-    assert.deepEqual(pkg.bin, { "factory-cli": "./bin/factory-cli.mjs" });
+    assert.equal(pkg.bin, undefined);
+    assert.equal(pkg.scripts?.live, "node ./src/live.mjs");
     assert.equal(pkg.scripts?.test, "node --test");
     assert.equal(pkg.dependencies, undefined);
     assert.equal(pkg.devDependencies, undefined);
+    assert.equal(existsSync(path.join(rootDir, "bin", "factory-cli.mjs")), false);
   });
 
-  it("defines /factory orchestrator skill with --auto, --resume, approval gate, native Herdr coordination, and Zero-Repo-MD guardrails", () => {
+  it("defines /factory orchestrator skill with --auto, --resume, approval gate, native Herdr/GitHub/OpenProject coordination, and Zero-Repo-MD guardrails", () => {
     const skillPath = path.join(rootDir, "skills", "factory", "SKILL.md");
     const skill = readFileSync(skillPath, "utf8");
 
@@ -66,9 +68,10 @@ describe("plugin manifest & package contract", () => {
     assert.match(skill, /Approve spec & tickets to start implementation\?/);
     assert.match(skill, /skills\/herdr\/SKILL\.md/);
     assert.match(skill, /herdr agent (?:prompt|read|list)/);
-    assert.match(skill, /factory-cli/);
-    assert.match(skill, /factory-cli github/);
-    assert.match(skill, /factory-cli openproject/);
+    assert.doesNotMatch(skill, /factory-cli/);
+    assert.match(skill, /gh issue create/);
+    assert.match(skill, /gh api repos\/\{owner\}\/\{repo\}\/issues\/<parent>\/sub_issues/);
+    assert.match(skill, /\/api\/v3\/projects\/<id>\/work_packages/);
     assert.match(skill, /\.specify\//);
     assert.match(skill, /jobs\//);
     assert.match(skill, /GLOSSARY\.md/);

@@ -1,7 +1,10 @@
 import http from "node:http";
+import { realpathSync } from "node:fs";
 import { open, readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
 import {
   defaultExec,
   readWindowsUserEnvVar,
@@ -3820,4 +3823,73 @@ export async function startLiveServer({
       await new Promise((resolve) => server.close(() => resolve()));
     },
   };
+}
+
+function parseIntOpt(value) {
+  return value ? Number.parseInt(value, 10) : undefined;
+}
+
+export async function runLiveCli(argv = process.argv.slice(2), deps = {}) {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      port: { type: "string" },
+      host: { type: "string" },
+      "state-dir": { type: "string" },
+      interval: { type: "string" },
+      "no-model-detect": { type: "boolean" },
+    },
+    strict: true,
+  });
+
+  const server = await startLiveServer({
+    port: parseIntOpt(values.port) ?? Number(process.env.FACTORY_LIVE_PORT || 18322),
+    ...(values.host ? { host: values.host } : {}),
+    ...(values["state-dir"] ? { stateDir: values["state-dir"] } : {}),
+    ...(values.interval ? { pollIntervalMs: parseIntOpt(values.interval) } : {}),
+    ...(values["no-model-detect"] ? { detectModels: false } : {}),
+    ...deps,
+  });
+
+  process.stdout.write(
+    `${JSON.stringify(
+      {
+        ok: true,
+        url: server.url,
+        message: "Software Factory live panel is running. Press Ctrl+C to stop.",
+      },
+      null,
+      2
+    )}\n`
+  );
+
+  return new Promise((resolve) => {
+    let stopping = false;
+    const stop = async () => {
+      if (stopping) return;
+      stopping = true;
+      await server.close().catch(() => {});
+      resolve({ ok: true, stopped: true });
+    };
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+  });
+}
+
+const isEntrypoint = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    const resolvedArg = realpathSync(path.resolve(process.argv[1]));
+    const resolvedMeta = realpathSync(fileURLToPath(import.meta.url));
+    return resolvedArg === resolvedMeta;
+  } catch {
+    return import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+  }
+})();
+
+if (isEntrypoint) {
+  runLiveCli().catch((err) => {
+    process.stderr.write(`${err?.message ?? String(err)}\n`);
+    process.exitCode = 1;
+  });
 }
