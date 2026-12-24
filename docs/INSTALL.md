@@ -76,14 +76,14 @@ Restart your Herdr session / terminal afterwards so the new `OPENPROJECT_BASE_UR
    factory-cli live
    # http://127.0.0.1:18322
    ```
-   Use `--port`, `--host`, `--state-dir`, `--interval`, and `--no-model-detect` as needed. Keep it running in a dedicated Herdr pane or terminal.
+   Use `--port`, `--host`, `--interval`, and `--no-model-detect` as needed. Keep it running in a dedicated Herdr pane or terminal.
 2. Add the link to the OpenProject user profile:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\scripts\provision-live-link.ps1 -Port 18322 -UserLogin gefolgwar
    ```
    The script is idempotent, removes old `Factory Live` project-overview widgets, creates a `Factory Live` user custom field, and sets its Markdown link value for the selected user. `scripts/setup.ps1 -WithOpenProject` runs it automatically.
-3. The panel reads the append-only journal in `~/.software-factory/runs/*.jsonl` (override with `FACTORY_STATE_DIR`), plus `herdr api snapshot` and the OpenProject API. If Herdr or OpenProject is temporarily unavailable, the panel keeps showing journal runs and a warning.
-4. Model names are best-effort detected from agent pane buffers. To pin one manually, add `{"<pane-id>": "<model>"}` to `~/.software-factory/agent-models.json` and restart the panel (or wait for the next refresh).
+3. The panel derives pipeline state, stage progression, and active orchestrator/pane assignments from GitHub Issues (`stage:*` labels and issue metadata), plus `herdr api snapshot` and the OpenProject API, with zero local state files. If Herdr or OpenProject is temporarily unavailable, the panel keeps showing GitHub runs and a warning.
+4. Model names are best-effort detected from agent pane buffers and Claude session files.
 
 ---
 

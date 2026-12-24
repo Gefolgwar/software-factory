@@ -27,7 +27,7 @@ Before claiming or resuming an issue, the orchestrator checks `Owner/Pane` liven
 - **Centralized Skill Store (`skills/` + `project-skills/`)**: Global skills (`skills/`) and per-project skills (`project-skills/<project>/<skill>/SKILL.md`) live inside `software-factory`. The orchestrator passes only relevant `SKILL.md` paths into each worker prompt.
 - **Herdr Space Pool**: Works across any already-open idle agent panes (`claude`, `codex`, `gemini`, `opencode`, etc.) in the current Herdr workspace without tying you to a single harness. Workers execute in isolated Git worktrees and merge back after verification.
 - **Minimal CLI Surface**: `factory-cli` provides only `factory-cli live` (`dashboard`) for the observability panel and `factory-cli op` (`openproject`) for OpenProject API v3 operations; orchestration logic lives in the skills and native CLIs.
-- **Single Live Panel**: `factory-cli live` serves one zero-dependency dashboard for every OpenProject project, deriving stage, owner, Harness, model, and agent state from GitHub `stage:*` labels and issue metadata, OpenProject, and `herdr api snapshot` over SSE. `scripts/setup.ps1` also adds a `Factory Live` link to the OpenProject user profile.
+- **Single Live Panel**: `factory-cli live` serves one zero-dependency dashboard for every OpenProject project, deriving stage across the 9-stage pipeline, owner, harness, model, and agent state directly from GitHub `stage:*` labels and issue metadata, OpenProject, and `herdr api snapshot` over SSE with zero local state files. `scripts/setup.ps1` also adds a `Factory Live` link to the OpenProject user profile.
 - **Portable Release & Setup**: Includes `deploy/` templates (OpenProject 15 Docker Compose + repo templates), `scripts/setup.ps1`, and `docs/INSTALL.md`.
 
 ## Prerequisites
@@ -53,6 +53,6 @@ factory-cli live
 # http://127.0.0.1:18322
 ```
 
-Useful flags: `--port 18322`, `--host 127.0.0.1`, `--interval 1500` (refresh ms), and `--no-model-detect`. The panel aggregates GitHub issue `stage:*` labels and metadata, `herdr api snapshot`, and the OpenProject API. Model names are detected best-effort from agent pane buffers; pin a model manually by adding `{"<pane-id>": "<model>"}` to `~/.software-factory/agent-models.json`.
+Useful flags: `--port 18322`, `--host 127.0.0.1`, `--interval 1500` (refresh ms), and `--no-model-detect`. The panel derives pipeline state, stage progression, and orchestrator/pane assignments directly from GitHub Issues (`stage:*` labels and issue metadata), `herdr api snapshot`, and the OpenProject API, with zero local state files. Model names are detected best-effort from agent pane buffers and Claude session files.
 
 `scripts/setup.ps1` runs `scripts/provision-live-link.ps1`, which places a `Factory Live` link on the OpenProject user profile (the `gefolgwar` login by default) and removes old project-overview widgets. Re-run that script at any time to refresh the link (for example after changing the port).

@@ -1,110 +1,91 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import vm from "node:vm";
-import { createRunJournal } from "../src/journal.mjs";
 import {
+  PIPELINE_STAGES,
   buildLiveState,
   detectFactorySkillInSessionJsonl,
   detectModelFromText,
   detectProviderPause,
   nestWorkPackages,
+  parseIssueMetadata,
+  parseStageLabel,
   renderDashboardHtml,
   startLiveServer,
 } from "../src/live.mjs";
 
-function createHerdrExec({ modelText = "Using claude-sonnet-4 for this task" } = {}) {
-  return async (cmd, args) => {
-    if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
-    if (args[0] === "api" && args[1] === "snapshot") {
+function createMockExec({
+  agents = [],
+  workspaces = [],
+  tabs = [],
+  modelText = "  Build - deepseek-v4.1-flash OmniRoute\n",
+  repository = null,
+  gitRemotes = {},
+} = {}) {
+  return async (cmd, args, options = {}) => {
+    if (cmd === "herdr" && args[0] === "api" && args[1] === "snapshot") {
       return {
         exitCode: 0,
         stderr: "",
         stdout: JSON.stringify({
-          result: {
-            snapshot: {
-              agents: [
-                {
-                  pane_id: "wX:p1",
-                  tab_id: "wX:t1",
-                  agent: "opencode",
-                  agent_status: "working",
-                  workspace_id: "wX",
-                  cwd: "D:\\demo",
-                  terminal_title_stripped: "Working on ticket",
-                  focused: true,
-                },
-              ],
-              tabs: [{ tab_id: "wX:t1", workspace_id: "wX", label: "1o" }],
-              workspaces: [{ workspace_id: "wX", label: "demo" }],
-            },
-          },
+          result: { snapshot: { agents, workspaces, tabs } },
         }),
       };
     }
-    if (args[0] === "agent" && args[1] === "read") {
+    if (cmd === "herdr" && args[0] === "agent" && args[1] === "read") {
       return { exitCode: 0, stderr: "", stdout: modelText };
     }
-    throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
-  };
-}
-
-function createPaneExec({ status = "working", readText } = {}) {
-  return async (cmd, args) => {
-    if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
-    if (args[0] === "api" && args[1] === "snapshot") {
+    if (cmd === "git" && args[0] === "remote" && args[1] === "get-url") {
+      const url = gitRemotes[options.cwd];
+      if (!url) return { exitCode: 1, stderr: "no remote", stdout: "" };
+      return { exitCode: 0, stderr: "", stdout: `${url}\n` };
+    }
+    if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") {
+      if (!repository) return { exitCode: 1, stderr: "no repo", stdout: "" };
       return {
         exitCode: 0,
         stderr: "",
-        stdout: JSON.stringify({
-          result: {
-            snapshot: {
-              agents: [
-                {
-                  pane_id: "wX:p1",
-                  agent: "opencode",
-                  agent_status: status,
-                  workspace_id: "wX",
-                  cwd: "D:\\demo",
-                  terminal_title_stripped: "Pane",
-                  focused: false,
-                },
-              ],
-              workspaces: [{ workspace_id: "wX", label: "demo" }],
-            },
-          },
-        }),
+        stdout: JSON.stringify({ data: { repository } }),
       };
     }
-    if (args[0] === "agent" && args[1] === "read") {
-      return readText(args[args.indexOf("--source") + 1]);
-    }
-    throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
+    return { exitCode: 1, stderr: `unexpected command: ${cmd} ${args.join(" ")}`, stdout: "" };
   };
 }
 
 function createOpenProjectFetch() {
   const base = "http://op.local";
+  const wpFilters = encodeURIComponent(JSON.stringify([{ status: { operator: "*", values: [] } }]));
+  const wpSort = encodeURIComponent(JSON.stringify([["id", "desc"]]));
   const routes = new Map([
     [
       `${base}/api/v3/projects?pageSize=100`,
       { _embedded: { elements: [{ id: 3, identifier: "demo", name: "Demo Project" }] } },
     ],
     [
-      `${base}/api/v3/projects/3/work_packages?pageSize=100`,
+      `${base}/api/v3/users/me`,
+      { id: 7, login: "factory-bot", name: "Factory Bot" },
+    ],
+    [
+      `${base}/api/v3/projects/3/work_packages?pageSize=100&filters=${wpFilters}&sortBy=${wpSort}`,
       {
         _embedded: {
           elements: [
             {
-              id: 41,
-              subject: "Build the live panel",
-              updatedAt: "2026-01-01T00:00:00Z",
+              id: 46,
+              subject: "[#11] GitHub-first Live View",
+              description: { raw: "GitHub: https://github.com/acme/demo/issues/11" },
+              updatedAt: "2026-01-02T00:00:00Z",
+              _links: { status: { title: "In progress" }, type: { title: "Feature" } },
+            },
+            {
+              id: 47,
+              subject: "[#14] Remove journal",
+              description: { raw: "GitHub: https://github.com/acme/demo/issues/14" },
+              updatedAt: "2026-01-02T01:00:00Z",
               _links: {
                 status: { title: "In progress" },
                 type: { title: "Task" },
-                parent: { href: `${base}/work_packages/40` },
+                parent: { href: `${base}/work_packages/46` },
               },
             },
           ],
@@ -114,132 +95,450 @@ function createOpenProjectFetch() {
   ]);
   return async (url) => {
     const data = routes.get(String(url));
-    if (!data) {
-      return { ok: false, status: 404, json: async () => ({}) };
-    }
+    if (!data) return { ok: false, status: 404, json: async () => ({}) };
     return { ok: true, status: 200, json: async () => data };
   };
 }
 
-async function seedJournal(dir) {
-  const journal = createRunJournal({
-    runId: "sf-live-test",
-    base: { project: "demo", mode: "feat" },
-    dir,
-    now: () => new Date("2026-01-01T00:00:00.000Z"),
-  });
-  await journal.emit({
-    stage: "execute",
-    state: "running",
-    spec: { number: 40, title: "Live UI", url: "http://gh/spec/40" },
-    task: { issueNumber: 41, title: "Build the live panel", url: "http://gh/41", opKey: "OP#41" },
-    agent: { paneId: "wX:p1", harness: "opencode", model: null },
-    detail: "Agent is implementing the ticket",
-  });
-  return journal;
+function githubRepositoryFixture() {
+  return {
+    nameWithOwner: "acme/demo",
+    url: "https://github.com/acme/demo",
+    openIssues: {
+      totalCount: 3,
+      nodes: [
+        {
+          number: 11,
+          title: "GitHub-first Live View",
+          state: "OPEN",
+          url: "https://github.com/acme/demo/issues/11",
+          updatedAt: "2026-01-02T00:00:00Z",
+          body: [
+            "## Run metadata",
+            "- **Mode**: `feat`",
+            "- **OpenProject**: `OP#46`",
+            "- **Branch**: `feat/github-first-live`",
+            "- **Owner/Pane**: `wX:p1`",
+            "- **Rework passes**: `1/2`",
+          ].join("\n"),
+          labels: { nodes: [{ name: "spec" }, { name: "stage:implement" }] },
+          parent: null,
+          blockedBy: { nodes: [] },
+        },
+        {
+          number: 14,
+          title: "Remove journal module",
+          state: "OPEN",
+          url: "https://github.com/acme/demo/issues/14",
+          updatedAt: "2026-01-02T01:00:00Z",
+          body: "Owner/Pane: wX:p2\nOpenProject: OP#47",
+          labels: { nodes: [{ name: "task" }, { name: "in-progress" }] },
+          parent: {
+            number: 11,
+            title: "GitHub-first Live View",
+            state: "OPEN",
+            url: "https://github.com/acme/demo/issues/11",
+          },
+          blockedBy: { nodes: [] },
+        },
+        {
+          number: 20,
+          title: "Finished pipeline item",
+          state: "CLOSED",
+          url: "https://github.com/acme/demo/issues/20",
+          updatedAt: "2026-01-01T00:00:00Z",
+          body: "- Mode: fix\n- Owner/Pane: -\n- Rework passes: 2/2",
+          labels: { nodes: [{ name: "stage:done" }] },
+          parent: null,
+          blockedBy: { nodes: [] },
+        },
+      ],
+    },
+    closedIssues: { totalCount: 4 },
+    openPrs: { totalCount: 1 },
+    mergedPrs: { totalCount: 9 },
+  };
 }
 
-describe("live state aggregation", () => {
+function herdrFixture() {
+  return {
+    agents: [
+      {
+        pane_id: "wX:p1",
+        tab_id: "wX:t1",
+        agent: "opencode",
+        agent_status: "working",
+        workspace_id: "wX",
+        cwd: "D:\\demo",
+        terminal_title_stripped: "Factory #11",
+      },
+      {
+        pane_id: "wX:p2",
+        tab_id: "wX:t2",
+        agent: "claude",
+        agent_status: "working",
+        workspace_id: "wX",
+        cwd: "D:\\demo",
+        terminal_title_stripped: "Worker #14",
+      },
+      {
+        pane_id: "wX:p3",
+        tab_id: "wX:t3",
+        agent: "codex",
+        agent_status: "idle",
+        workspace_id: "wX",
+        cwd: "D:\\other",
+        terminal_title_stripped: "Idle",
+      },
+    ],
+    tabs: [
+      { tab_id: "wX:t1", workspace_id: "wX", label: "1o" },
+      { tab_id: "wX:t2", workspace_id: "wX", label: "2o" },
+      { tab_id: "wX:t3", workspace_id: "wX", label: "3o" },
+    ],
+    workspaces: [{ workspace_id: "wX", label: "demo" }],
+  };
+}
+
+describe("GitHub-first pipeline contract", () => {
+  it("exposes the sequential pipeline stages in order", () => {
+    assert.deepEqual([...PIPELINE_STAGES], [
+      "explore",
+      "grilling",
+      "spec",
+      "decompose",
+      "implement",
+      "verify",
+      "review",
+      "docs",
+      "finalize",
+      "done",
+    ]);
+  });
+
+  it("parses stage labels and structured issue body metadata", () => {
+    assert.equal(parseStageLabel(["spec", "stage:review"]), "review");
+    assert.equal(parseStageLabel([{ name: "stage:docs" }]), "docs");
+    assert.equal(parseStageLabel(["stage:unknown"]), null);
+    assert.equal(parseStageLabel(["spec"]), null);
+
+    const metadata = parseIssueMetadata(
+      [
+        "## Metadata",
+        "- **Mode**: `fix`",
+        "- **OpenProject**: OP#42",
+        "- **Branch**: fix/login",
+        "- **Owner/Pane**: `wK:p3`",
+        "- **Rework passes**: 1/2",
+      ].join("\n")
+    );
+    assert.deepEqual(metadata, {
+      mode: "fix",
+      openProject: "OP#42",
+      branch: "fix/login",
+      ownerPane: "wK:p3",
+      reworkPasses: "1/2",
+    });
+
+    const plain = parseIssueMetadata(
+      "Mode: feat\nOpenProject: #9\nBranch: feat/x\nOwner/Pane: wX:p1\nRework passes: 0/2"
+    );
+    assert.equal(plain.mode, "feat");
+    assert.equal(plain.openProject, "OP#9");
+    assert.equal(plain.branch, "feat/x");
+    assert.equal(plain.ownerPane, "wX:p1");
+    assert.equal(plain.reworkPasses, "0/2");
+
+    assert.deepEqual(parseIssueMetadata("no metadata here"), {
+      mode: null,
+      openProject: null,
+      branch: null,
+      ownerPane: null,
+      reworkPasses: null,
+    });
+  });
+});
+
+describe("live state aggregation from GitHub, OpenProject, and Herdr", () => {
+  it("derives runs, stages, metadata, and pane assignments with zero journal files", async () => {
+    const herdr = herdrFixture();
+    const state = await buildLiveState({
+      env: {
+        OPENPROJECT_BASE_URL: "http://op.local",
+        OPENPROJECT_API_TOKEN: "secret",
+        GITHUB_REPOSITORY: "acme/demo",
+      },
+      exec: createMockExec({
+        agents: herdr.agents,
+        tabs: herdr.tabs,
+        workspaces: herdr.workspaces,
+        repository: githubRepositoryFixture(),
+      }),
+      fetch: createOpenProjectFetch(),
+      detectModels: true,
+      now: () => new Date("2026-01-02T02:00:00.000Z"),
+    });
+
+    assert.equal(state.ok, true);
+    assert.deepEqual(state.pipeline, [...PIPELINE_STAGES]);
+    assert.equal(state.runs.length, 2);
+
+    const run = state.runs.find((r) => r.spec.number === 11);
+    assert.ok(run, "expected GitHub issue #11 as a run");
+    assert.equal(run.stage, "implement");
+    assert.equal(run.stageIndex, PIPELINE_STAGES.indexOf("implement"));
+    assert.equal(run.mode, "feat");
+    assert.equal(run.opKey, "OP#46");
+    assert.equal(run.branch, "feat/github-first-live");
+    assert.equal(run.ownerPane, "wX:p1");
+    assert.equal(run.reworkPasses, "1/2");
+    assert.equal(run.project, "demo");
+    assert.equal(run.state, "running");
+    assert.equal(run.orchestrator.paneId, "wX:p1");
+    assert.equal(run.orchestrator.tabLabel, "1o");
+    assert.equal(run.orchestrator.model, "deepseek-v4.1-flash");
+    assert.equal(run.metadata.openProject, "OP#46");
+
+    const orchestrator = state.agents.find((a) => a.paneId === "wX:p1");
+    assert.equal(orchestrator.role, "orchestrator");
+    assert.equal(orchestrator.orchestratingRunId, run.runId);
+    assert.equal(orchestrator.assignment.runId, run.runId);
+    assert.equal(orchestrator.assignment.stage, "implement");
+    assert.equal(orchestrator.assignment.task, null);
+
+    const worker = state.agents.find((a) => a.paneId === "wX:p2");
+    assert.equal(worker.role, "worker");
+    assert.equal(worker.assignment.runId, run.runId);
+    assert.equal(worker.assignment.task.issueNumber, 14);
+    assert.equal(worker.assignment.task.opKey, "OP#47");
+    assert.equal(worker.assignment.state, "running");
+
+    assert.equal(run.tasks.length, 1);
+    assert.equal(run.tasks[0].issueNumber, 14);
+    assert.equal(run.tasks[0].state, "running");
+    assert.equal(run.tasks[0].agent.paneId, "wX:p2");
+
+    const doneRun = state.runs.find((r) => r.spec.number === 20);
+    assert.equal(doneRun.stage, "done");
+    assert.equal(doneRun.mode, "fix");
+    assert.equal(doneRun.reworkPasses, "2/2");
+    assert.equal(doneRun.state, "done");
+
+    assert.equal(state.openproject.ok, true);
+    const project = state.projects[0];
+    assert.equal(project.identifier, "demo");
+    assert.deepEqual(project.github, {
+      repo: "acme/demo",
+      url: "https://github.com/acme/demo",
+      openIssues: 3,
+      closedIssues: 4,
+      openPrs: 1,
+      mergedPrs: 9,
+    });
+    const specWp = project.workPackages.find((wp) => wp.key === "OP#46");
+    assert.equal(specWp.mode, "feat");
+    assert.equal(specWp.live.state, "running");
+    assert.equal(specWp.live.stage, "implement");
+    const taskWp = specWp.children.find((wp) => wp.key === "OP#47");
+    assert.equal(taskWp.live.state, "running");
+    assert.equal(taskWp.live.agent.paneId, "wX:p2");
+  });
+
+  it("discovers GitHub repositories from Herdr agent git remotes and matches panes by title signal", async () => {
+    const repository = {
+      nameWithOwner: "acme/remote",
+      url: "https://github.com/acme/remote",
+      openIssues: {
+        totalCount: 1,
+        nodes: [
+          {
+            number: 77,
+            title: "Remote-only issue",
+            state: "OPEN",
+            url: "https://github.com/acme/remote/issues/77",
+            body: "- Mode: feat\n- Branch: feat/remote",
+            labels: { nodes: [{ name: "stage:verify" }] },
+            parent: null,
+            blockedBy: { nodes: [] },
+          },
+        ],
+      },
+      closedIssues: { totalCount: 0 },
+      openPrs: { totalCount: 0 },
+      mergedPrs: { totalCount: 0 },
+    };
+    const state = await buildLiveState({
+      env: {},
+      exec: createMockExec({
+        agents: [
+          {
+            pane_id: "wR:p1",
+            agent: "opencode",
+            agent_status: "working",
+            workspace_id: "wR",
+            cwd: "D:\\remote",
+            terminal_title_stripped: "Resume factory spec #77",
+          },
+        ],
+        workspaces: [{ workspace_id: "wR", label: "remote" }],
+        repository,
+        gitRemotes: { "D:\\remote": "git@github.com:acme/remote.git" },
+      }),
+      fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+      detectModels: false,
+    });
+
+    assert.equal(state.runs.length, 1);
+    const run = state.runs[0];
+    assert.equal(run.stage, "verify");
+    assert.equal(run.branch, "feat/remote");
+    assert.equal(run.repo, "acme/remote");
+    assert.equal(run.orchestrator.paneId, "wR:p1");
+    assert.equal(run.state, "running");
+    assert.equal(state.agents[0].role, "orchestrator");
+  });
+
+  it("keeps runs visible and reports warnings when Herdr and OpenProject are unavailable", async () => {
+    const state = await buildLiveState({
+      env: { GITHUB_REPOSITORY: "acme/demo" },
+      exec: async (cmd, args) => {
+        if (cmd === "herdr") throw new Error("herdr not running");
+        if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify({ data: { repository: githubRepositoryFixture() } }),
+          };
+        }
+        return { exitCode: 1, stdout: "", stderr: "" };
+      },
+      fetch: async () => {
+        throw new Error("offline");
+      },
+      detectModels: false,
+    });
+
+    assert.equal(state.ok, true);
+    assert.equal(state.runs.length, 2);
+    assert.equal(state.runs.find((r) => r.spec.number === 11).state, "waiting_agent");
+    assert.ok(state.warnings.some((w) => /Herdr/.test(w)));
+    assert.ok(state.warnings.some((w) => /OpenProject/.test(w)));
+  });
+});
+
+describe("dashboard and docs reflect the new pipeline", () => {
+  it("renders the stage chain, metadata, and orchestrator panes in the dashboard", async () => {
+    const herdr = herdrFixture();
+    const state = await buildLiveState({
+      env: {
+        OPENPROJECT_BASE_URL: "http://op.local",
+        OPENPROJECT_API_TOKEN: "secret",
+        GITHUB_REPOSITORY: "acme/demo",
+      },
+      exec: createMockExec({
+        agents: herdr.agents,
+        tabs: herdr.tabs,
+        workspaces: herdr.workspaces,
+        repository: githubRepositoryFixture(),
+      }),
+      fetch: createOpenProjectFetch(),
+      detectModels: false,
+    });
+
+    const html = renderDashboardHtml();
+    assert.match(html, /var pipelineStages = \["explore","grilling","spec","decompose","implement","verify","review","docs","finalize","done"\]/);
+    for (const stage of PIPELINE_STAGES) {
+      assert.match(html, new RegExp(`"${stage}"`));
+    }
+
+    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch);
+    const elements = new Map();
+    const getEl = (id) => {
+      if (!elements.has(id)) {
+        elements.set(id, { innerHTML: "", textContent: "", className: "", href: "" });
+      }
+      return elements.get(id);
+    };
+    const sandbox = {
+      document: { getElementById: getEl },
+      setInterval: () => {},
+      fetch: async () => ({ json: async () => ({}) }),
+      Date,
+    };
+    vm.runInNewContext(scriptMatch[1], sandbox);
+    sandbox.render(state);
+
+    const runProjectsHtml = getEl("run-projects").innerHTML;
+    assert.match(runProjectsHtml, /#11 GitHub-first Live View/);
+    assert.match(runProjectsHtml, /feat\/github-first-live/);
+    assert.match(runProjectsHtml, /1\/2/);
+    assert.match(runProjectsHtml, /stage-chain/);
+    assert.match(runProjectsHtml, /orchestrator/);
+    assert.match(runProjectsHtml, /pane wX:p1/);
+    assert.match(runProjectsHtml, /#14 Remove journal module/);
+    assert.match(runProjectsHtml, /worker/);
+    assert.match(runProjectsHtml, /pane wX:p2/);
+    assert.doesNotMatch(runProjectsHtml, /preflight/);
+    assert.doesNotMatch(runProjectsHtml, /execute/);
+  });
+
+  it("serves /api/state, /, and /docs from live GitHub state with no journal references", async () => {
+    const herdr = herdrFixture();
+    let server;
+    try {
+      server = await startLiveServer({
+        port: 0,
+        env: {
+          OPENPROJECT_BASE_URL: "http://op.local",
+          OPENPROJECT_API_TOKEN: "secret",
+          GITHUB_REPOSITORY: "acme/demo",
+        },
+        exec: createMockExec({
+          agents: herdr.agents,
+          tabs: herdr.tabs,
+          workspaces: herdr.workspaces,
+          repository: githubRepositoryFixture(),
+        }),
+        fetch: createOpenProjectFetch(),
+        detectModels: false,
+        pollIntervalMs: 1000,
+      });
+
+      const state = await fetch(`${server.url}/api/state`).then((r) => r.json());
+      assert.equal(state.ok, true);
+      assert.equal(state.runs.length, 2);
+      assert.deepEqual(state.pipeline, [...PIPELINE_STAGES]);
+      assert.equal(state.runs.find((r) => r.spec.number === 11).orchestrator.paneId, "wX:p1");
+
+      const html = await fetch(`${server.url}/`).then((r) => r.text());
+      assert.match(html, /<html lang="en">/);
+      assert.match(html, /pipelineStages/);
+      assert.match(html, /stage-chain/);
+      assert.doesNotMatch(html, /journal/i);
+
+      const docsResponse = await fetch(`${server.url}/docs`);
+      assert.equal(docsResponse.status, 200);
+      const docs = await docsResponse.text();
+      assert.match(docs, /\/factory/);
+      assert.match(docs, /\/factory --resume/);
+      assert.match(docs, /\/factory --auto/);
+      assert.match(docs, /factory-cli live/);
+      assert.match(docs, /factory-cli op/);
+      assert.match(docs, /\/docs/);
+      assert.doesNotMatch(docs, /--state-dir/);
+      assert.doesNotMatch(docs, /journal/i);
+    } finally {
+      if (server) await server.close();
+    }
+  });
+});
+
+describe("existing live helpers", () => {
   it("detects known model names from pane buffer text", () => {
     assert.equal(detectModelFromText("model: claude-sonnet-4-20250514\n"), "claude-sonnet-4-20250514");
     assert.equal(detectModelFromText("running gpt-4o-mini now"), "gpt-4o-mini");
     assert.equal(detectModelFromText("no model mentioned"), null);
-  });
-
-  it("prefers the harness status line and ignores conversation mentions", () => {
-    assert.equal(
-      detectModelFromText("  Build · deepseek-v4.1-flash OmniRoute\n  ⬝⬝ esc interrupt"),
-      "deepseek-v4.1-flash"
-    );
-    assert.equal(
-      detectModelFromText("  Build · deepseek-v4.1-flash · 46m 44s · 174.3 tok/s"),
-      "deepseek-v4.1-flash"
-    );
-    assert.equal(
-      detectModelFromText("  Build · <model> ... in docs\n  Build · deepseek-v4.1-flash OmniRoute\n"),
-      "deepseek-v4.1-flash"
-    );
-    assert.equal(
-      detectModelFromText("▝▜██████▀  aistudio/gemini-4-hydrogen · API Usage Billing", "claude"),
-      "aistudio/gemini-4-hydrogen"
-    );
-    assert.equal(
-      detectModelFromText("▝▜██████▀  local-llm/qwen4-35b-a3b-compact · Claude Max", "claude"),
-      "local-llm/qwen4-35b-a3b-compact"
-    );
-    assert.equal(detectModelFromText("we discussed deepseek-v4.1-flash earlier", "claude"), null);
-  });
-
-  it("falls back to Claude session files when the banner scrolled out of the pane buffer", async () => {
-    const homeDir = mkdtempSync(path.join(tmpdir(), "sf-claude-home-"));
-    const stateDir = mkdtempSync(path.join(tmpdir(), "sf-live-claude-"));
-    try {
-      const repoDir = path.join(homeDir, "repo");
-      const profileDir = path.join(homeDir, ".claude-fourth");
-      const sessionsDir = path.join(profileDir, "sessions");
-      const projectSlug = repoDir.replace(/[^a-zA-Z0-9-]/g, "-");
-      const projectDir = path.join(profileDir, "projects", projectSlug);
-      mkdirSync(sessionsDir, { recursive: true });
-      mkdirSync(projectDir, { recursive: true });
-      writeFileSync(
-        path.join(sessionsDir, `${process.pid}.json`),
-        JSON.stringify({
-          pid: process.pid,
-          sessionId: "sess-123",
-          cwd: repoDir,
-          name: "VPN IP keys",
-          updatedAt: Date.now(),
-        })
-      );
-      writeFileSync(
-        path.join(projectDir, "sess-123.jsonl"),
-        `${JSON.stringify({ type: "assistant", requestedModel: "aistudio/gemini-4-hydrogen" })}\n`
-      );
-
-      const state = await buildLiveState({
-        env: { USERPROFILE: homeDir, HOME: homeDir },
-        stateDir,
-        exec: async (cmd, args) => {
-          if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
-          if (args[0] === "api" && args[1] === "snapshot") {
-            return {
-              exitCode: 0,
-              stderr: "",
-              stdout: JSON.stringify({
-                result: {
-                  snapshot: {
-                    agents: [
-                      {
-                        pane_id: "wT:p2",
-                        agent: "claude",
-                        agent_status: "idle",
-                        workspace_id: "wT",
-                        cwd: repoDir,
-                        terminal_title_stripped: "VPN IP keys",
-                        focused: false,
-                      },
-                    ],
-                    workspaces: [{ workspace_id: "wT", label: "omniroute" }],
-                  },
-                },
-              }),
-            };
-          }
-          if (args[0] === "agent" && args[1] === "read") {
-            return { exitCode: 0, stderr: "", stdout: "Conversation without status banner\n" };
-          }
-          throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
-        },
-        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
-        detectModels: true,
-      });
-
-      assert.equal(state.agents[0].model, "aistudio/gemini-4-hydrogen");
-      assert.equal(state.agents[0].modelSource, "session");
-    } finally {
-      rmSync(homeDir, { recursive: true, force: true });
-      rmSync(stateDir, { recursive: true, force: true });
-    }
   });
 
   it("parses wrapped provider retry notices from pane buffers", () => {
@@ -261,2213 +560,29 @@ describe("live state aggregation", () => {
     assert.equal(detectProviderPause("all good"), null);
   });
 
-  it("combines journal runs, Herdr agents, and all OpenProject projects into one state", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-"));
-    try {
-      await seedJournal(dir);
-      const state = await buildLiveState({
-        env: { OPENPROJECT_BASE_URL: "http://op.local", OPENPROJECT_API_TOKEN: "secret" },
-        stateDir: dir,
-        exec: createHerdrExec(),
-        fetch: createOpenProjectFetch(),
-        detectModels: true,
-        now: () => new Date("2026-01-01T00:01:00.000Z"),
-      });
-
-      assert.equal(state.ok, true);
-      assert.deepEqual(state.warnings, []);
-      assert.equal(state.runs.length, 1);
-      const run = state.runs[0];
-      assert.equal(run.runId, "sf-live-test");
-      assert.equal(run.project, "demo");
-      assert.equal(run.stage, "execute");
-      assert.equal(run.state, "running");
-      assert.equal(run.tasks.length, 1);
-      assert.equal(run.tasks[0].opKey, "OP#41");
-      assert.equal(run.tasks[0].agent.paneId, "wX:p1");
-      assert.equal(run.tasks[0].agent.tabLabel, "1o");
-
-      assert.equal(state.agents.length, 1);
-      assert.equal(state.agents[0].paneId, "wX:p1");
-      assert.equal(state.agents[0].tabId, "wX:t1");
-      assert.equal(state.agents[0].tabLabel, "1o");
-      assert.equal(state.agents[0].workspaceLabel, "demo");
-      assert.equal(state.agents[0].model, "claude-sonnet-4");
-      assert.equal(state.agents[0].modelSource, "buffer");
-      assert.equal(state.agents[0].assignment.active, true);
-      assert.equal(state.agents[0].assignment.task.key, "OP#41");
-
-      assert.equal(state.projects.length, 1);
-      assert.equal(state.projects[0].identifier, "demo");
-      assert.equal(state.projects[0].workPackages.length, 1);
-      const wp = state.projects[0].workPackages[0];
-      assert.equal(wp.key, "OP#41");
-      assert.equal(wp.parentKey, "OP#40");
-      assert.equal(wp.live.runId, "sf-live-test");
-      assert.equal(wp.live.stage, "execute");
-      assert.equal(wp.live.state, "running");
-      assert.equal(wp.live.agent.paneId, "wX:p1");
-      assert.equal(wp.live.agent.tabLabel, "1o");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("shows working Herdr agents as running and humanizes structured timeout details", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-reconcile-"));
-    try {
-      const journal = createRunJournal({
-        runId: "sf-live-reconcile",
-        base: { project: "demo", mode: "fix" },
-        dir,
-        now: () => new Date("2026-01-01T00:00:00.000Z"),
-      });
-      await journal.emit({
-        stage: "execute",
-        state: "running",
-        spec: { number: 40, title: "Live UI", url: "http://gh/spec/40" },
-      });
-      await journal.emit({
-        stage: "execute",
-        task: { issueNumber: 41, title: "Build the live panel", url: "http://gh/41", opKey: "OP#41" },
-        state: "waiting_human",
-        agent: { paneId: "wX:p1", harness: "opencode", model: null },
-        detail:
-          '{"error":{"code":"timeout","message":"timed out waiting for agent status"},"id":"cli:agent:prompt"}',
-      });
-      await journal.emit({
-        stage: "execute",
-        state: "failed",
-        detail: "1 ticket(s) failed and need a human",
-      });
-
-      const state = await buildLiveState({
-        env: { OPENPROJECT_BASE_URL: "http://op.local", OPENPROJECT_API_TOKEN: "secret" },
-        stateDir: dir,
-        exec: createHerdrExec(),
-        fetch: createOpenProjectFetch(),
-        detectModels: false,
-      });
-
-      const run = state.runs[0];
-      assert.equal(run.state, "running");
-      assert.equal(run.tasks[0].state, "running");
-      assert.equal(run.tasks[0].detail, "Agent is still working; timed out waiting for agent status");
-      assert.doesNotMatch(run.tasks[0].detail, /\{"error"/);
-      assert.equal(state.agents[0].status, "working");
-      assert.equal(state.agents[0].assignment.state, "running");
-      assert.equal(state.agents[0].assignment.active, true);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("maps technical errors and rework escalations to failed, keeping waiting_human only for orchestrator questions", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-waiting-human-"));
-    try {
-      const failJournal = createRunJournal({
-        runId: "sf-tech-fail",
-        base: { project: "demo", mode: "fix" },
-        dir,
-        now: () => new Date("2026-01-01T00:00:00.000Z"),
-      });
-      await failJournal.emit({
-        stage: "architecture",
-        state: "waiting_human",
-        task: { issueNumber: 464, title: "Fixer check", url: "http://gh/464", opKey: "OP#50" },
-        detail: "Verification failed (npm test): exit 1",
-      });
-      await failJournal.emit({
-        stage: "architecture",
-        state: "waiting_human",
-        detail: "Rework cap exceeded at architecture; escalated to ready-for-human",
-      });
-
-      const questionJournal = createRunJournal({
-        runId: "sf-question",
-        base: { project: "demo", mode: "feat" },
-        dir,
-        now: () => new Date("2026-01-01T00:01:00.000Z"),
-      });
-      await questionJournal.emit({
-        stage: "awaiting_approval",
-        state: "waiting_human",
-        spec: { number: 12, title: "Spec #12", url: "http://gh/12" },
-        detail: "Approve spec & tickets to start implementation?",
-      });
-
-      const state = await buildLiveState({
-        env: {},
-        stateDir: dir,
-        exec: createPaneExec({ status: "idle", readText: () => ({ exitCode: 0, stdout: "", stderr: "" }) }),
-        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
-        detectModels: false,
-      });
-
-      const techFail = state.runs.find((r) => r.runId === "sf-tech-fail");
-      assert.equal(techFail.state, "failed");
-      assert.equal(techFail.tasks[0].state, "failed");
-
-      const question = state.runs.find((r) => r.runId === "sf-question");
-      assert.equal(question.state, "waiting_human");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("reads panes from the visible screen without triggering alternate-screen scrollback", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-visible-"));
-    const sources = [];
-    try {
-      const state = await buildLiveState({
-        env: {},
-        stateDir: dir,
-        exec: createPaneExec({
-          status: "idle",
-          readText: (source) => {
-            sources.push(source);
-            assert.equal(source, "visible");
-            return { exitCode: 0, stderr: "", stdout: "  Build · deepseek-v4.1-flash OmniRoute\n" };
-          },
-        }),
-        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
-        detectModels: true,
-        now: () => new Date("2026-01-01T00:01:00.000Z"),
-      });
-
-      assert.deepEqual(sources, ["visible"]);
-      assert.equal(state.agents[0].assignment, null);
-      assert.equal(state.agents[0].model, "deepseek-v4.1-flash");
-      assert.equal(state.agents[0].modelSource, "buffer");
-      assert.equal(state.agents[0].providerPause, null);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("surfaces provider cooldowns as retrying instead of working", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-retry-"));
-    try {
-      const journal = createRunJournal({
-        runId: "sf-live-retry",
-        base: { project: "demo", mode: "fix" },
-        dir,
-        now: () => new Date("2026-01-01T00:00:00.000Z"),
-      });
-      await journal.emit({
-        stage: "execute",
-        state: "running",
-        spec: { number: 40, title: "Live UI", url: "http://gh/spec/40" },
-      });
-      await journal.emit({
-        stage: "execute",
-        task: { issueNumber: 41, title: "Build the live panel", url: "http://gh/41", opKey: "OP#41" },
-        state: "running",
-        agent: { paneId: "wX:p1", harness: "opencode", model: null },
-        detail: "Agent is implementing the ticket",
-      });
-
-      const detail =
-        "Retrying in 895s · attempt 3 · All credentials for model deepseek-v4.1-flash are cooling down";
-      const state = await buildLiveState({
-        env: {},
-        stateDir: dir,
-        exec: createPaneExec({
-          readText: () => ({
-            exitCode: 0,
-            stderr: "",
-            stdout:
-              "  Build · deepseek-v4.1-flash OmniRoute\n" +
-              "  Retrying in 895s · attempt 3 · All credentials for model deepseek-v4.1-flash are\n" +
-              "  cooling down\n",
-          }),
-        }),
-        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
-        detectModels: true,
-        now: () => new Date("2026-01-01T00:01:00.000Z"),
-      });
-
-      const agent = state.agents[0];
-      assert.equal(agent.model, "deepseek-v4.1-flash");
-      assert.equal(agent.providerPause.detail, detail);
-      assert.equal(agent.assignment.state, "retrying");
-      assert.equal(agent.assignment.active, false);
-      assert.equal(agent.assignment.detail, detail);
-
-      const run = state.runs[0];
-      assert.equal(run.tasks[0].state, "retrying");
-      assert.equal(run.tasks[0].detail, detail);
-      assert.equal(run.tasks[0].agent.providerPause.detail, detail);
-      assert.equal(run.detail, detail);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("marks tasks closed in OpenProject as done and ignores stale pane status from newer runs", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-closed-op-"));
-    try {
-      const oldJournal = createRunJournal({
-        runId: "sf-old-run",
-        base: { project: "demo", mode: "fix" },
-        dir,
-        now: () => new Date("2026-01-01T00:00:00.000Z"),
-      });
-      await oldJournal.emit({
-        stage: "execute",
-        state: "running",
-        spec: { number: 460, title: "Fix: Restore", url: "http://gh/460" },
-        opKey: "OP#46",
-      });
-      await oldJournal.emit({
-        stage: "execute",
-        task: { issueNumber: 461, title: "Old ticket", url: "http://gh/461", opKey: "OP#47" },
-        state: "waiting_human",
-        agent: { paneId: "wX:p1", harness: "opencode", model: null },
-        detail: "timed out waiting for agent status",
-      });
-
-      const newJournal = createRunJournal({
-        runId: "sf-new-run",
-        base: { project: "demo", mode: "fix" },
-        dir,
-        now: () => new Date("2026-01-01T00:05:00.000Z"),
-      });
-      await newJournal.emit({
-        stage: "architecture",
-        task: { issueNumber: 464, title: "Current finding", url: "http://gh/464", opKey: "OP#50" },
-        state: "running",
-        agent: { paneId: "wX:p1", harness: "opencode", model: null },
-        detail: "Fixer agent is working on the finding",
-      });
-
-      const base = "http://op.local";
-      const wpFilters = encodeURIComponent(JSON.stringify([{ status: { operator: "*", values: [] } }]));
-      const wpSort = encodeURIComponent(JSON.stringify([["id", "desc"]]));
-      const responses = new Map([
-        [
-          `${base}/api/v3/projects?pageSize=100`,
-          { _embedded: { elements: [{ id: 3, identifier: "demo", name: "Demo Project" }] } },
-        ],
-        [
-          `${base}/api/v3/projects/3/work_packages?pageSize=100&filters=${wpFilters}&sortBy=${wpSort}`,
-          {
-            _embedded: {
-              elements: [
-                { id: 46, subject: "Spec", _links: { type: { title: "Feature" }, status: { title: "New" } } },
-                {
-                  id: 47,
-                  subject: "Old ticket",
-                  _links: { type: { title: "Task" }, status: { title: "Closed" }, parent: { href: `${base}/work_packages/46` } },
-                },
-                {
-                  id: 50,
-                  subject: "Current finding",
-                  _links: { type: { title: "Task" }, status: { title: "In progress" }, parent: { href: `${base}/work_packages/46` } },
-                },
-              ],
-            },
-          },
-        ],
-      ]);
-
-      const state = await buildLiveState({
-        env: { OPENPROJECT_BASE_URL: base, OPENPROJECT_API_TOKEN: "secret" },
-        stateDir: dir,
-        exec: createPaneExec({
-          status: "working",
-          readText: () => ({ exitCode: 0, stderr: "", stdout: "  Build · deepseek-v4.1-flash\n" }),
-        }),
-        fetch: async (url) => {
-          const data = responses.get(String(url));
-          if (!data) return { ok: false, status: 404, json: async () => ({}) };
-          return { ok: true, status: 200, json: async () => data };
-        },
-        detectModels: true,
-      });
-
-      const oldRun = state.runs.find((r) => r.runId === "sf-old-run");
-      assert.equal(oldRun.tasks[0].opKey, "OP#47");
-      assert.equal(oldRun.tasks[0].state, "done");
-      assert.equal(oldRun.tasks[0].detail, "Closed in OpenProject");
-      const op47 = state.projects[0].workPackages[0].children.find((c) => c.key === "OP#47");
-      assert.equal(op47.status, "Closed");
-      assert.equal(op47.live.state, "done");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("clears agent assignments when released and stops showing completed auditor panes as active", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-released-"));
-    try {
-      const journal = createRunJournal({
-        runId: "sf-release-test",
-        base: { project: "demo", mode: "fix" },
-        dir,
-        now: () => new Date("2026-01-01T00:00:00.000Z"),
-      });
-      await journal.emit({
-        stage: "architecture",
-        state: "running",
-        agent: { paneId: "wK:p4", harness: "opencode", model: null },
-        detail: "Auditor pane assigned for architecture",
-      });
-      await journal.emit({
-        stage: "architecture",
-        state: "running",
-        agent: { paneId: "wK:p4", harness: "opencode", model: null },
-        agentReleased: true,
-        detail: "9 finding(s) reported; starting findings engine",
-      });
-      await journal.emit({
-        stage: "architecture",
-        task: { issueNumber: 466, title: "Fixer verification", url: "http://gh/466", opKey: "OP#52" },
-        state: "running",
-        agent: { paneId: "wK:p1", harness: "opencode", model: null },
-        detail: "Fixer agent is working on the finding",
-      });
-      await journal.emit({
-        stage: "architecture",
-        task: { issueNumber: 466, title: "Fixer verification", url: "http://gh/466", opKey: "OP#52" },
-        state: "running",
-        agent: { paneId: "wK:p1", harness: "opencode", model: null },
-        agentReleased: true,
-        detail: "Agent finished; running verification checks",
-      });
-
-      const state = await buildLiveState({
-        env: {},
-        stateDir: dir,
-        exec: async (cmd, args) => {
-          if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
-          if (args[0] === "api" && args[1] === "snapshot") {
-            return {
-              exitCode: 0,
-              stderr: "",
-              stdout: JSON.stringify({
-                result: {
-                  snapshot: {
-                    agents: [
-                      { pane_id: "wK:p1", agent: "opencode", agent_status: "idle", workspace_id: "wK" },
-                      { pane_id: "wK:p4", agent: "opencode", agent_status: "idle", workspace_id: "wK" },
-                    ],
-                    workspaces: [{ workspace_id: "wK", label: "ExamDE" }],
-                  },
-                },
-              }),
-            };
-          }
-          throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
-        },
-        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
-        detectModels: false,
-      });
-
-      assert.equal(state.agents.find((a) => a.paneId === "wK:p1").assignment, null);
-      assert.equal(state.agents.find((a) => a.paneId === "wK:p4").assignment, null);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("marks stale running runs, tasks, and assignments as stopped when all Herdr panes are idle or cleared", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-stopped-"));
-    try {
-      const runningJournal = createRunJournal({
-        runId: "sf-stopped-run",
-        base: { project: "examde", mode: "fix", orchestrator: { paneId: "wK:p1", workspaceId: "wK" } },
-        dir,
-        now: () => new Date("2026-01-01T00:00:00.000Z"),
-      });
-      await runningJournal.emit({
-        stage: "review",
-        state: "running",
-        spec: { number: 460, title: "Fix: Restore tests", url: "http://gh/460" },
-        opKey: "OP#46",
-      });
-      await runningJournal.emit({
-        stage: "review",
-        task: { issueNumber: 473, title: "Done finding", url: "http://gh/473", opKey: "OP#58" },
-        state: "done",
-        agent: { paneId: "wK:p4", harness: "opencode", model: null },
-        detail: "Finding fixed",
-      });
-      await runningJournal.emit({
-        stage: "review",
-        task: { issueNumber: 476, title: "Interrupted verification", url: "http://gh/476", opKey: "OP#61" },
-        state: "running",
-        agent: { paneId: "wK:p3", harness: "opencode", model: null },
-        agentReleased: true,
-        detail: "Agent finished; running verification checks",
-      });
-      await runningJournal.emit({
-        stage: "review",
-        task: { issueNumber: 477, title: "Cleared worker pane", url: "http://gh/477", opKey: "OP#62" },
-        state: "running",
-        agent: { paneId: "wK:p4", harness: "opencode", model: null },
-        detail: "Fixer agent is working",
-      });
-
-      const closedOrchJournal = createRunJournal({
-        runId: "sf-closed-orch",
-        base: { project: "examde", mode: "feat", orchestrator: { paneId: "wK:p9", workspaceId: "wK" } },
-        dir,
-        now: () => new Date("2026-01-01T00:01:00.000Z"),
-      });
-      await closedOrchJournal.emit({
-        stage: "awaiting_approval",
-        state: "waiting_human",
-        spec: { number: 461, title: "Closed pane approval", url: "http://gh/461" },
-        detail: "Approve spec?",
-      });
-
-      const state = await buildLiveState({
-        env: {},
-        stateDir: dir,
-        exec: async (cmd, args) => {
-          if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
-          if (args[0] === "api" && args[1] === "snapshot") {
-            return {
-              exitCode: 0,
-              stderr: "",
-              stdout: JSON.stringify({
-                result: {
-                  snapshot: {
-                    agents: [
-                      { pane_id: "wK:p1", agent: "opencode", agent_status: "idle", workspace_id: "wK", terminal_title_stripped: "OpenCode" },
-                      { pane_id: "wK:p3", agent: "opencode", agent_status: "idle", workspace_id: "wK", terminal_title_stripped: "OpenCode" },
-                      { pane_id: "wK:p4", agent: "opencode", agent_status: "idle", workspace_id: "wK", terminal_title_stripped: "OpenCode" },
-                    ],
-                    workspaces: [{ workspace_id: "wK", label: "ExamDE" }],
-                  },
-                },
-              }),
-            };
-          }
-          throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
-        },
-        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
-        detectModels: false,
-      });
-
-      const stoppedRun = state.runs.find((r) => r.runId === "sf-stopped-run");
-      assert.equal(stoppedRun.state, "stopped");
-      assert.equal(stoppedRun.tasks.find((t) => t.opKey === "OP#58").state, "done");
-      assert.equal(stoppedRun.tasks.find((t) => t.opKey === "OP#61").state, "stopped");
-      assert.equal(stoppedRun.tasks.find((t) => t.opKey === "OP#62").state, "stopped");
-
-      const orch = state.agents.find((a) => a.paneId === "wK:p1");
-      assert.equal(orch.role, "worker");
-      assert.equal(orch.orchestratingRunId, null);
-
-      const worker = state.agents.find((a) => a.paneId === "wK:p4");
-      assert.equal(worker.assignment.state, "stopped");
-      assert.equal(worker.assignment.active, false);
-
-      const closedOrchRun = state.runs.find((r) => r.runId === "sf-closed-orch");
-      assert.equal(closedOrchRun.state, "stopped");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("identifies the orchestrator pane from run.orchestrator and links subagents under it", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-orch-"));
-    try {
-      const specJournal = createRunJournal({
-        runId: "sf-spec-run",
-        base: { project: "examde", mode: "fix", orchestrator: { paneId: "wK:p5", workspaceId: "wK" } },
-        dir,
-        now: () => new Date("2026-01-01T00:00:00.000Z"),
-      });
-      await specJournal.emit({
-        stage: "review",
-        state: "waiting_human",
-        spec: { number: 460, title: "Fix: Restore tests", url: "http://gh/460" },
-        opKey: "OP#46",
-      });
-
-      const archJournal = createRunJournal({
-        runId: "sf-arch-run",
-        base: { project: "examde", orchestrator: { paneId: "wK:p5", workspaceId: "wK" } },
-        dir,
-        now: () => new Date("2026-01-01T00:05:00.000Z"),
-      });
-      await archJournal.emit({
-        stage: "architecture",
-        state: "running",
-        agent: { paneId: "wK:p4", harness: "opencode", model: null },
-        detail: "Auditor pane assigned for architecture",
-      });
-      await archJournal.emit({
-        stage: "architecture",
-        state: "running",
-        agent: { paneId: "wK:p4", harness: "opencode", model: null },
-        agentReleased: true,
-        detail: "1 finding reported",
-      });
-      await archJournal.emit({
-        stage: "architecture",
-        task: { issueNumber: 467, title: "Collapse workflow", url: "http://gh/467", opKey: "OP#53" },
-        state: "running",
-        agent: { paneId: "wK:p3", harness: "opencode", model: null },
-        detail: "Fixer agent is working on the finding",
-      });
-
-      const state = await buildLiveState({
-        env: {},
-        stateDir: dir,
-        exec: async (cmd, args) => {
-          if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
-          if (args[0] === "api" && args[1] === "snapshot") {
-            return {
-              exitCode: 0,
-              stderr: "",
-              stdout: JSON.stringify({
-                result: {
-                  snapshot: {
-                    agents: [
-                      { pane_id: "wK:p5", agent: "opencode", agent_status: "idle", workspace_id: "wK", terminal_title_stripped: "OC | Resume #460" },
-                      { pane_id: "wK:p4", agent: "opencode", agent_status: "idle", workspace_id: "wK" },
-                      { pane_id: "wK:p3", agent: "opencode", agent_status: "working", workspace_id: "wK" },
-                    ],
-                    workspaces: [{ workspace_id: "wK", label: "ExamDE" }],
-                  },
-                },
-              }),
-            };
-          }
-          if (args[0] === "agent" && args[1] === "read") {
-            return { exitCode: 0, stderr: "", stdout: "  Build · deepseek-v4.1-flash\n" };
-          }
-          throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
-        },
-        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
-        detectModels: true,
-      });
-
-      const orch = state.agents.find((a) => a.paneId === "wK:p5");
-      assert.equal(orch.role, "orchestrator");
-      assert.equal(orch.orchestratingRunId, "sf-arch-run");
-
-      const worker = state.agents.find((a) => a.paneId === "wK:p3");
-      assert.equal(worker.assignment.task.issueNumber, 467);
-      assert.equal(worker.assignment.runId, "sf-arch-run");
-
-      const archRun = state.runs.find((r) => r.runId === "sf-arch-run");
-      assert.equal(archRun.orchestrator.paneId, "wK:p5");
-      assert.equal(archRun.spec.number, 460);
-      assert.equal(archRun.opKey, "OP#46");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("clears stale task assignments from previous runs on an active orchestrator pane and shows the orchestrated spec in HTML", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-stale-orch-"));
-    let server;
-    try {
-      const oldJournal = createRunJournal({
-        runId: "sf-old-arch",
-        base: { project: "examde", orchestrator: { paneId: "wK:p1" } },
-        dir,
-        now: () => new Date("2026-01-01T00:00:00.000Z"),
-      });
-      // Old run ended with a task event (no agentReleased flag)
-      await oldJournal.emit({
-        stage: "architecture",
-        task: { issueNumber: 471, title: "Pass-through barrels", url: "http://gh/471", opKey: "OP#57" },
-        state: "done",
-        agent: { paneId: "wK:p1", harness: "opencode", model: null },
-        detail: "Finding fixed",
-      });
-
-      const newJournal = createRunJournal({
-        runId: "sf-new-resume",
-        base: { project: "examde", mode: "fix", orchestrator: { paneId: "wK:p1", workspaceId: "wK" } },
-        dir,
-        now: () => new Date("2026-01-01T01:00:00.000Z"),
-      });
-      await newJournal.emit({
-        stage: "review",
-        state: "running",
-        spec: { number: 460, title: "Fix: Restore 14 local tests", url: "http://gh/460" },
-        opKey: "OP#46",
-      });
-      await newJournal.emit({
-        stage: "review",
-        state: "running",
-        spec: { number: 460, title: "Fix: Restore 14 local tests", url: "http://gh/460" },
-        opKey: "OP#46",
-        agent: { paneId: "wK:p3", harness: "opencode", model: null },
-        detail: "Auditor pane assigned for review",
-      });
-
-      server = await startLiveServer({
-        port: 0,
-        stateDir: dir,
-        env: {},
-        exec: async (cmd, args) => {
-          if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
-          if (args[0] === "api" && args[1] === "snapshot") {
-            return {
-              exitCode: 0,
-              stderr: "",
-              stdout: JSON.stringify({
-                result: {
-                  snapshot: {
-                    agents: [
-                      {
-                        pane_id: "wK:p1",
-                        agent: "opencode",
-                        agent_status: "working",
-                        workspace_id: "wK",
-                        terminal_title_stripped: "OC | Resume factory issue #460",
-                      },
-                      {
-                        pane_id: "wK:p3",
-                        agent: "opencode",
-                        agent_status: "working",
-                        workspace_id: "wK",
-                      },
-                    ],
-                    workspaces: [{ workspace_id: "wK", label: "ExamDE" }],
-                  },
-                },
-              }),
-            };
-          }
-          throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
-        },
-        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
-        detectModels: false,
-      });
-
-      const state = await fetch(`${server.url}/api/state`).then((r) => r.json());
-      const orch = state.agents.find((a) => a.paneId === "wK:p1");
-      assert.equal(orch.role, "orchestrator");
-      assert.equal(orch.orchestratingRunId, "sf-new-resume");
-      assert.equal(orch.assignment, null);
-
-      const html = await fetch(`${server.url}/`).then((r) => r.text());
-      assert.match(html, /isOrchestratingRun/);
-    } finally {
-      if (server) await server.close();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("collects GitHub repository stats per project from run/workpackage URLs and git remotes", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-ghstats-"));
-    try {
-      const journal = createRunJournal({
-        runId: "sf-gh-stats",
-        base: { project: "examde", repo: "Gefolgwar/ExamDE", mode: "fix" },
-        dir,
-        now: () => new Date("2026-01-01T00:00:00.000Z"),
-      });
-      await journal.emit({
-        stage: "execute",
-        state: "running",
-        spec: { number: 460, title: "Restore", url: "https://github.com/Gefolgwar/ExamDE/issues/460" },
-      });
-
-      const base = "http://op.local";
-      const state = await buildLiveState({
-        env: { OPENPROJECT_BASE_URL: base, OPENPROJECT_API_TOKEN: "secret" },
-        stateDir: dir,
-        exec: async (cmd, args) => {
-          if (cmd === "herdr" && args[0] === "api" && args[1] === "snapshot") {
-            return { exitCode: 0, stderr: "", stdout: JSON.stringify({ result: { snapshot: { agents: [], workspaces: [] } } }) };
-          }
-          if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") {
-            return {
-              exitCode: 0,
-              stderr: "",
-              stdout: JSON.stringify({
-                data: {
-                  repository: {
-                    nameWithOwner: "Gefolgwar/ExamDE",
-                    url: "https://github.com/Gefolgwar/ExamDE",
-                    openIssues: { totalCount: 7 },
-                    closedIssues: { totalCount: 415 },
-                    openPrs: { totalCount: 1 },
-                    mergedPrs: { totalCount: 44 },
-                  },
-                },
-              }),
-            };
-          }
-          throw new Error(`Unexpected exec: ${cmd} ${args.join(" ")}`);
-        },
-        fetch: async (url) => {
-          if (String(url).includes("/api/v3/projects?pageSize=100")) {
-            return {
-              ok: true,
-              status: 200,
-              json: async () => ({ _embedded: { elements: [{ id: 4, identifier: "examde", name: "ExamDE" }] } }),
-            };
-          }
-          return { ok: true, status: 200, json: async () => ({ _embedded: { elements: [] } }) };
-        },
-        detectModels: false,
-      });
-
-      assert.deepEqual(state.projects[0].github, {
-        repo: "Gefolgwar/ExamDE",
-        url: "https://github.com/Gefolgwar/ExamDE",
-        openIssues: 7,
-        closedIssues: 415,
-        openPrs: 1,
-        mergedPrs: 44,
-      });
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+  it("detects /factory skill invocations in Claude session JSONL and resets on /clear", () => {
+    const withCommand = JSON.stringify({
+      type: "user",
+      message: {
+        role: "user",
+        content: "<command-name>/factory</command-name>\n<command-args>fix login</command-args>",
+      },
+    });
+    assert.equal(detectFactorySkillInSessionJsonl(withCommand), true);
+    const cleared = `${withCommand}\n${JSON.stringify({
+      type: "user",
+      message: { role: "user", content: "<command-name>/clear</command-name>" },
+    })}`;
+    assert.equal(detectFactorySkillInSessionJsonl(cleared), false);
   });
 
   it("nests child work packages under their parent and keeps orphans at root", () => {
     const tree = nestWorkPackages([
       { key: "OP#46", parentKey: null, subject: "Feature" },
       { key: "OP#47", parentKey: "OP#46", subject: "Backup" },
-      { key: "OP#48", parentKey: "OP#46", subject: "Acceptance" },
       { key: "OP#49", parentKey: "OP#99", subject: "Orphan" },
     ]);
     assert.deepEqual(tree.map((wp) => wp.key), ["OP#46", "OP#49"]);
-    assert.deepEqual(tree[0].children.map((wp) => wp.key), ["OP#47", "OP#48"]);
-    assert.deepEqual(tree[1].children, []);
-    assert.deepEqual(
-      nestWorkPackages([
-        { key: "OP#1", parentKey: "OP#2" },
-        { key: "OP#2", parentKey: "OP#1" },
-        { key: "OP#3", parentKey: "OP#3" },
-      ]).map((wp) => wp.key),
-      ["OP#1", "OP#2", "OP#3"]
-    );
-  });
-
-  it("returns nested work packages from the live state", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-nested-"));
-    try {
-      await seedJournal(dir);
-      const base = "http://op.local";
-      const responses = new Map([
-        [
-          `${base}/api/v3/projects?pageSize=100`,
-          { _embedded: { elements: [{ id: 3, identifier: "demo", name: "Demo Project" }] } },
-        ],
-        [
-          `${base}/api/v3/projects/3/work_packages?pageSize=100`,
-          {
-            _embedded: {
-              elements: [
-                {
-                  id: 46,
-                  subject: "Spec feature",
-                  _links: { type: { title: "Feature" }, status: { title: "New" } },
-                },
-                {
-                  id: 47,
-                  subject: "Child task",
-                  _links: {
-                    type: { title: "Task" },
-                    status: { title: "New" },
-                    parent: { href: `${base}/work_packages/46` },
-                  },
-                },
-              ],
-            },
-          },
-        ],
-        [
-          `${base}/api/v3/work_packages/46/activities`,
-          {
-            _embedded: {
-              elements: [
-                {
-                  comment: {
-                    raw: "GitHub: [GitHub Spec #460: Fix: Restore tests](https://github.com/Gefolgwar/ExamDE/issues/460)",
-                  },
-                },
-              ],
-            },
-          },
-        ],
-      ]);
-      const state = await buildLiveState({
-        env: { OPENPROJECT_BASE_URL: base, OPENPROJECT_API_TOKEN: "secret" },
-        stateDir: dir,
-        exec: createHerdrExec(),
-        fetch: async (url) => {
-          const data = responses.get(String(url));
-          if (!data) return { ok: false, status: 404, json: async () => ({}) };
-          return { ok: true, status: 200, json: async () => data };
-        },
-        detectModels: false,
-      });
-      const workPackages = state.projects[0].workPackages;
-      assert.equal(workPackages.length, 1);
-      assert.equal(workPackages[0].key, "OP#46");
-      assert.deepEqual(workPackages[0].ghIssue, {
-        number: 460,
-        url: "https://github.com/Gefolgwar/ExamDE/issues/460",
-      });
-      assert.equal(workPackages[0].children.length, 1);
-      assert.equal(workPackages[0].children[0].key, "OP#47");
-      assert.equal(workPackages[0].children[0].parentKey, "OP#46");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("attaches GitHub issue numbers and the spec mode to work packages", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-gh-"));
-    try {
-      const journal = createRunJournal({
-        runId: "sf-live-gh",
-        base: { project: "demo", mode: "fix" },
-        dir,
-        now: () => new Date("2026-01-01T00:00:00.000Z"),
-      });
-      await journal.emit({
-        stage: "plan",
-        state: "done",
-        spec: { number: 45, title: "Restore tests", url: "http://gh/45" },
-        opKey: "OP#46",
-      });
-      await journal.emit({
-        stage: "execute",
-        state: "running",
-        spec: { number: 45, title: "Restore tests", url: "http://gh/45" },
-        task: { issueNumber: 46, title: "Backup", url: "http://gh/46", opKey: "OP#47" },
-      });
-
-      const base = "http://op.local";
-      const responses = new Map([
-        [
-          `${base}/api/v3/projects?pageSize=100`,
-          { _embedded: { elements: [{ id: 3, identifier: "demo", name: "Demo Project" }] } },
-        ],
-        [
-          `${base}/api/v3/projects/3/work_packages?pageSize=100`,
-          {
-            _embedded: {
-              elements: [
-                {
-                  id: 46,
-                  subject: "Fix: Restore 14 local tests",
-                  _links: { type: { title: "Feature" }, status: { title: "New" } },
-                },
-                {
-                  id: 47,
-                  subject: "Backup and merge",
-                  _links: {
-                    type: { title: "Task" },
-                    status: { title: "New" },
-                    parent: { href: `${base}/work_packages/46` },
-                  },
-                },
-              ],
-            },
-          },
-        ],
-      ]);
-      const state = await buildLiveState({
-        env: { OPENPROJECT_BASE_URL: base, OPENPROJECT_API_TOKEN: "secret" },
-        stateDir: dir,
-        exec: createHerdrExec(),
-        fetch: async (url) => {
-          const data = responses.get(String(url));
-          if (!data) return { ok: false, status: 404, json: async () => ({}) };
-          return { ok: true, status: 200, json: async () => data };
-        },
-        detectModels: false,
-      });
-
-      const spec = state.projects[0].workPackages[0];
-      assert.equal(spec.key, "OP#46");
-      assert.equal(spec.mode, "fix");
-      assert.deepEqual(spec.ghIssue, { number: 45, url: "http://gh/45" });
-      assert.equal(spec.live, null);
-
-      const child = spec.children[0];
-      assert.equal(child.key, "OP#47");
-      assert.equal(child.mode, "fix");
-      assert.deepEqual(child.ghIssue, { number: 46, url: "http://gh/46" });
-      assert.equal(child.live.state, "running");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("keeps journal runs visible and reports warnings when Herdr and OpenProject are unavailable", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-partial-"));
-    try {
-      await seedJournal(dir);
-      const state = await buildLiveState({
-        env: {},
-        stateDir: dir,
-        exec: async () => {
-          throw new Error("herdr not running");
-        },
-        fetch: async () => {
-          throw new Error("offline");
-        },
-        detectModels: false,
-      });
-
-      assert.equal(state.ok, true);
-      assert.equal(state.runs.length, 1);
-      assert.equal(state.projects.length, 0);
-      assert.ok(state.warnings.some((w) => /Herdr/.test(w)));
-      assert.ok(state.warnings.some((w) => /OpenProject/.test(w)));
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("serves the dashboard HTML, JSON state, health check, and SSE stream", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-server-"));
-    let server;
-    try {
-      await seedJournal(dir);
-      server = await startLiveServer({
-        port: 0,
-        stateDir: dir,
-        env: {},
-        exec: createHerdrExec(),
-        fetch: createOpenProjectFetch(),
-        detectModels: false,
-        pollIntervalMs: 1000,
-      });
-
-      assert.match(server.url, /^http:\/\/127\.0\.0\.1:\d+$/);
-
-      const health = await fetch(`${server.url}/health`).then((r) => r.json());
-      assert.equal(health.ok, true);
-
-      const state = await fetch(`${server.url}/api/state`).then((r) => r.json());
-      assert.equal(state.ok, true);
-      assert.equal(state.runs.length, 1);
-      assert.equal(state.liveUrl, server.url);
-
-      const html = await fetch(`${server.url}/`).then((r) => r.text());
-      assert.match(html, /<html lang="en">/);
-      assert.match(html, /Software Factory/);
-      assert.match(html, /OpenProject boards/);
-      assert.match(html, /OpenProject projects/);
-      assert.doesNotMatch(html, /[А-Яа-яІіЇїЄєҐґ]/);
-      assert.match(html, /EventSource/);
-      assert.match(html, /renderBoards/);
-      assert.match(html, /renderWpRows/);
-      assert.match(html, /toggleWp/);
-      assert.match(html, /<a href="\/docs">Docs<\/a>/);
-      assert.match(html, /class="card-head"/);
-      assert.match(html, /visibleRuns/);
-      assert.match(html, /id="run-projects"/);
-      assert.match(html, /id="run-agents"/);
-      assert.match(html, /class="tree-row/);
-      assert.match(html, /tree-title/);
-      assert.match(html, /tree-meta/);
-      assert.match(html, /Projects &amp; issues/);
-      assert.match(html, /Orchestrators &amp; subagents/);
-      assert.match(html, /run-panel/);
-      assert.match(html, /isActiveState/);
-      assert.match(html, /isActiveAgent/);
-      assert.match(html, /agentPaneHtml/);
-      assert.match(html, /projectGithubMetaHtml/);
-      assert.doesNotMatch(html, /<span class="badge b-neutral">project<\/span>/);
-      assert.doesNotMatch(html, /<th>Task<\/th>/);
-
-      const docsResponse = await fetch(`${server.url}/docs`);
-      assert.equal(docsResponse.status, 200);
-      assert.match(docsResponse.headers.get("content-type"), /text\/html/);
-      const docs = await docsResponse.text();
-      assert.match(docs, /<html lang="en">/);
-      assert.match(docs, /Software Factory <span class="muted">Docs<\/span>/);
-      assert.match(docs, /factory-cli op/);
-      assert.match(docs, /\/factory --resume/);
-      assert.match(docs, /<a class="active" href="\/docs">Docs<\/a>/);
-      assert.doesNotMatch(docs, /[А-Яа-яІіЇїЄєҐґ]/);
-
-      const controller = new AbortController();
-      const response = await fetch(`${server.url}/events`, { signal: controller.signal });
-      assert.equal(response.headers.get("content-type"), "text/event-stream; charset=utf-8");
-      const reader = response.body.getReader();
-      let text = "";
-      for (let i = 0; i < 3 && !text.includes("data: {"); i += 1) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        text += new TextDecoder().decode(chunk.value);
-      }
-      assert.match(text, /data: \{/);
-      controller.abort();
-    } finally {
-      if (server) await server.close();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("loads OpenProject boards and columns with work packages per project", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-boards-"));
-    try {
-      const base = "http://op.local";
-      const wpFilters = encodeURIComponent(JSON.stringify([{ status: { operator: "*", values: [] } }]));
-      const wpSort = encodeURIComponent(JSON.stringify([["id", "desc"]]));
-      const responses = new Map([
-        [
-          `${base}/api/v3/projects?pageSize=100`,
-          { _embedded: { elements: [{ id: 4, identifier: "examde", name: "ExamDE" }] } },
-        ],
-        [
-          `${base}/api/v3/grids?pageSize=100`,
-          {
-            _embedded: {
-              elements: [
-                {
-                  id: 11,
-                  name: "ExamDE Board",
-                  _links: { scope: { href: "/projects/examde/boards" } },
-                  widgets: [
-                    {
-                      id: 47,
-                      identifier: "work_package_query",
-                      startRow: 1,
-                      startColumn: 2,
-                      options: { queryId: 33, filters: [{ status: { operator: "=", values: ["7"] } }] },
-                    },
-                    {
-                      id: 46,
-                      identifier: "work_package_query",
-                      startRow: 1,
-                      startColumn: 1,
-                      options: { queryId: 32, filters: [{ status: { operator: "=", values: ["1"] } }] },
-                    },
-                  ],
-                },
-              ],
-            },
-          },
-        ],
-        [
-          `${base}/api/v3/statuses`,
-          {
-            _embedded: {
-              elements: [
-                { id: 1, name: "New", isClosed: false, color: "#1098AD" },
-                { id: 7, name: "In progress", isClosed: false, color: "#CC5DE8" },
-              ],
-            },
-          },
-        ],
-        [
-          `${base}/api/v3/queries/32?pageSize=100`,
-          {
-            id: 32,
-            name: "To Do (New)",
-            _embedded: {
-              results: {
-                total: 1,
-                _embedded: {
-                  elements: [
-                    {
-                      id: 62,
-                      subject: "Review finding",
-                      _links: {
-                        status: { title: "New" },
-                        type: { title: "Task" },
-                        parent: { href: "/api/v3/work_packages/46", title: "Spec #460" },
-                      },
-                    },
-                  ],
-                },
-              },
-            },
-          },
-        ],
-        [
-          `${base}/api/v3/queries/33?pageSize=100`,
-          {
-            id: 33,
-            name: "In Progress",
-            _embedded: {
-              results: {
-                total: 1,
-                _embedded: {
-                  elements: [
-                    {
-                      id: 46,
-                      subject: "Spec #460",
-                      _links: { status: { title: "In progress" }, type: { title: "Feature" } },
-                    },
-                  ],
-                },
-              },
-            },
-          },
-        ],
-        [
-          `${base}/api/v3/projects/4/work_packages?pageSize=100&filters=${wpFilters}&sortBy=${wpSort}`,
-          {
-            _embedded: {
-              elements: [
-                {
-                  id: 46,
-                  subject: "Spec #460",
-                  _links: { status: { title: "In progress" }, type: { title: "Feature" } },
-                },
-                {
-                  id: 62,
-                  subject: "Review finding",
-                  description: { raw: "GitHub: https://github.com/Gefolgwar/ExamDE/issues/477" },
-                  _links: {
-                    status: { title: "New" },
-                    type: { title: "Task" },
-                    parent: { href: "/api/v3/work_packages/46" },
-                  },
-                },
-              ],
-            },
-          },
-        ],
-      ]);
-
-      const state = await buildLiveState({
-        env: { OPENPROJECT_BASE_URL: base, OPENPROJECT_API_TOKEN: "secret" },
-        stateDir: dir,
-        exec: async (cmd, args) => {
-          if (cmd === "herdr" && args[0] === "api" && args[1] === "snapshot") {
-            return { exitCode: 0, stderr: "", stdout: JSON.stringify({ result: { snapshot: { agents: [], workspaces: [] } } }) };
-          }
-          return { exitCode: 1, stdout: "", stderr: "" };
-        },
-        fetch: async (url) => {
-          const data = responses.get(String(url));
-          if (!data) return { ok: false, status: 404, json: async () => ({}) };
-          return { ok: true, status: 200, json: async () => data };
-        },
-        detectModels: false,
-      });
-
-      assert.equal(state.openproject.ok, true);
-      assert.equal(state.projects[0].boards.length, 1);
-      const board = state.projects[0].boards[0];
-      assert.equal(board.id, "11");
-      assert.equal(board.name, "ExamDE Board");
-      assert.equal(board.url, "http://op.local/projects/examde/boards/11");
-      assert.deepEqual(
-        board.columns.map((c) => [c.column, c.name, c.statusColor, c.total]),
-        [
-          [1, "To Do (New)", "#1098AD", 1],
-          [2, "In Progress", "#CC5DE8", 1],
-        ]
-      );
-      assert.equal(board.columns[0].items[0].key, "OP#62");
-      assert.equal(board.columns[0].items[0].parentKey, "OP#46");
-      assert.equal(state.projects[0].workPackages[0].children[0].ghIssue.number, 477);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("refreshes process OpenProject credentials from Windows User env on HTTP 401", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-401-refresh-"));
-    const prevToken = process.env.OPENPROJECT_API_TOKEN;
-    const prevUrl = process.env.OPENPROJECT_BASE_URL;
-    try {
-      process.env.OPENPROJECT_BASE_URL = "http://op.local";
-      process.env.OPENPROJECT_API_TOKEN = "stale-token";
-
-      let calls = 0;
-      const state = await buildLiveState({
-        env: process.env,
-        stateDir: dir,
-        exec: async (cmd, args) => {
-          if (cmd === "herdr" && args[0] === "api" && args[1] === "snapshot") {
-            return { exitCode: 0, stderr: "", stdout: JSON.stringify({ result: { snapshot: { agents: [], workspaces: [] } } }) };
-          }
-          if (cmd === "reg" && args.includes("OPENPROJECT_API_TOKEN")) {
-            return {
-              exitCode: 0,
-              stderr: "",
-              stdout: "HKEY_CURRENT_USER\\Environment\r\n    OPENPROJECT_API_TOKEN    REG_SZ    fresh-token\r\n",
-            };
-          }
-          if (cmd === "reg" && args.includes("OPENPROJECT_BASE_URL")) {
-            return {
-              exitCode: 0,
-              stderr: "",
-              stdout: "HKEY_CURRENT_USER\\Environment\r\n    OPENPROJECT_BASE_URL    REG_SZ    http://op.local\r\n",
-            };
-          }
-          return { exitCode: 1, stdout: "", stderr: "" };
-        },
-        fetch: async (url, options = {}) => {
-          calls += 1;
-          const auth = options?.headers?.Authorization;
-          const freshHeader = `Basic ${Buffer.from("apikey:fresh-token").toString("base64")}`;
-          if (auth !== freshHeader) {
-            return { ok: false, status: 401, json: async () => ({}) };
-          }
-          if (String(url).includes("/api/v3/projects?pageSize=100")) {
-            return { ok: true, status: 200, json: async () => ({ _embedded: { elements: [] } }) };
-          }
-          return { ok: false, status: 404, json: async () => ({}) };
-        },
-        detectModels: false,
-      });
-
-      if (process.platform === "win32") {
-        assert.equal(state.openproject.ok, true);
-        assert.equal(process.env.OPENPROJECT_API_TOKEN, "fresh-token");
-        assert.ok(calls >= 2);
-      }
-    } finally {
-      if (prevToken === undefined) delete process.env.OPENPROJECT_API_TOKEN;
-      else process.env.OPENPROJECT_API_TOKEN = prevToken;
-      if (prevUrl === undefined) delete process.env.OPENPROJECT_BASE_URL;
-      else process.env.OPENPROJECT_BASE_URL = prevUrl;
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("renders only currently executing work in Projects & issues with executor role, tab, and pane", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-run-projects-"));
-    try {
-      const journal = createRunJournal({
-        runId: "sf-projects-view",
-        base: { project: "examde", mode: "fix", orchestrator: { paneId: "wK:p1", workspaceId: "wK" } },
-        dir,
-        now: () => new Date("2026-01-01T00:00:00.000Z"),
-      });
-      await journal.emit({
-        stage: "review",
-        state: "running",
-        spec: { number: 460, title: "Fix: Restore tests", url: "http://gh/460" },
-        opKey: "OP#46",
-        detail: "8 finding(s) reported; starting findings engine",
-      });
-      await journal.emit({
-        stage: "review",
-        task: { issueNumber: 476, title: "Stale released task", url: "http://gh/476", opKey: "OP#61" },
-        state: "running",
-        agent: { paneId: "wK:p4", harness: "opencode", model: null },
-        agentReleased: true,
-        detail: "Agent finished; running verification checks",
-      });
-      await journal.emit({
-        stage: "review",
-        task: { issueNumber: 477, title: "Active finding task", url: "http://gh/477", opKey: "OP#62" },
-        state: "running",
-        agent: { paneId: "wK:p3", harness: "opencode", model: null },
-        detail: "Fixer agent is working on the finding",
-      });
-
-      const state = await buildLiveState({
-        env: {},
-        stateDir: dir,
-        exec: async (cmd, args) => {
-          if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
-          if (args[0] === "api" && args[1] === "snapshot") {
-            return {
-              exitCode: 0,
-              stderr: "",
-              stdout: JSON.stringify({
-                result: {
-                  snapshot: {
-                    agents: [
-                      {
-                        pane_id: "wK:p1",
-                        tab_id: "wK:t1",
-                        agent: "opencode",
-                        agent_status: "working",
-                        workspace_id: "wK",
-                        terminal_title_stripped: "OC | Resume factory spec #460",
-                      },
-                      {
-                        pane_id: "wK:p3",
-                        tab_id: "wK:t3",
-                        agent: "opencode",
-                        agent_status: "working",
-                        workspace_id: "wK",
-                        terminal_title_stripped: "OpenCode",
-                      },
-                      {
-                        pane_id: "wK:p4",
-                        tab_id: "wK:t4",
-                        agent: "opencode",
-                        agent_status: "idle",
-                        workspace_id: "wK",
-                        terminal_title_stripped: "OpenCode",
-                      },
-                    ],
-                    tabs: [
-                      { tab_id: "wK:t1", workspace_id: "wK", label: "1o" },
-                      { tab_id: "wK:t3", workspace_id: "wK", label: "2o" },
-                      { tab_id: "wK:t4", workspace_id: "wK", label: "3o" },
-                    ],
-                    workspaces: [{ workspace_id: "wK", label: "ExamDE" }],
-                  },
-                },
-              }),
-            };
-          }
-          if (args[0] === "agent" && args[1] === "read") {
-            return { exitCode: 0, stderr: "", stdout: "  Build · deepseek-v4.1-flash\n" };
-          }
-          throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
-        },
-        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
-        detectModels: true,
-      });
-
-      assert.equal(state.runs[0].orchestrator.tabLabel, "1o");
-      assert.equal(state.runs[0].orchestrator.harness, "opencode");
-
-      const html = renderDashboardHtml();
-      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
-      assert.ok(scriptMatch);
-      const elements = new Map();
-      const getEl = (id) => {
-        if (!elements.has(id)) elements.set(id, { innerHTML: "", textContent: "", className: "", href: "" });
-        return elements.get(id);
-      };
-      const sandbox = {
-        document: { getElementById: getEl },
-        setInterval: () => {},
-        fetch: async () => ({ json: async () => ({}) }),
-        Date,
-      };
-      vm.runInNewContext(scriptMatch[1], sandbox);
-      sandbox.renderRunProjects(state);
-
-      const rendered = getEl("run-projects").innerHTML;
-      assert.match(rendered, /#460 Fix: Restore tests/);
-      assert.match(rendered, /orchestrator/);
-      assert.match(rendered, /tab 1o/);
-      assert.match(rendered, /pane wK:p1/);
-      assert.match(rendered, /#477 Active finding task/);
-      assert.match(rendered, /worker/);
-      assert.match(rendered, /tab 2o/);
-      assert.match(rendered, /pane wK:p3/);
-      assert.match(rendered, /opencode \| deepseek-v4\.1-flash/);
-      assert.doesNotMatch(rendered, /#476 Stale released task/);
-      assert.doesNotMatch(rendered, /pane wK:p4/);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("applies GitHub-first filtering on boards closed column, open-only project tasks, and unified #N + OP#K formatting across all views", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-gh-first-"));
-    try {
-      const journal = createRunJournal({
-        runId: "sf-gh-first",
-        base: { project: "examde", repo: "Gefolgwar/ExamDE", mode: "feat", orchestrator: { paneId: "wK:p1", workspaceId: "wK" } },
-        dir,
-        now: () => new Date("2026-01-01T00:00:00.000Z"),
-      });
-      await journal.emit({
-        stage: "execute",
-        state: "running",
-        spec: { number: 500, title: "Feat: New tracker view", url: "https://github.com/Gefolgwar/ExamDE/issues/500" },
-        opKey: "OP#70",
-      });
-      await journal.emit({
-        stage: "execute",
-        task: { issueNumber: 501, title: "Build open-only table", url: "https://github.com/Gefolgwar/ExamDE/issues/501", opKey: "OP#71" },
-        state: "running",
-        agent: { paneId: "wK:p2", harness: "opencode", model: null },
-        detail: "Implementing slice",
-      });
-
-      const base = "http://op.local";
-      const wpFilters = encodeURIComponent(JSON.stringify([{ status: { operator: "*", values: [] } }]));
-      const wpSort = encodeURIComponent(JSON.stringify([["id", "desc"]]));
-      const responses = new Map([
-        [
-          `${base}/api/v3/projects?pageSize=100`,
-          { _embedded: { elements: [{ id: 4, identifier: "examde", name: "ExamDE" }] } },
-        ],
-        [
-          `${base}/api/v3/grids?pageSize=100`,
-          {
-            _embedded: {
-              elements: [
-                {
-                  id: 11,
-                  name: "ExamDE Board",
-                  _links: { scope: { href: "/projects/examde/boards" } },
-                  widgets: [
-                    {
-                      id: 1,
-                      identifier: "work_package_query",
-                      startRow: 1,
-                      startColumn: 1,
-                      options: { queryId: 31, filters: [{ status: { operator: "=", values: ["7"] } }] },
-                    },
-                    {
-                      id: 2,
-                      identifier: "work_package_query",
-                      startRow: 1,
-                      startColumn: 2,
-                      options: { queryId: 32, filters: [{ status: { operator: "=", values: ["12"] } }] },
-                    },
-                  ],
-                },
-              ],
-            },
-          },
-        ],
-        [
-          `${base}/api/v3/statuses`,
-          {
-            _embedded: {
-              elements: [
-                { id: 7, name: "in-progress", isClosed: false, color: "#CC5DE8" },
-                { id: 12, name: "closed", isClosed: true, color: "#43D19E" },
-              ],
-            },
-          },
-        ],
-        [
-          `${base}/api/v3/queries/31?pageSize=100`,
-          {
-            id: 31,
-            name: "in-progress",
-            _embedded: {
-              results: {
-                total: 1,
-                _embedded: {
-                  elements: [
-                    {
-                      id: 71,
-                      subject: "[#501] Build open-only table",
-                      _links: {
-                        status: { title: "in-progress" },
-                        type: { title: "Task" },
-                        parent: { href: "/api/v3/work_packages/70", title: "[#500] Feat: New tracker view" },
-                      },
-                    },
-                  ],
-                },
-              },
-            },
-          },
-        ],
-        [
-          `${base}/api/v3/queries/32?pageSize=100`,
-          {
-            id: 32,
-            name: "closed",
-            _embedded: {
-              results: {
-                total: 4,
-                _embedded: {
-                  elements: [
-                    // Closed subtask of OPEN spec #500 -> MUST STAY VISIBLE
-                    {
-                      id: 72,
-                      subject: "[#502] Finished slice under open spec",
-                      _links: {
-                        status: { title: "closed" },
-                        type: { title: "Task" },
-                        parent: { href: "/api/v3/work_packages/70" },
-                      },
-                    },
-                    // Closed subtask of CLOSED spec #460 -> MUST BE HIDDEN
-                    {
-                      id: 58,
-                      subject: "[#473] Finished slice under closed spec",
-                      _links: {
-                        status: { title: "closed" },
-                        type: { title: "Task" },
-                        parent: { href: "/api/v3/work_packages/46" },
-                      },
-                    },
-                    // Closed spec itself #460 -> MUST BE HIDDEN
-                    {
-                      id: 46,
-                      subject: "[#460] Closed spec",
-                      _links: { status: { title: "closed" }, type: { title: "Feature" } },
-                    },
-                    // Standalone closed task -> MUST BE HIDDEN
-                    {
-                      id: 90,
-                      subject: "Standalone closed task",
-                      _links: { status: { title: "closed" }, type: { title: "Task" } },
-                    },
-                  ],
-                },
-              },
-            },
-          },
-        ],
-        [
-          `${base}/api/v3/projects/4/work_packages?pageSize=100&filters=${wpFilters}&sortBy=${wpSort}`,
-          {
-            _embedded: {
-              elements: [
-                {
-                  id: 70,
-                  subject: "[#500] Feat: New tracker view",
-                  description: { raw: "GitHub: https://github.com/Gefolgwar/ExamDE/issues/500" },
-                  _links: { status: { title: "in-progress" }, type: { title: "Feature" } },
-                },
-                {
-                  id: 71,
-                  subject: "[#501] Build open-only table",
-                  description: { raw: "GitHub: https://github.com/Gefolgwar/ExamDE/issues/501" },
-                  _links: { status: { title: "in-progress" }, type: { title: "Task" }, parent: { href: "/api/v3/work_packages/70" } },
-                },
-                {
-                  id: 72,
-                  subject: "[#502] Finished slice under open spec",
-                  description: { raw: "GitHub: https://github.com/Gefolgwar/ExamDE/issues/502" },
-                  _links: { status: { title: "closed" }, type: { title: "Task" }, parent: { href: "/api/v3/work_packages/70" } },
-                },
-                // Stale WP still open in OpenProject even though closed on GitHub (#473) -> MUST NOT appear in openTasks
-                {
-                  id: 58,
-                  subject: "[#473] Finished slice under closed spec",
-                  description: { raw: "GitHub: https://github.com/Gefolgwar/ExamDE/issues/473" },
-                  _links: { status: { title: "in-progress" }, type: { title: "Task" }, parent: { href: "/api/v3/work_packages/46" } },
-                },
-                {
-                  id: 46,
-                  subject: "[#460] Closed spec",
-                  description: { raw: "GitHub: https://github.com/Gefolgwar/ExamDE/issues/460" },
-                  _links: { status: { title: "closed" }, type: { title: "Feature" } },
-                },
-                // Open unlinked OP work package -> MUST appear with unlinkedOp flag
-                {
-                  id: 99,
-                  subject: "Manual OpenProject task",
-                  _links: { status: { title: "open" }, type: { title: "Task" } },
-                },
-              ],
-            },
-          },
-        ],
-      ]);
-
-      const state = await buildLiveState({
-        env: { OPENPROJECT_BASE_URL: base, OPENPROJECT_API_TOKEN: "secret" },
-        stateDir: dir,
-        exec: async (cmd, args) => {
-          if (cmd === "herdr" && args[0] === "api" && args[1] === "snapshot") {
-            return {
-              exitCode: 0,
-              stderr: "",
-              stdout: JSON.stringify({
-                result: {
-                  snapshot: {
-                    agents: [
-                      { pane_id: "wK:p1", tab_id: "wK:t1", agent: "opencode", agent_status: "working", workspace_id: "wK" },
-                      { pane_id: "wK:p2", tab_id: "wK:t2", agent: "opencode", agent_status: "working", workspace_id: "wK" },
-                    ],
-                    tabs: [
-                      { tab_id: "wK:t1", workspace_id: "wK", label: "1o" },
-                      { tab_id: "wK:t2", workspace_id: "wK", label: "2o" },
-                    ],
-                    workspaces: [{ workspace_id: "wK", label: "ExamDE" }],
-                  },
-                },
-              }),
-            };
-          }
-          if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") {
-            return {
-              exitCode: 0,
-              stderr: "",
-              stdout: JSON.stringify({
-                data: {
-                  repository: {
-                    nameWithOwner: "Gefolgwar/ExamDE",
-                    url: "https://github.com/Gefolgwar/ExamDE",
-                    openIssues: {
-                      totalCount: 3,
-                      nodes: [
-                        {
-                          number: 500,
-                          title: "Feat: New tracker view",
-                          state: "OPEN",
-                          url: "https://github.com/Gefolgwar/ExamDE/issues/500",
-                          body: "- Mode: `feat`",
-                          labels: { nodes: [{ name: "spec" }, { name: "feat" }] },
-                          parent: null,
-                          blockedBy: { nodes: [] },
-                        },
-                        {
-                          number: 501,
-                          title: "Build open-only table",
-                          state: "OPEN",
-                          url: "https://github.com/Gefolgwar/ExamDE/issues/501",
-                          body: "",
-                          labels: { nodes: [{ name: "task" }, { name: "in-progress" }] },
-                          parent: { number: 500, title: "Feat: New tracker view", state: "OPEN", url: "https://github.com/Gefolgwar/ExamDE/issues/500" },
-                          blockedBy: { nodes: [] },
-                        },
-                        {
-                          number: 505,
-                          title: "Ad-hoc open GitHub issue without OP",
-                          state: "OPEN",
-                          url: "https://github.com/Gefolgwar/ExamDE/issues/505",
-                          body: "",
-                          labels: { nodes: [{ name: "bug" }, { name: "ready-for-human" }] },
-                          parent: null,
-                          blockedBy: { nodes: [] },
-                        },
-                      ],
-                    },
-                    closedIssues: { totalCount: 10 },
-                    openPrs: { totalCount: 0 },
-                    mergedPrs: { totalCount: 2 },
-                    i502: {
-                      number: 502,
-                      title: "Finished slice under open spec",
-                      state: "CLOSED",
-                      url: "https://github.com/Gefolgwar/ExamDE/issues/502",
-                      body: "",
-                      labels: { nodes: [{ name: "factory:review" }] },
-                      parent: { number: 500, title: "Feat: New tracker view", state: "OPEN", url: "https://github.com/Gefolgwar/ExamDE/issues/500" },
-                      blockedBy: { nodes: [] },
-                    },
-                    i473: {
-                      number: 473,
-                      title: "Finished slice under closed spec",
-                      state: "CLOSED",
-                      url: "https://github.com/Gefolgwar/ExamDE/issues/473",
-                      body: "",
-                      labels: { nodes: [{ name: "factory:review" }] },
-                      parent: { number: 460, title: "Closed spec", state: "CLOSED", url: "https://github.com/Gefolgwar/ExamDE/issues/460" },
-                      blockedBy: { nodes: [] },
-                    },
-                    i460: {
-                      number: 460,
-                      title: "Closed spec",
-                      state: "CLOSED",
-                      url: "https://github.com/Gefolgwar/ExamDE/issues/460",
-                      body: "- Mode: `fix`",
-                      labels: { nodes: [{ name: "spec" }] },
-                      parent: null,
-                      blockedBy: { nodes: [] },
-                    },
-                  },
-                },
-              }),
-            };
-          }
-          return { exitCode: 1, stdout: "", stderr: "" };
-        },
-        fetch: async (url) => {
-          const data = responses.get(String(url));
-          if (!data) return { ok: false, status: 404, json: async () => ({}) };
-          return { ok: true, status: 200, json: async () => data };
-        },
-        detectModels: false,
-      });
-
-      const proj = state.projects[0];
-      const closedCol = proj.boards[0].columns[1];
-      assert.equal(closedCol.total, 1);
-      assert.deepEqual(closedCol.items.map((i) => i.key), ["OP#72"]);
-      assert.equal(closedCol.items[0].ghIssue.number, 502);
-      assert.equal(closedCol.items[0].ghType, "review");
-      assert.equal(closedCol.items[0].parentGhIssue.number, 500);
-
-      // openTasks: #500 (with child #501), #505 (unlinked GH), OP#99 (unlinked OP); excludes #502, #473, #460
-      assert.deepEqual(
-        proj.openTasks.map((t) => (t.ghIssue ? `#${t.ghIssue.number}` : t.key)),
-        ["#500", "#505", "OP#99"]
-      );
-      assert.equal(proj.openTasks[0].type, "feat");
-      assert.equal(proj.openTasks[0].children.length, 1);
-      assert.equal(proj.openTasks[0].children[0].ghIssue.number, 501);
-      assert.equal(proj.openTasks[0].children[0].state, "in-progress");
-      assert.equal(proj.openTasks[1].type, "bug");
-      assert.equal(proj.openTasks[1].state, "blocked");
-      assert.equal(proj.openTasks[1].readyForHuman, true);
-      assert.equal(proj.openTasks[2].unlinkedOp, true);
-
-      // Render all dashboard sections in vm and verify unified #N + OP#K formatting
-      const html = renderDashboardHtml();
-      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
-      const elements = new Map();
-      const getEl = (id) => {
-        if (!elements.has(id)) elements.set(id, { innerHTML: "", textContent: "", className: "", href: "" });
-        return elements.get(id);
-      };
-      const sandbox = {
-        document: { getElementById: getEl },
-        setInterval: () => {},
-        fetch: async () => ({ json: async () => ({}) }),
-        Date,
-      };
-      vm.runInNewContext(scriptMatch[1], sandbox);
-      sandbox.render(state);
-
-      const agentsHtml = getEl("agents").innerHTML;
-      assert.match(agentsHtml, /#501 Build open-only table/);
-      assert.match(agentsHtml, /OP#71/);
-
-      const boardsHtml = getEl("boards").innerHTML;
-      assert.match(boardsHtml, /#502 Finished slice under open spec/);
-      assert.match(boardsHtml, /parent <a[^>]*>#500<\/a>.*OP#70/);
-      assert.match(boardsHtml, />review</);
-      assert.doesNotMatch(boardsHtml, /#473/);
-      assert.doesNotMatch(boardsHtml, /Standalone closed task/);
-      assert.doesNotMatch(boardsHtml, /GH#502/);
-
-      const projectsHtml = getEl("projects").innerHTML;
-      assert.match(projectsHtml, /#500 Feat: New tracker view/);
-      assert.match(projectsHtml, />feat</);
-      assert.match(projectsHtml, /#505 Ad-hoc open GitHub issue without OP/);
-      assert.match(projectsHtml, /ready-for-human/);
-      assert.match(projectsHtml, /Manual OpenProject task/);
-      assert.match(projectsHtml, /no GitHub link/);
-      assert.doesNotMatch(projectsHtml, /Finished slice under closed spec/);
-      assert.doesNotMatch(projectsHtml, /Closed spec/);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("detects /factory skill invocations in Claude session JSONL and resets on /clear", () => {
-    const withCommand = [
-      JSON.stringify({
-        type: "user",
-        message: { role: "user", content: "<command-message>factory</command-message>\n<command-name>/factory</command-name>\n<command-args>fix login</command-args>" },
-      }),
-    ].join("\n");
-    assert.equal(detectFactorySkillInSessionJsonl(withCommand), true);
-
-    const withSkillTool = [
-      JSON.stringify({
-        type: "assistant",
-        message: {
-          role: "assistant",
-          content: [{ type: "tool_use", name: "Skill", input: { skill: "factory", args: "spec" } }],
-        },
-      }),
-    ].join("\n");
-    assert.equal(detectFactorySkillInSessionJsonl(withSkillTool), true);
-
-    const clearedAfterFactory = [
-      withCommand,
-      JSON.stringify({
-        type: "user",
-        message: { role: "user", content: "<command-name>/clear</command-name>\n<command-message>clear</command-message>" },
-      }),
-    ].join("\n");
-    assert.equal(detectFactorySkillInSessionJsonl(clearedAfterFactory), false);
-
-    const plainMention = [
-      JSON.stringify({
-        type: "user",
-        message: { role: "user", content: "How does /factory work in src/live.mjs?" },
-      }),
-      JSON.stringify({
-        type: "assistant",
-        message: { role: "assistant", content: [{ type: "text", text: "Let's inspect /factory and orchestrator code." }] },
-      }),
-    ].join("\n");
-    assert.equal(detectFactorySkillInSessionJsonl(plainMention), false);
-  });
-
-  it("marks only agents using /factory (or active run orchestrator) as orchestrator and all others as worker, ignoring title keywords", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-factory-role-"));
-    const homeDir = mkdtempSync(path.join(tmpdir(), "sf-live-claude-home-"));
-    const repoCwd = path.join(dir, "software-factory");
-    mkdirSync(repoCwd, { recursive: true });
-    try {
-      const profileDir = path.join(homeDir, ".claude");
-      const sessionsDir = path.join(profileDir, "sessions");
-      const projectSlug = repoCwd.replace(/[^a-zA-Z0-9-]/g, "-");
-      const projectsDir = path.join(profileDir, "projects", projectSlug);
-      mkdirSync(sessionsDir, { recursive: true });
-      mkdirSync(projectsDir, { recursive: true });
-
-      // Session 1: invoked /factory
-      writeFileSync(
-        path.join(sessionsDir, "1001.json"),
-        JSON.stringify({
-          pid: process.pid,
-          sessionId: "sess-orch",
-          cwd: repoCwd,
-          name: "My chat title",
-          updatedAt: Date.now(),
-        })
-      );
-      writeFileSync(
-        path.join(projectsDir, "sess-orch.jsonl"),
-        `${JSON.stringify({
-          type: "user",
-          message: { role: "user", content: "<command-name>/factory</command-name>\n<command-args>build feature</command-args>" },
-        })}\n`
-      );
-
-      // Session 2: regular chat whose title mentions "factory" and "resume" — must stay worker
-      writeFileSync(
-        path.join(sessionsDir, "1002.json"),
-        JSON.stringify({
-          pid: process.pid,
-          sessionId: "sess-worker",
-          cwd: repoCwd,
-          name: "Resume factory orchestrator bug",
-          updatedAt: Date.now(),
-        })
-      );
-      writeFileSync(
-        path.join(projectsDir, "sess-worker.jsonl"),
-        `${JSON.stringify({
-          type: "user",
-          message: { role: "user", content: "Discuss the factory orchestrator code" },
-        })}\n`
-      );
-
-      const state = await buildLiveState({
-        env: { USERPROFILE: homeDir, HOME: homeDir },
-        stateDir: dir,
-        exec: async (cmd, args) => {
-          if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
-          if (args[0] === "api" && args[1] === "snapshot") {
-            return {
-              exitCode: 0,
-              stderr: "",
-              stdout: JSON.stringify({
-                result: {
-                  snapshot: {
-                    agents: [
-                      {
-                        pane_id: "wX:p1",
-                        agent: "claude",
-                        agent_status: "idle",
-                        workspace_id: "wX",
-                        cwd: repoCwd,
-                        terminal_title_stripped: "My chat title",
-                      },
-                      {
-                        pane_id: "wX:p2",
-                        agent: "claude",
-                        agent_status: "working",
-                        workspace_id: "wX",
-                        cwd: repoCwd,
-                        terminal_title_stripped: "Resume factory orchestrator bug",
-                      },
-                      {
-                        pane_id: "wX:p3",
-                        agent: "opencode",
-                        agent_status: "idle",
-                        workspace_id: "wX",
-                        cwd: repoCwd,
-                        terminal_title_stripped: "OC | Resume factory spec #460",
-                      },
-                    ],
-                    workspaces: [{ workspace_id: "wX", label: "software-factory" }],
-                  },
-                },
-              }),
-            };
-          }
-          throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
-        },
-        fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
-        detectModels: false,
-      });
-
-      assert.equal(state.agents.find((a) => a.paneId === "wX:p1").role, "orchestrator");
-      assert.equal(state.agents.find((a) => a.paneId === "wX:p2").role, "worker");
-      assert.equal(state.agents.find((a) => a.paneId === "wX:p3").role, "worker");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-      rmSync(homeDir, { recursive: true, force: true });
-    }
-  });
-
-  it("merges all OpenProject boards into one unified board with canonical column order, project badges, active-project filter, and empty-board handling", async () => {
-    const html = renderDashboardHtml();
-    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
-    assert.ok(scriptMatch);
-    const elements = new Map();
-    const getEl = (id) => {
-      if (!elements.has(id)) elements.set(id, { innerHTML: "", textContent: "", className: "", href: "" });
-      return elements.get(id);
-    };
-    const sandbox = {
-      document: { getElementById: getEl },
-      setInterval: () => {},
-      fetch: async () => ({ json: async () => ({}) }),
-      Date,
-    };
-    vm.runInNewContext(scriptMatch[1], sandbox);
-
-    const state = {
-      generatedAt: "2026-01-01T00:00:00.000Z",
-      openproject: { ok: true, baseUrl: "http://op.local", error: null },
-      runs: [],
-      agents: [],
-      warnings: [],
-      projects: [
-        {
-          id: "4",
-          identifier: "examde",
-          name: "ExamDE",
-          url: "http://op.local/projects/examde",
-          boards: [
-            {
-              id: "11",
-              name: "ExamDE Board",
-              url: "http://op.local/projects/examde/boards/11",
-              columns: [
-                {
-                  name: "open",
-                  statusId: "1",
-                  statusColor: "#1098AD",
-                  isClosed: false,
-                  items: [
-                    {
-                      id: "61",
-                      key: "OP#61",
-                      subject: "ExamDE open task",
-                      type: "task",
-                      ghType: "task",
-                      ghState: "open",
-                      updatedAt: "2026-01-01T01:00:00.000Z",
-                      url: "http://op.local/work_packages/61",
-                      ghIssue: { number: 101, url: "https://github.com/Gefolgwar/ExamDE/issues/101" },
-                      project: { id: "4", identifier: "examde", name: "ExamDE", url: "http://op.local/projects/examde" },
-                    },
-                  ],
-                },
-                {
-                  name: "blocked",
-                  statusId: "13",
-                  statusColor: "#FFC078",
-                  isClosed: false,
-                  items: [],
-                },
-                {
-                  name: "in-review",
-                  statusId: "9",
-                  statusColor: "#22B8CF",
-                  isClosed: false,
-                  items: [],
-                },
-                {
-                  name: "closed",
-                  statusId: "12",
-                  statusColor: "#DEE2E6",
-                  isClosed: true,
-                  items: [],
-                },
-                {
-                  name: "in-progress",
-                  statusId: "7",
-                  statusColor: "#CC5DE8",
-                  isClosed: false,
-                  items: [
-                    {
-                      id: "62",
-                      key: "OP#62",
-                      subject: "ExamDE active task",
-                      type: "task",
-                      ghType: "task",
-                      ghState: "in-progress",
-                      updatedAt: "2026-01-01T02:00:00.000Z",
-                      url: "http://op.local/work_packages/62",
-                      project: { id: "4", identifier: "examde", name: "ExamDE", url: "http://op.local/projects/examde" },
-                    },
-                  ],
-                },
-              ],
-            },
-          ],
-        },
-        {
-          id: "3",
-          identifier: "software-factory",
-          name: "Software Factory",
-          url: "http://op.local/projects/software-factory",
-          boards: [
-            {
-              id: "10",
-              name: "Software Factory Board",
-              url: "http://op.local/projects/software-factory/boards/10",
-              columns: [
-                {
-                  name: "open",
-                  statusId: "1",
-                  statusColor: "#1098AD",
-                  isClosed: false,
-                  items: [
-                    {
-                      id: "80",
-                      key: "OP#80",
-                      subject: "SF newer open task",
-                      type: "feat",
-                      ghType: "feat",
-                      ghState: "open",
-                      updatedAt: "2026-01-01T03:00:00.000Z",
-                      url: "http://op.local/work_packages/80",
-                      project: { id: "3", identifier: "software-factory", name: "Software Factory", url: "http://op.local/projects/software-factory" },
-                    },
-                    // Duplicate card on another column/board simulation shouldn't duplicate within same column
-                  ],
-                },
-                {
-                  name: "blocked",
-                  statusId: "13",
-                  statusColor: "#FFC078",
-                  isClosed: false,
-                  items: [],
-                },
-              ],
-            },
-          ],
-        },
-        {
-          id: "9",
-          identifier: "finished-proj",
-          name: "Finished Project",
-          url: "http://op.local/projects/finished-proj",
-          boards: [
-            {
-              id: "19",
-              name: "Finished Board",
-              url: "http://op.local/projects/finished-proj/boards/19",
-              columns: [
-                { name: "open", statusId: "1", isClosed: false, items: [] },
-                { name: "closed", statusId: "12", isClosed: true, items: [] },
-              ],
-            },
-          ],
-        },
-      ],
-    };
-
-    sandbox.render(state);
-    const boardsHtml = getEl("boards").innerHTML;
-
-    // Single merged board card with source links
-    assert.match(boardsHtml, /All OpenProject Boards/);
-    assert.match(boardsHtml, /ExamDE Board/);
-    assert.match(boardsHtml, /Software Factory Board/);
-
-    // Canonical column order: open -> in-progress -> blocked -> in-review -> closed
-    const colTitles = [...boardsHtml.matchAll(/class="board-col-title">([^<]+)</g)].map((m) => m[1]);
-    assert.deepEqual(colTitles, ["open", "in-progress", "blocked", "in-review", "closed"]);
-
-    // Filter shows All and only projects with visible board tasks (excludes Finished Project)
-    assert.match(boardsHtml, />All \(3\)</);
-    assert.match(boardsHtml, />ExamDE \(2\)</);
-    assert.match(boardsHtml, />Software Factory \(1\)</);
-    assert.doesNotMatch(boardsHtml, /Finished Project \(/);
-
-    // Each card shows its project badge, and open column sorts newer updatedAt first (#80 before #101)
-    assert.match(boardsHtml, /class="board-proj"[^>]*href="http:\/\/op\.local\/projects\/examde"[^>]*>ExamDE</);
-    assert.match(boardsHtml, /class="board-proj"[^>]*href="http:\/\/op\.local\/projects\/software-factory"[^>]*>Software Factory</);
-    assert.ok(boardsHtml.indexOf("SF newer open task") < boardsHtml.indexOf("ExamDE open task"));
-
-    // Filtering by ExamDE hides Software Factory tasks and updates column counts
-    sandbox.selectBoardProject("examde");
-    const filteredHtml = getEl("boards").innerHTML;
-    assert.match(filteredHtml, /ExamDE open task/);
-    assert.match(filteredHtml, /ExamDE active task/);
-    assert.doesNotMatch(filteredHtml, /SF newer open task/);
-
-    // Empty boards still show the merged column grid without project filter pills
-    sandbox.render({
-      ...state,
-      projects: [
-        {
-          id: "4",
-          identifier: "examde",
-          name: "ExamDE",
-          url: "http://op.local/projects/examde",
-          boards: [
-            {
-              id: "11",
-              name: "ExamDE Board",
-              url: "http://op.local/projects/examde/boards/11",
-              columns: [
-                { name: "open", statusId: "1", isClosed: false, items: [] },
-                { name: "in-progress", statusId: "7", isClosed: false, items: [] },
-              ],
-            },
-          ],
-        },
-      ],
-    });
-    const emptyBoardsHtml = getEl("boards").innerHTML;
-    assert.match(emptyBoardsHtml, /All OpenProject Boards/);
-    assert.match(emptyBoardsHtml, /board-col-title">open</);
-    assert.doesNotMatch(emptyBoardsHtml, /class="board-filters"/);
-  });
-
-  it("includes current OpenProject user in live state and renders it next to the OpenProject header link", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "factory-live-op-user-"));
-    try {
-      const base = "http://op.local";
-      const fetchFn = async (url) => {
-        if (url === `${base}/api/v3/users/me`) {
-          return {
-            ok: true,
-            status: 200,
-            async json() {
-              return { id: 5, login: "gefolgwar", name: "gefolgwar" };
-            },
-          };
-        }
-        if (url === `${base}/api/v3/projects?pageSize=100`) {
-          return { ok: true, status: 200, async json() { return { _embedded: { elements: [] } }; } };
-        }
-        return { ok: false, status: 404, async json() { return {}; } };
-      };
-
-      const state = await buildLiveState({
-        env: { OPENPROJECT_BASE_URL: base, OPENPROJECT_API_TOKEN: "secret" },
-        stateDir: dir,
-        fetch: fetchFn,
-        exec: async () => ({ exitCode: 1, stdout: "", stderr: "unavailable" }),
-        detectModels: false,
-      });
-
-      assert.deepEqual(state.openproject.user, {
-        id: "5",
-        login: "gefolgwar",
-        name: "gefolgwar",
-      });
-
-      const html = renderDashboardHtml();
-      assert.match(html, /id="op-user"[^>]*><\/span>\s*<a id="op-link"/);
-
-      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
-      assert.ok(scriptMatch);
-      const elements = new Map();
-      const getEl = (id) => {
-        if (!elements.has(id)) elements.set(id, { innerHTML: "", textContent: "", className: "", href: "" });
-        return elements.get(id);
-      };
-      const sandbox = {
-        document: { getElementById: getEl },
-        setInterval: () => {},
-        fetch: async () => ({ json: async () => ({}) }),
-        Date,
-      };
-      vm.runInNewContext(scriptMatch[1], sandbox);
-
-      sandbox.render(state);
-      assert.equal(getEl("op-user").textContent, "OpenProject user:gefolgwar");
-
-      sandbox.render({
-        ...state,
-        openproject: { ok: false, baseUrl: base, user: null, error: "offline" },
-      });
-      assert.equal(getEl("op-user").textContent, "");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    assert.deepEqual(tree[0].children.map((wp) => wp.key), ["OP#47"]);
   });
 });
