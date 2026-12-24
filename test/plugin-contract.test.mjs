@@ -65,30 +65,150 @@ describe("plugin manifest & package contract", () => {
     assert.equal(pkg.devDependencies, undefined);
   });
 
-  it("defines /factory orchestrator skill with --auto, --resume, approval gate, native Herdr coordination, and Zero-Repo-MD guardrails", () => {
+  it("defines /factory as a sequential GitHub-first 9-stage orchestrator with all entry modes, conflict rules, neighboring-pane Griller, and native CLIs", () => {
     const skillPath = path.join(rootDir, "skills", "factory", "SKILL.md");
     const skill = readFileSync(skillPath, "utf8");
 
     assert.match(skill, /^---\r?\n[\s\S]*name:\s*factory[\s\S]*---/);
+    assert.match(skill, /Matt Pocock/i);
+    assert.match(skill, /GitHub Issues are the single source of truth/i);
+
+    // Entry modes
+    assert.match(skill, /\/factory \[task\]/);
+    assert.match(skill, /\/factory #N \[notes\]/);
+    assert.match(skill, /\/factory OP#N \[notes\]/);
+    assert.match(skill, /\/factory --resume \[target\]/);
     assert.match(skill, /--auto/);
-    assert.match(skill, /--resume\s+#<spec-issue>/);
+    assert.match(skill, /--resume #\d+/);
+    assert.match(skill, /--resume OP#\d+/);
+    assert.match(skill, /stage:done/);
+
+    // 9-stage sequential chain
+    const stages = [
+      "explore",
+      "grilling",
+      "spec",
+      "decompose",
+      "implement",
+      "verify",
+      "review",
+      "docs",
+      "finalize",
+      "done",
+    ];
+    for (const stage of stages) {
+      assert.match(skill, new RegExp(`stage:${stage}`), `missing stage:${stage}`);
+    }
+    const orderedStages = stages.map((stage) => `stage:${stage}`);
+    let cursor = -1;
+    for (const marker of orderedStages) {
+      const next = skill.indexOf(marker, cursor + 1);
+      assert.ok(next > cursor, `stage headers must appear in order at ${marker}`);
+      cursor = next;
+    }
+    assert.match(skill, /Trigger:/);
+    assert.match(skill, /Inputs:/);
+    assert.match(skill, /Outputs:/);
+    assert.match(skill, /Handoff:/);
+    assert.match(skill, /Human re-entry:/);
+    assert.match(skill, /Duplicate-run guard:/);
+
+    // GitHub issue state, metadata, and stage comments
+    assert.match(skill, /gh label create/);
+    assert.match(skill, /--force/);
+    assert.match(skill, /Mode:\s*`?feat`?\s*\|\s*`?fix`?|Mode: feat|Mode: `feat`/);
+    assert.match(skill, /OpenProject: OP#/);
+    assert.match(skill, /Branch: feat\/<slug>|Branch: `feat\/<slug>`/);
+    assert.match(skill, /Owner\/Pane: <(?:herdr-)?pane-id>|Owner\/Pane: `?<herdr-pane-id>`?/);
+    assert.match(skill, /Rework passes: 0\/2/);
+    assert.match(skill, /stage:<name>|stage:<stage>/);
+    assert.match(skill, /concise English comment/i);
+    assert.match(skill, /attempt to remove exactly one|Exactly one `?stage:\*`? label/i);
+    assert.doesNotMatch(skill, /\.jsonl|~\/\.software-factory\/runs|\bjournal\b|resume-state/i);
+
+    // Conflict and deduplication policy
+    assert.match(skill, /herdr api snapshot/);
+    assert.match(skill, /Owner\/Pane/);
+    assert.match(skill, /assignee/i);
+    assert.match(skill, /alive/i);
+    assert.match(skill, /working/i);
+    assert.match(skill, /idle|stopped/i);
+    assert.match(skill, /take over, wait, or cancel/i);
+    assert.match(skill, /Resuming from stage:/);
+    assert.match(skill, /auto-claim|automatically claim/i);
+    assert.match(skill, /duplicate/i);
+    assert.match(skill, /factory-cli op list/);
+    assert.match(skill, /gh issue list/);
+
+    // Approval gate, Griller pane, quality loop, docs, finalize
     assert.match(skill, /Approve spec & tickets to start implementation\?/);
     assert.match(skill, /skills\/herdr\/SKILL\.md/);
-    assert.match(skill, /herdr agent (?:prompt|read|list)/);
-    assert.match(skill, /factory-cli/);
-    assert.match(skill, /worktree-merge.*--verify/);
-    assert.match(skill, /\.specify\//);
-    assert.match(skill, /jobs\//);
-    assert.match(skill, /GLOSSARY\.md/);
-    assert.match(skill, /docs\/adr\//);
-    assert.match(skill, /os\.tmpdir|OS temp|tmpdir/i);
+    assert.match(skill, /herdr agent (?:prompt|read|list|wait)/);
+    assert.match(skill, /Griller/);
+    assert.match(skill, /neighboring Herdr pane/i);
+    assert.match(skill, /skills\/grilling\/SKILL\.md/);
+    assert.match(skill, /skills\/to-spec\/SKILL\.md/);
+    assert.match(skill, /skills\/to-tickets\/SKILL\.md/);
+    assert.match(skill, /skills\/tdd\/SKILL\.md/);
+    assert.match(skill, /skills\/code-review\/SKILL\.md/);
+    assert.match(skill, /skills\/architecture\/SKILL\.md/);
+    assert.match(skill, /skills\/security\/SKILL\.md/);
+    assert.match(skill, /skills\/docs\/SKILL\.md/);
+    assert.match(skill, /skills\/pr\/SKILL\.md/);
     assert.match(skill, /Code Review/i);
     assert.match(skill, /Architecture/i);
     assert.match(skill, /Security Audit/i);
+    assert.match(skill, /Fix Report/i);
+    assert.match(skill, /ready-for-human/);
+    assert.match(skill, /Rework passes/);
+    assert.match(skill, /bounded rework/i);
+    assert.match(skill, /graphify \. update/);
+    assert.match(skill, /factory-cli op/);
+    assert.match(skill, /gh (?:issue|api|pr|label)/);
+    assert.match(skill, /git worktree/);
+    assert.match(skill, /git merge/);
+    assert.match(skill, /\bgh\b/);
+
+    // Zero factory Markdown and scope guardrails
+    assert.match(skill, /\.specify\//);
+    assert.match(skill, /\.scratch\//);
+    assert.match(skill, /jobs\//);
+    assert.match(skill, /GLOSSARY\.md/);
+    assert.match(skill, /docs\/adr\//);
+    assert.match(skill, /docs\/agents\//);
+    assert.match(skill, /os\.tmpdir/i);
     assert.match(skill, /CLAUDE-SECURITY-/);
     assert.match(skill, /HTML/i);
-    assert.match(skill, /Fix Report/i);
-    assert.match(skill, /finalize/);
+    assert.match(skill, /English/);
+
+    assert.doesNotMatch(skill, REMOVED_CLI_PATTERN);
+    assert.doesNotMatch(skill, /factory-cli\s+(?:live|dashboard)\b/);
+  });
+
+  it("documents the sequential GitHub-first architecture and simplified CLI surface in README", () => {
+    const readme = readFileSync(path.join(rootDir, "README.md"), "utf8");
+    assert.match(readme, /GitHub Issues? (?:are|as) the single source of truth/i);
+    assert.match(readme, /stage:explore/);
+    assert.match(readme, /stage:grilling/);
+    assert.match(readme, /stage:spec/);
+    assert.match(readme, /stage:decompose/);
+    assert.match(readme, /stage:implement/);
+    assert.match(readme, /stage:verify/);
+    assert.match(readme, /stage:review/);
+    assert.match(readme, /stage:docs/);
+    assert.match(readme, /stage:finalize/);
+    assert.match(readme, /stage:done/);
+    assert.match(readme, /graphify \. update/);
+    assert.match(readme, /\/factory \[task\]/);
+    assert.match(readme, /\/factory #N \[notes\]/);
+    assert.match(readme, /\/factory OP#N \[notes\]/);
+    assert.match(readme, /\/factory --resume \[target\]/);
+    assert.match(readme, /--auto/);
+    assert.match(readme, /factory-cli op/);
+    assert.match(readme, /factory-cli live/);
+    assert.match(readme, /gh.*git.*herdr.*graphify/i);
+    assert.doesNotMatch(readme, REMOVED_CLI_PATTERN);
+    assert.doesNotMatch(readme, /\.jsonl|\bjournal\b|~\/\.software-factory\/runs/i);
   });
 
   it("registers the docs skill for stage:docs with diff-scoped updates and Zero Factory Markdown guardrails", () => {
