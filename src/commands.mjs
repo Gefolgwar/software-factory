@@ -24,99 +24,6 @@ export const COMMAND_GROUPS = [
     ],
   },
   {
-    id: "pipeline",
-    title: "Pipeline",
-    summary: "Deterministic planning, resume inspection, and finalization commands.",
-    commands: [
-      {
-        command: "factory-cli resume-state",
-        usage: "factory-cli resume-state --cwd <repo> --spec #<spec-issue>",
-        description:
-          "Reconstruct the GitHub and OpenProject state for a spec issue without changing anything. Reports resumePhase: decompose_tickets, awaiting_approval, implement, quality_fix, quality_or_finalize, or done.",
-        options: [
-          { flag: "--cwd <dir>", description: "Target repository." },
-          { flag: "--repo <owner/name>", description: "GitHub repository override." },
-          { flag: "--spec <#n>", description: "Spec issue number." },
-        ],
-      },
-      {
-        command: "factory-cli classify",
-        usage: "factory-cli classify --cwd <repo> (--prompt <text> | --prompt-file <path>)",
-        description: "Classify a request as feat or fix.",
-        options: [
-          { flag: "--cwd <dir>", description: "Target repository." },
-          { flag: "--prompt <text>", description: "Request text." },
-          { flag: "--prompt-file <path>", description: "Read the request from a file." },
-        ],
-      },
-      {
-        command: "factory-cli spec-check",
-        usage: "factory-cli spec-check --cwd <repo> --plan-file <tmp-plan.json>",
-        description: "Validate a temporary plan file against the spec consistency rules.",
-        options: [
-          { flag: "--cwd <dir>", description: "Target repository." },
-          { flag: "--plan-file <path>", description: "Plan file with spec and tickets." },
-        ],
-      },
-      {
-        command: "factory-cli publish-plan",
-        usage: "factory-cli publish-plan --cwd <repo> --mode <feat|fix> --plan-file <tmp-plan.json>",
-        description:
-          "Publish the spec issue, native sub-issues with blocked_by edges, and OpenProject parent and child work packages.",
-        options: [
-          { flag: "--cwd <dir>", description: "Target repository." },
-          { flag: "--repo <owner/name>", description: "GitHub repository override." },
-          { flag: "--mode <feat|fix>", description: "Pipeline mode (default feat)." },
-          { flag: "--plan-file <path>", description: "Plan file with spec and tickets." },
-        ],
-      },
-      {
-        command: "factory-cli finalize",
-        usage: "factory-cli finalize --cwd <repo> --parent <issue> [--mode feat|fix]",
-        description:
-          "Open the feat pull request or write the fix summary, close the spec issue, and report the evidence.",
-        options: [
-          { flag: "--cwd <dir>", description: "Target repository." },
-          { flag: "--mode <feat|fix>", description: "Pipeline mode." },
-          { flag: "--parent <issue>", description: "Parent spec issue number." },
-          { flag: "--op-parent <key>", description: "OpenProject parent work package key." },
-          { flag: "--repo <owner/name>", description: "GitHub repository override." },
-          { flag: "--target-branch <name>", description: "Branch to finalize." },
-          { flag: "--base-branch <name>", description: "Branch the pull request targets." },
-          { flag: "--pr-title <title>", description: "Pull request title override." },
-          { flag: "--before <text>", description: "Before evidence for the summary." },
-          { flag: "--after <text>", description: "After evidence for the summary." },
-          { flag: "--door <value>", description: "Merge danger: door." },
-          { flag: "--blast-radius <value>", description: "Merge danger: blast radius." },
-        ],
-      },
-    ],
-  },
-  {
-    id: "setup",
-    title: "Setup and discovery",
-    summary: "Environment checks and skill discovery.",
-    commands: [
-      {
-        command: "factory-cli preflight",
-        usage: "factory-cli preflight --cwd <repo>",
-        description:
-          "Verify Herdr, the GitHub CLI, OpenProject credentials, and the target repository configuration.",
-        options: [{ flag: "--cwd <dir>", description: "Target repository." }],
-      },
-      {
-        command: "factory-cli skills-list",
-        usage: "factory-cli skills-list --cwd <repo> [--query <text>]",
-        description: "List global and project skills, with an optional relevance match.",
-        options: [
-          { flag: "--cwd <dir>", description: "Target repository." },
-          { flag: "--project <name>", description: "Project name override." },
-          { flag: "--query <text>", description: "Rank skills against a request." },
-        ],
-      },
-    ],
-  },
-  {
     id: "github",
     title: "GitHub",
     summary: "Native issue, sub-issue, blocker, and label primitives.",
@@ -281,61 +188,6 @@ export const COMMAND_GROUPS = [
     ],
   },
   {
-    id: "worktrees",
-    title: "Git worktrees",
-    summary: "Isolated per-ticket execution in temporary worktrees.",
-    commands: [
-      {
-        command: "factory-cli worktree-branch",
-        usage: "factory-cli worktree-branch --cwd <repo> --mode <feat|fix> --slug <slug>",
-        description: "Resolve the target branch for a feat or fix run.",
-        options: [
-          { flag: "--cwd <dir>", description: "Target repository." },
-          { flag: "--mode <feat|fix>", description: "Pipeline mode (default feat)." },
-          { flag: "--slug <slug>", description: "Branch slug." },
-          { flag: "--default-branch <name>", description: "Fallback branch (default main)." },
-          { flag: "--branch-pattern <pattern>", description: "Branch pattern (default feat/<slug>)." },
-        ],
-      },
-      {
-        command: "factory-cli worktree-create",
-        usage: "factory-cli worktree-create --cwd <repo> --target-branch <name> --issue <n>",
-        description: "Create an isolated temporary worktree for one ticket.",
-        options: [
-          { flag: "--cwd <dir>", description: "Target repository." },
-          { flag: "--target-branch <name>", description: "Branch the ticket merges into." },
-          { flag: "--issue <n>", description: "Ticket issue number." },
-          { flag: "--temp-base <dir>", description: "Base directory for temporary files." },
-        ],
-      },
-      {
-        command: "factory-cli worktree-merge",
-        usage: "factory-cli worktree-merge --cwd <repo> --target-branch <name> --worktree <path> [--verify]",
-        description: "Merge a ticket worktree back into the target branch, optionally running configured checks before and after merging.",
-        options: [
-          { flag: "--cwd <dir>", description: "Target repository." },
-          { flag: "--target-branch <name>", description: "Branch to merge into." },
-          { flag: "--worktree <path>", description: "Worktree path." },
-          { flag: "--branch <name>", description: "Worktree branch." },
-          { flag: "--title <text>", description: "Merge commit title." },
-          { flag: "--issue <n>", description: "Ticket issue number." },
-          { flag: "--op-key <OP#n>", description: "OpenProject work package key." },
-          { flag: "--verify", description: "Run configured test/lint checks before and after merging, rolling back on failure." },
-        ],
-      },
-      {
-        command: "factory-cli worktree-cleanup",
-        usage: "factory-cli worktree-cleanup --cwd <repo> --worktree <path> [--branch <name>]",
-        description: "Remove a ticket worktree and its branch.",
-        options: [
-          { flag: "--cwd <dir>", description: "Target repository." },
-          { flag: "--worktree <path>", description: "Worktree path." },
-          { flag: "--branch <name>", description: "Worktree branch." },
-        ],
-      },
-    ],
-  },
-  {
     id: "live",
     title: "Live panel",
     summary: "One dashboard for every run, pane, and OpenProject project.",
@@ -398,11 +250,6 @@ export const COMMAND_GROUPS = [
       {
         command: "/security",
         description: "Read-only diff-scoped security audit of sources, sinks, guards, injection, traversal, and secrets.",
-      },
-      {
-        command: "/pr",
-        description:
-          "Format feat pull request bodies and fix summaries with Closes, OpenProject keys, evidence, and merge danger.",
       },
     ],
   },

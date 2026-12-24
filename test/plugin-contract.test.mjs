@@ -14,7 +14,6 @@ const EXPECTED_SUBSKILLS = [
   "code-review",
   "architecture",
   "security",
-  "pr",
 ];
 
 describe("plugin manifest & package contract", () => {
@@ -68,7 +67,8 @@ describe("plugin manifest & package contract", () => {
     assert.match(skill, /skills\/herdr\/SKILL\.md/);
     assert.match(skill, /herdr agent (?:prompt|read|list)/);
     assert.match(skill, /factory-cli/);
-    assert.match(skill, /worktree-merge.*--verify/);
+    assert.match(skill, /factory-cli github/);
+    assert.match(skill, /factory-cli openproject/);
     assert.match(skill, /\.specify\//);
     assert.match(skill, /jobs\//);
     assert.match(skill, /GLOSSARY\.md/);
@@ -80,6 +80,6 @@ describe("plugin manifest & package contract", () => {
     assert.match(skill, /CLAUDE-SECURITY-/);
     assert.match(skill, /HTML/i);
     assert.match(skill, /Fix Report/i);
-    assert.match(skill, /finalize/);
+    assert.match(skill, /Finalize/i);
   });
 });

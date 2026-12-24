@@ -46,8 +46,8 @@ describe("command reference", () => {
     const html = renderDocsHtml();
     assert.match(html, /<html lang="en">/);
     assert.match(html, /Software Factory <span class="muted">Docs<\/span>/);
-    assert.match(html, /href="#pipeline"/);
-    assert.match(html, /factory-cli resume-state/);
+    assert.match(html, /href="#github"/);
+    assert.match(html, /factory-cli live/);
     assert.match(html, /factory-cli github create-subissue/);
     assert.match(html, /class="usage"/);
     assert.doesNotMatch(html, /[А-Яа-яІіЇїЄєҐґ]/);

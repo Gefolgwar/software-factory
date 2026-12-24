@@ -23,7 +23,6 @@
     "./skills/tdd",
     "./skills/code-review",
     "./skills/architecture",
-    "./skills/security",
-    "./skills/pr"
+    "./skills/security"
   ]
 }
