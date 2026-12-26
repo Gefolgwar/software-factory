@@ -8,7 +8,7 @@ export const COMMAND_GROUPS = [
         command: "/factory",
         usage: "/factory [prompt]",
         description:
-          "Start the whole lifecycle: preflight, classify, grilling, spec and ticket synthesis, native publication to GitHub and OpenProject, approval gate, frontier execution, quality loop, and finalize. Pauses at the grilling questions and at the approval gate.",
+          "Start the whole lifecycle: preflight, classify, immediately create a draft spec issue (explore) and OpenProject work package, transition labels through grilling, spec-ready, decompose, implement, verify, review, docs, and finalize, and close on done. Pauses at grilling questions and at the approval gate.",
       },
       {
         command: "/factory --auto",
@@ -25,11 +25,11 @@ export const COMMAND_GROUPS = [
         command: "/factory --<stage>",
         usage: "/factory --<stage> [prompt] | /factory --<stage> #<spec-issue>",
         description:
-          "Run one single stage in isolation, including its bounded rework loop when applicable, and stop after that stage without advancing. Pre-spec flags (--explore, --grilling, --spec) accept a prompt; spec flags accept #<spec-issue>. Use /factory --resume #<spec-issue> to continue to done. Combine with --auto to skip planned approval gates while still enforcing target validation and prerequisite gates.",
+          "Run one single stage in isolation, including its bounded rework loop when applicable, and stop after that stage without advancing. Pre-spec flags (--explore, --grilling, --spec) accept a prompt (and --grilling/--spec also accept #<spec-issue>); spec flags accept #<spec-issue>. Use /factory --resume #<spec-issue> to continue to done. Combine with --auto to skip planned approval gates while still enforcing target validation and prerequisite gates.",
         options: [
-          { flag: "--explore", description: "Inspect the repository and context for a feature or fix, then stop before grilling." },
-          { flag: "--grilling", description: "Run the interactive design-tree interview in a neighboring pane and stop once synthesis is confirmed." },
-          { flag: "--spec", description: "Synthesize or update a spec issue from a prompt or #<spec-issue>, then stop before decompose." },
+          { flag: "--explore", description: "Create the initial draft spec issue (explore) and linked OpenProject work package, inspect repo context, and stop before grilling." },
+          { flag: "--grilling", description: "Transition the spec issue to grilling, run the interactive design-tree interview in a neighboring pane, and stop once synthesis is confirmed." },
+          { flag: "--spec", description: "Rewrite or update the spec issue into a full specification (spec-ready) from a prompt or #<spec-issue>, then stop before decompose." },
           { flag: "--decompose", description: "Generate vertical-slice sub-issues and OpenProject subtasks for a spec, then stop before implementation." },
           { flag: "--implement", description: "Execute open implementation tickets and basic verification, then stop before review." },
           { flag: "--verify", description: "Run configured test, lint, and typecheck verification, post a checkpoint, and stop." },

@@ -2752,6 +2752,44 @@ describe("live state aggregation", () => {
     assert.equal(explore.currentStage, "explore");
     assert.equal(explore.stages.length, PIPELINE_STAGES.length);
 
+    const exploreLabelOnly = resolveSpecPipeline({
+      spec: { ...baseSpec, labels: ["spec", "feat", "explore", "ready-for-agent"] },
+      children: [],
+    });
+    assert.equal(exploreLabelOnly.currentStage, "explore");
+
+    const grillingLabelOnly = resolveSpecPipeline({
+      spec: { ...baseSpec, labels: ["spec", "feat", "grilling", "ready-for-agent"] },
+      children: [],
+    });
+    assert.equal(grillingLabelOnly.currentStage, "grilling");
+    assert.equal(grillingLabelOnly.stages.find((s) => s.id === "explore").status, "done");
+
+    const specReadyLabelOnly = resolveSpecPipeline({
+      spec: { ...baseSpec, labels: ["spec", "feat", "spec-ready", "ready-for-agent"] },
+      children: [],
+    });
+    assert.equal(specReadyLabelOnly.currentStage, "spec");
+    assert.equal(specReadyLabelOnly.stages.find((s) => s.id === "grilling").status, "done");
+
+    const reviewLabelOnly = resolveSpecPipeline({
+      spec: { ...baseSpec, labels: ["spec", "feat", "approved", "review"] },
+      children: [{ number: 483, title: "Slice 1", isOpen: false, labels: ["task"] }],
+    });
+    assert.equal(reviewLabelOnly.currentStage, "review");
+
+    const docsLabelOnly = resolveSpecPipeline({
+      spec: { ...baseSpec, labels: ["spec", "feat", "approved", "docs"] },
+      children: [{ number: 483, title: "Slice 1", isOpen: false, labels: ["task"] }],
+    });
+    assert.equal(docsLabelOnly.currentStage, "docs");
+
+    const finalizeLabelOnly = resolveSpecPipeline({
+      spec: { ...baseSpec, labels: ["spec", "feat", "approved", "finalize"] },
+      children: [{ number: 483, title: "Slice 1", isOpen: false, labels: ["task"] }],
+    });
+    assert.equal(finalizeLabelOnly.currentStage, "finalize");
+
     const grilling = resolveSpecPipeline({ spec: baseSpec, children: [], run: { stage: "grilling", state: "running" } });
     assert.equal(grilling.currentStage, "grilling");
     assert.equal(grilling.stages.find((s) => s.id === "explore").status, "done");

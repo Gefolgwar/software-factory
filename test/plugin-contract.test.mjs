@@ -219,6 +219,38 @@ describe("harness-agnostic skill store & package contract", () => {
     assert.match(skill, /Cancel/i);
   });
 
+  it("enforces strict orchestrator-only delegation, lightweight explore, and compaction recovery in /factory", () => {
+    const skill = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
+
+    assert.match(skill, /Strict Orchestrator Role/i);
+    assert.match(skill, /never[^\n]*implement tickets/i);
+    assert.match(skill, /worktree:\s*false[\s\S]{0,120}maxConcurrency:\s*1/i);
+    assert.match(skill, /poolOnly[\s\S]{0,160}rather than implementing yourself/i);
+    assert.match(skill, /Compaction Recovery/i);
+    assert.match(skill, /re-read `skills\/factory\/SKILL\.md`/i);
+    assert.match(skill, /Keep exploration lightweight/i);
+    assert.match(skill, /### 6\. Docs[\s\S]{0,400}delegate the update to a worker/i);
+    assert.match(skill, /Do not edit documentation files directly in `\$HERDR_PANE_ID`/i);
+  });
+
+  it("documents immediate draft spec creation at explore and stage-by-stage GitHub label transitions across the pipeline", () => {
+    const skill = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
+
+    assert.match(skill, /spec,<feat\|fix>,explore,ready-for-agent/);
+    assert.match(skill, /spec,loop-spec,factory:architecture,explore,ready-for-agent/);
+    assert.match(skill, /explore -> grilling -> spec-ready -> decompose -> implement -> verify -> review -> docs -> finalize/);
+    assert.match(skill, /gh label create/);
+    assert.match(skill, /--remove-label explore --add-label grilling/);
+    assert.match(skill, /--remove-label grilling --add-label spec-ready/);
+    assert.match(skill, /--remove-label spec-ready --add-label decompose/);
+    assert.match(skill, /--remove-label decompose --add-label implement/);
+    assert.match(skill, /--remove-label implement --add-label verify/);
+    assert.match(skill, /--remove-label verify --add-label review/);
+    assert.match(skill, /--remove-label review --add-label docs/);
+    assert.match(skill, /--remove-label docs --add-label finalize/);
+    assert.match(skill, /--remove-label finalize/);
+  });
+
   it("documents explicit rerun notices without confirmation and --auto stopping at validation/prerequisite gates", () => {
     const skill = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
 

@@ -1539,6 +1539,25 @@ export function resolveSpecPipeline({ spec, project = null, children = [], run =
       .map((l) => String(l ?? "").trim().toLowerCase())
       .filter(Boolean)
   );
+  const labelStage = specLabels.has("finalize")
+    ? "finalize"
+    : specLabels.has("docs")
+      ? "docs"
+      : specLabels.has("review")
+        ? "review"
+        : specLabels.has("verify")
+          ? "verify"
+          : specLabels.has("implement")
+            ? "implement"
+            : specLabels.has("decompose")
+              ? "decompose"
+              : specLabels.has("spec-ready")
+                ? "spec"
+                : specLabels.has("grilling")
+                  ? "grilling"
+                  : specLabels.has("explore")
+                    ? "explore"
+                    : null;
   const isLoopSpec = Boolean(spec?.isLoopSpec) || specLabels.has("loop-spec");
   const loopParentNumber = spec?.loopParentNumber ?? null;
   const loopDepth = Number.isInteger(spec?.loopDepth) ? spec.loopDepth : isLoopSpec ? 1 : 0;
@@ -1561,23 +1580,38 @@ export function resolveSpecPipeline({ spec, project = null, children = [], run =
     currentStage = "done";
     reason = "Spec closed";
   } else if (
-    runStage === "finalize" &&
+    (runStage === "finalize" || labelStage === "finalize") &&
     openImplTasks.length === 0 &&
     openAllFindings.length === 0
   ) {
     currentStage = "finalize";
     reason = run?.detail || "Finalizing spec & updating graphify";
   } else if (
-    runStage === "docs" &&
+    (runStage === "docs" || labelStage === "docs") &&
     openImplTasks.length === 0 &&
     openAllFindings.length === 0
   ) {
     currentStage = "docs";
     reason = run?.detail || "Updating docs";
   } else if (normalizedChildren.length === 0) {
-    if (runStage === "explore" || runStage === "grilling" || runStage === "spec" || runStage === "decompose") {
-      currentStage = runStage;
-      reason = run?.detail || `In ${runStage} stage`;
+    const preChildStage =
+      labelStage === "explore" ||
+      labelStage === "grilling" ||
+      labelStage === "spec" ||
+      labelStage === "decompose"
+        ? labelStage
+        : runStage === "explore" ||
+            runStage === "grilling" ||
+            runStage === "spec" ||
+            runStage === "decompose"
+          ? runStage
+          : null;
+    if (preChildStage) {
+      currentStage = preChildStage;
+      reason = run?.detail || `In ${preChildStage} stage`;
+    } else if (labelStage === "verify" || labelStage === "review") {
+      currentStage = labelStage;
+      reason = run?.detail || `In ${labelStage} stage`;
     } else {
       currentStage = "decompose";
       reason = run?.detail || "Spec created; tickets not decomposed yet";
@@ -1600,10 +1634,11 @@ export function resolveSpecPipeline({ spec, project = null, children = [], run =
   } else if (openSecFindings.length > 0) {
     currentStage = "review";
     reason = `${openSecFindings.length} open security finding(s)`;
-  } else if (runStage === "verify") {
+  } else if (runStage === "verify" || labelStage === "verify") {
     currentStage = "verify";
     reason = run?.detail || "Verifying implementation";
   } else if (
+    labelStage === "review" ||
     runStage === "review" ||
     runStage === "code-review" ||
     runStage === "architecture" ||
@@ -1613,7 +1648,7 @@ export function resolveSpecPipeline({ spec, project = null, children = [], run =
     runStage === "quality"
   ) {
     currentStage = "review";
-    reason = run?.detail || `In review (${runStage})`;
+    reason = run?.detail || `In review (${runStage || labelStage})`;
   } else if (secFindings.length > 0) {
     currentStage = "docs";
     reason = "All tickets & review findings closed — next: docs & finalize";
