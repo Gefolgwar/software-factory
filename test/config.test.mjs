@@ -1,6 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { validateFactoryConfig } from "../src/config.mjs";
+import { loadConfig } from "../src/shared.mjs";
 
 const validConfig = {
   openproject: {
@@ -30,7 +34,7 @@ const validConfig = {
   maxReworkPasses: 2,
 };
 
-describe(".claude/factory.json config schema validation", () => {
+describe("factory.json config schema validation & loading", () => {
   it("accepts a complete valid config and preserves all required fields", () => {
     const result = validateFactoryConfig(validConfig);
     assert.equal(result.valid, true);
@@ -149,5 +153,31 @@ describe(".claude/factory.json config schema validation", () => {
     });
     assert.equal(res.valid, true);
     assert.equal(res.config.openproject.statuses.archived, "archived");
+  });
+
+  it("loads root factory.json preferentially and falls back to legacy .claude/factory.json", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "sf-cfg-"));
+    try {
+      await mkdir(path.join(dir, ".claude"), { recursive: true });
+      await writeFile(
+        path.join(dir, ".claude", "factory.json"),
+        JSON.stringify({ ...validConfig, openproject: { ...validConfig.openproject, project: "legacy" } }),
+        "utf8"
+      );
+
+      const fallbackLoaded = await loadConfig(dir);
+      assert.equal(fallbackLoaded.openproject.project, "legacy");
+
+      await writeFile(
+        path.join(dir, "factory.json"),
+        JSON.stringify({ ...validConfig, openproject: { ...validConfig.openproject, project: "root-cfg" } }),
+        "utf8"
+      );
+
+      const rootLoaded = await loadConfig(dir);
+      assert.equal(rootLoaded.openproject.project, "root-cfg");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

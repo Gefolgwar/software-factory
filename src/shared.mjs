@@ -25,12 +25,39 @@ export function defaultExec(cmd, args, options = {}) {
   });
 }
 
+export const FACTORY_CONFIG_PATHS = Object.freeze([
+  "factory.json",
+  path.join(".claude", "factory.json"),
+]);
+
 export async function loadConfig(cwd) {
-  const raw = JSON.parse(await readFile(path.join(cwd, ".claude", "factory.json"), "utf8"));
+  let rawText = null;
+  let resolvedRelPath = FACTORY_CONFIG_PATHS[0];
+  let lastNotFoundErr = null;
+
+  for (const relPath of FACTORY_CONFIG_PATHS) {
+    try {
+      rawText = await readFile(path.join(cwd, relPath), "utf8");
+      resolvedRelPath = relPath;
+      break;
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        lastNotFoundErr = err;
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (rawText === null) {
+    throw lastNotFoundErr ?? new Error("Missing factory.json");
+  }
+
+  const raw = JSON.parse(rawText);
   const validation = validateFactoryConfig(raw);
   if (!validation.valid) {
     const msg = validation.errors.map((e) => `${e.field}: ${e.message}`).join("; ");
-    throw new Error(`Invalid .claude/factory.json: ${msg}`);
+    throw new Error(`Invalid ${resolvedRelPath.replaceAll("\\", "/")}: ${msg}`);
   }
   return validation.config;
 }

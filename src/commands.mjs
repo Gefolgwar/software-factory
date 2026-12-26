@@ -65,8 +65,8 @@ export const COMMAND_GROUPS = [
       },
       {
         command: "gh issue edit / comment / close",
-        usage: "gh issue edit <n> --add-label <label> | gh issue close <n> --comment <text>",
-        description: "Update labels, post comments, and close completed issues.",
+        usage: "gh issue edit <n> --add-label <label> | gh issue edit <n> --remove-label <working-labels> && gh issue close <n> --comment <text>",
+        description: "Update labels, clean working/stage labels before closing (preserving history labels), post comments, and close completed issues.",
       },
     ],
   },
@@ -120,6 +120,41 @@ export const COMMAND_GROUPS = [
           { flag: "--no-model-detect", description: "Disable model detection from pane buffers." },
         ],
       },
+      {
+        command: "Spec stage progression (GitHub -> Live panel)",
+        usage: "explore -> grilling -> spec-ready -> decompose -> implement -> verify -> review -> docs -> finalize -> closed (done)",
+        description:
+          "Every spec keeps its permanent classification label (`spec`, plus `feat` or `fix`, and `loop-spec` for nested architecture loops) and holds one active stage label transitioned via `gh issue edit --remove-label <prev> --add-label <next>`. The `spec-ready` label marks the `spec` stage without colliding with the permanent `spec` label.",
+        rows: [
+          { label: "explore", gh: "Active label `explore` (+ `spec,<feat|fix>,ready-for-agent`)", live: "Highlights `explore` in Spec pipeline when no child issues exist yet." },
+          { label: "grilling", gh: "Active label `grilling`", live: "Highlights `grilling` in Spec pipeline when no child issues exist yet." },
+          { label: "spec-ready", gh: "Active label `spec-ready` (represents stage `spec`)", live: "Highlights `spec` as current and lists `decompose -> ... -> done` as next." },
+          { label: "decompose", gh: "Active label `decompose`", live: "Highlights `decompose` before child issues exist; once `task` sub-issues exist, advances to `implement`." },
+          { label: "implement", gh: "Active label `implement` (+ `approved` after gate confirmation)", live: "Active whenever open `task` sub-issues exist; shows `closed/total` and `Awaiting approval` if neither `approved` nor started work is present." },
+          { label: "verify", gh: "Active label `verify` (+ Stage Checkpoint Comment on pass)", live: "Active when all `task` sub-issues and findings are closed and label/run is `verify` (or awaiting verify/review)." },
+          { label: "review", gh: "Active label `review`", live: "Expands `code-review -> improve-codebase-architecture -> security`; open finding/loop-spec children pin the active sub-stage." },
+          { label: "docs", gh: "Active label `docs`", live: "Highlights `docs` when all tickets and findings are closed (or after `factory:security` findings close)." },
+          { label: "finalize", gh: "Active label `finalize`", live: "Highlights `finalize + graphify . update` when all tickets and findings are closed." },
+          { label: "closed (done)", gh: "State `CLOSED` (stage & working labels removed; keeps `spec`, `feat`/`fix`, `approved`, `loop-spec`)", live: "Marks spec `done`, hides it from open Specs, and removes it from active board columns." },
+        ],
+      },
+      {
+        command: "Child issues & working labels (GitHub -> Live panel)",
+        usage: "Type labels: task | factory:review | factory:architecture | factory:security | loop-spec  •  Status labels: ready-for-agent | in-progress | ready-for-human | blocked",
+        description:
+          "Child issues linked via GitHub `sub_issues` and working status labels drive sub-stage routing, OpenProject board alignment, and blocked alerts in the Live panel.",
+        rows: [
+          { label: "task", gh: "Child ticket (`task`)", live: "Counted in `implement` (`closed/total`); open tasks keep the spec in `implement`." },
+          { label: "factory:review", gh: "Code review finding (`factory:review`)", live: "Pins `review` sub-stage to `code-review` and shows open/fixed counts." },
+          { label: "factory:architecture", gh: "Architecture finding (`factory:architecture`)", live: "Pins `review` sub-stage to `improve-codebase-architecture`." },
+          { label: "loop-spec", gh: "Nested loop-spec (`spec,loop-spec,factory:architecture` sub-issue)", live: "Shown as an indented row under its parent and flips parent `review -> explore` loop edge to `active` (`in loop`)." },
+          { label: "factory:security", gh: "Security finding (`factory:security`)", live: "Pins `review` sub-stage to `security`; once closed with no open findings, advances inference toward `docs`." },
+          { label: "in-progress", gh: "Working status (`in-progress`)", live: "Shows running `in-progress` badge, counts as started work, and aligns with board `In progress`." },
+          { label: "ready-for-human", gh: "Escalation status (`ready-for-human`)", live: "Marks the spec/sub-stage `blocked` with a red `ready-for-human` badge." },
+          { label: "ready-for-agent", gh: "Queue status (`ready-for-agent`)", live: "Marks open issue ready for pickup; stripped together with other working/stage labels before `gh issue close`." },
+          { label: "approved", gh: "Gate label (`approved`, kept on close)", live: "Clears `Awaiting approval` during `implement`." },
+        ],
+      },
     ],
   },
   {
@@ -141,7 +176,7 @@ export const COMMAND_GROUPS = [
       {
         command: "/to-spec",
         description:
-          "In-memory spec synthesis from the prompt and grilling dialog, grounded in docs/constitution.md and CLAUDE.md.",
+          "In-memory spec synthesis from the prompt and grilling dialog, grounded in docs/constitution.md and AGENTS.md.",
       },
       {
         command: "/to-tickets",
@@ -197,6 +232,17 @@ function renderOptions(options = []) {
   return `<table class="opts"><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
+function renderStageRows(rows = []) {
+  if (!rows.length) return "";
+  const body = rows
+    .map(
+      (row) =>
+        `<tr><td class="mono flag">${escapeHtml(row.label)}</td><td>${escapeHtml(row.gh)}</td><td>${escapeHtml(row.live)}</td></tr>`
+    )
+    .join("");
+  return `<table class="opts"><thead><tr><th>Stage / Label</th><th>GitHub marking</th><th>Live panel effect</th></tr></thead><tbody>${body}</tbody></table>`;
+}
+
 function renderCommand(command) {
   const alias = command.aliases?.length
     ? ` <span class="muted small">alias: ${command.aliases
@@ -211,6 +257,7 @@ function renderCommand(command) {
   ${usage}
   <p class="desc">${escapeHtml(command.description)}</p>
   ${renderOptions(command.options)}
+  ${renderStageRows(command.rows)}
 </article>`;
 }
 

@@ -89,6 +89,33 @@ describe("command reference", () => {
     assert.doesNotMatch(html, /[А-Яа-яІіЇїЄєҐґ]/);
   });
 
+  it("documents GitHub stage labels and their Live panel effects in /docs output", () => {
+    const html = renderDocsHtml();
+    for (const label of [
+      "explore",
+      "grilling",
+      "spec-ready",
+      "decompose",
+      "implement",
+      "verify",
+      "review",
+      "docs",
+      "finalize",
+      "task",
+      "factory:review",
+      "factory:architecture",
+      "factory:security",
+      "loop-spec",
+      "in-progress",
+      "ready-for-human",
+      "approved",
+    ]) {
+      assert.match(html, new RegExp(`class="mono flag">${label}</td>`));
+    }
+    assert.match(html, /GitHub marking/);
+    assert.match(html, /Live panel effect/);
+  });
+
   it("mentions single-stage usage alongside /factory, --auto, and --resume in README", () => {
     const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
     for (const token of ["/factory --<stage>", "/factory --auto", "/factory --resume", ...STAGE_FLAGS]) {

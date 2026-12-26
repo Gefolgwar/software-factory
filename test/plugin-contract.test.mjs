@@ -249,6 +249,9 @@ describe("harness-agnostic skill store & package contract", () => {
     assert.match(skill, /--remove-label review --add-label docs/);
     assert.match(skill, /--remove-label docs --add-label finalize/);
     assert.match(skill, /--remove-label finalize/);
+    assert.match(skill, /Clean working\/stage labels on close/i);
+    assert.match(skill, /in-progress[^\n]*ready-for-agent[^\n]*ready-for-human/);
+    assert.match(skill, /preserving[^\n]*history\/classification labels/i);
   });
 
   it("documents explicit rerun notices without confirmation and --auto stopping at validation/prerequisite gates", () => {
@@ -262,5 +265,20 @@ describe("harness-agnostic skill store & package contract", () => {
     assert.match(skill, /`?--auto`?[^\n]*stage flag[^\n]*skip[^\n]*approval gates/i);
     assert.match(skill, /never bypasses target validation or (?:unmet\/stale )?prerequisite gating/i);
     assert.match(skill, /invalid targets or unmet\/stale prerequisites/i);
+  });
+
+  it("keeps skills harness-agnostic (root factory.json, AGENTS.md, and literal shell quoting for herdr prompts)", () => {
+    for (const sub of ["factory", ...EXPECTED_SUBSKILLS]) {
+      const skill = readFileSync(path.join(rootDir, "skills", sub, "SKILL.md"), "utf8");
+      assert.doesNotMatch(skill, /\bCLAUDE\.md\b/, `skills/${sub}/SKILL.md must stay harness-agnostic (avoid CLAUDE.md)`);
+    }
+
+    const factorySkill = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
+    assert.match(factorySkill, /factory\.json/);
+    assert.match(factorySkill, /@'\.\.\.'@/);
+    assert.match(factorySkill, /<<'EOF'/);
+
+    const tddSkill = readFileSync(path.join(rootDir, "skills", "tdd", "SKILL.md"), "utf8");
+    assert.doesNotMatch(tddSkill, /\.claude\/factory\.json/);
   });
 });

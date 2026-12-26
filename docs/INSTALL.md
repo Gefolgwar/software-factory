@@ -36,14 +36,17 @@ Restart your Herdr session / terminal afterwards so the new `OPENPROJECT_BASE_UR
 ## 3. Manual Setup (Step by Step)
 
 ### A. Link the Orchestrator Skill (No Context Bloat)
-Expose **only** the orchestrator `/factory` skill to Claude Code so worker panes and other harnesses do not load all skills into every context window. Repeat for each profile you use (`~/.claude`, `~/.claude-five`):
+Expose **only** the orchestrator `/factory` skill to your agent harness (for example `~/.config/opencode/skills/factory`, `~/.claude/skills/factory`, or `~/.agents/skills/factory`) so worker panes do not load all skills into every context window. Repeat for each harness/profile you use:
 ```powershell
+# OpenCode
+New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.config\opencode\skills" | Out-Null
+New-Item -ItemType Junction -Path "$env:USERPROFILE\.config\opencode\skills\factory" -Target "<path-to-software-factory>\skills\factory"
+
+# Claude Code (repeat for ~/.claude-five if used)
 New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.claude\skills" | Out-Null
 New-Item -ItemType Junction -Path "$env:USERPROFILE\.claude\skills\factory" -Target "<path-to-software-factory>\skills\factory"
-New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.claude-five\skills" | Out-Null
-New-Item -ItemType Junction -Path "$env:USERPROFILE\.claude-five\skills\factory" -Target "<path-to-software-factory>\skills\factory"
 ```
-*(All other global skills remain in the single `software-factory/skills/` store and are injected by path into worker prompts only when needed — they are read from the local `software-factory` skill store, not from a Claude Code plugin.)*
+*(All other global skills remain in the single `software-factory/skills/` store and are injected by path into worker prompts only when needed — they are read from the local `software-factory` skill store, independent of any harness plugin.)*
 
 ### B. Deploy OpenProject in Docker
 1. Copy `deploy/docker-compose.yml` to your OpenProject data folder (e.g. `D:\openproject\docker-compose.yml`).
@@ -79,14 +82,14 @@ New-Item -ItemType Junction -Path "$env:USERPROFILE\.claude-five\skills\factory"
 ## 4. Connecting Any Existing Project
 
 Inside the target repository:
-1. Copy `deploy/factory.template.json` to `.claude/factory.json` and update:
+1. Copy `deploy/factory.template.json` to `factory.json` in the repo root (`.claude/factory.json` is still supported as a legacy fallback) and update:
    - `openproject.project` (OpenProject project identifier)
    - `git.defaultBranch`
    - `checks.test`, `checks.lint` (and optional `checks.typecheck`)
    - `"herdr": { "poolOnly": true }` — uses only open idle panes in your current Herdr space (`HERDR_WORKSPACE_ID`), never spawning extra panes.
    - `"worktree": false` *(optional, defaults to `true`)* — executes tickets sequentially directly in the repo directory without creating temporary `git worktree` copies on disk (forces `maxConcurrency: 1`).
 2. Create `docs/constitution.md` (using `deploy/constitution.template.md` / Spec-Kit `/speckit.constitution` structure) and fill in project principles and governance rules.
-3. Commit `.claude/factory.json` and `docs/constitution.md` so `git status` is clean.
+3. Commit `factory.json` and `docs/constitution.md` so `git status` is clean.
 4. Verify directly:
    ```powershell
    gh auth status
