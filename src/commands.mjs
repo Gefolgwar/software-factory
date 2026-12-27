@@ -8,7 +8,7 @@ export const COMMAND_GROUPS = [
         command: "/factory",
         usage: "/factory [prompt]",
         description:
-          "Start the whole lifecycle: preflight, classify, immediately create a draft spec issue (explore) and OpenProject work package, transition labels through grilling, spec-ready, decompose, implement, verify, review, docs, and finalize, and close on done. Pauses at grilling questions and at the approval gate.",
+          "Start the whole lifecycle: preflight, classify, immediately create a draft spec issue (explore) and OpenProject work package, transition labels through grilling, spec-ready, to-tickets, implement, verify, review, docs, and finalize, and close on done. Pauses at grilling questions and at the spec approval & ticket granularity gate.",
       },
       {
         command: "/factory --auto",
@@ -29,8 +29,8 @@ export const COMMAND_GROUPS = [
         options: [
           { flag: "--explore", description: "Create the initial draft spec issue (explore) and linked OpenProject work package, inspect repo context, and stop before grilling." },
           { flag: "--grilling", description: "Transition the spec issue to grilling, run the interactive design-tree interview in a neighboring pane, and stop once synthesis is confirmed." },
-          { flag: "--spec", description: "Rewrite or update the spec issue into a full specification (spec-ready) from a prompt or #<spec-issue>, then stop before decompose." },
-          { flag: "--decompose", description: "Generate vertical-slice sub-issues and OpenProject subtasks for a spec, then stop before implementation." },
+          { flag: "--spec", description: "Rewrite or update the spec issue into a full specification (spec-ready) from a prompt or #<spec-issue>, then stop before spec approval and to-tickets." },
+          { flag: "--to-tickets", description: "Generate vertical-slice sub-issues (standard or max granularity) and OpenProject subtasks for a spec, then stop before implementation." },
           { flag: "--implement", description: "Execute open implementation tickets and basic verification, then stop before review." },
           { flag: "--verify", description: "Run configured test, lint, and typecheck verification, post a checkpoint, and stop." },
           { flag: "--code-review", description: "Run read-only code review with bounded rework, post a checkpoint, and stop." },
@@ -122,15 +122,15 @@ export const COMMAND_GROUPS = [
       },
       {
         command: "Spec stage progression (GitHub -> Live panel)",
-        usage: "explore -> grilling -> spec-ready -> decompose -> implement -> verify -> review -> docs -> finalize -> closed (done)",
+        usage: "explore -> grilling -> spec-ready -> to-tickets -> implement -> verify -> review -> docs -> finalize -> closed (done)",
         description:
           "Every spec keeps its permanent classification label (`spec`, plus `feat` or `fix`, and `loop-spec` for nested architecture loops) and holds one active stage label transitioned via `gh issue edit --remove-label <prev> --add-label <next>`. The `spec-ready` label marks the `spec` stage without colliding with the permanent `spec` label.",
         rows: [
           { label: "explore", gh: "Active label `explore` (+ `spec,<feat|fix>,ready-for-agent`)", live: "Highlights `explore` in Spec pipeline when no child issues exist yet." },
           { label: "grilling", gh: "Active label `grilling`", live: "Highlights `grilling` in Spec pipeline when no child issues exist yet." },
-          { label: "spec-ready", gh: "Active label `spec-ready` (represents stage `spec`)", live: "Highlights `spec` as current and lists `decompose -> ... -> done` as next." },
-          { label: "decompose", gh: "Active label `decompose`", live: "Highlights `decompose` before child issues exist; once `task` sub-issues exist, advances to `implement`." },
-          { label: "implement", gh: "Active label `implement` (+ `approved` after gate confirmation)", live: "Active whenever open `task` sub-issues exist; shows `closed/total` and `Awaiting approval` if neither `approved` nor started work is present." },
+          { label: "spec-ready", gh: "Active label `spec-ready` (represents stage `spec`)", live: "Highlights `spec` as current and lists `to-tickets -> ... -> done` as next." },
+          { label: "to-tickets", gh: "Active label `to-tickets`", live: "Highlights `to-tickets` before child issues exist; once `task` sub-issues exist, advances to `implement`." },
+          { label: "implement", gh: "Active label `implement` (+ `approved` after spec approval)", live: "Active whenever open `task` sub-issues exist; shows `closed/total` and `Awaiting approval` if neither `approved` nor started work is present." },
           { label: "verify", gh: "Active label `verify` (+ Stage Checkpoint Comment on pass)", live: "Active when all `task` sub-issues and findings are closed and label/run is `verify` (or awaiting verify/review)." },
           { label: "review", gh: "Active label `review`", live: "Expands `code-review -> improve-codebase-architecture -> security`; open finding/loop-spec children pin the active sub-stage." },
           { label: "docs", gh: "Active label `docs`", live: "Highlights `docs` when all tickets and findings are closed (or after `factory:security` findings close)." },
@@ -181,7 +181,7 @@ export const COMMAND_GROUPS = [
       {
         command: "/to-tickets",
         description:
-          "Decompose a spec into vertical-slice tickets with acyclic blockedBy edges.",
+          "Break a spec into vertical-slice tickets (standard tracer-bullet or max granularity) with acyclic blockedBy edges.",
       },
       {
         command: "/tdd",

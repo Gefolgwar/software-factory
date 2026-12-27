@@ -2725,7 +2725,7 @@ describe("live state aggregation", () => {
     }
   });
 
-  it("resolves spec pipeline stages accurately across explore, grilling, spec, decompose, implement, verify, review, docs, finalize, and done", () => {
+  it("resolves spec pipeline stages accurately across explore, grilling, spec, to-tickets, implement, verify, review, docs, finalize, and done", () => {
     const baseSpec = { number: 482, title: "Manual apply action", url: "https://github.com/org/examde/issues/482", labels: ["spec", "feat"], closed: false };
 
     assert.deepEqual(
@@ -2734,7 +2734,7 @@ describe("live state aggregation", () => {
         "explore",
         "grilling",
         "spec",
-        "decompose",
+        "to-tickets",
         "implement",
         "verify",
         "review",
@@ -2797,8 +2797,20 @@ describe("live state aggregation", () => {
     const specStage = resolveSpecPipeline({ spec: baseSpec, children: [], run: { stage: "spec", state: "running" } });
     assert.equal(specStage.currentStage, "spec");
 
-    const decompose = resolveSpecPipeline({ spec: baseSpec, children: [] });
-    assert.equal(decompose.currentStage, "decompose");
+    const toTickets = resolveSpecPipeline({ spec: baseSpec, children: [] });
+    assert.equal(toTickets.currentStage, "to-tickets");
+
+    const toTicketsLabelOnly = resolveSpecPipeline({
+      spec: { ...baseSpec, labels: ["spec", "feat", "to-tickets", "ready-for-agent"] },
+      children: [],
+    });
+    assert.equal(toTicketsLabelOnly.currentStage, "to-tickets");
+
+    const legacyDecomposeLabel = resolveSpecPipeline({
+      spec: { ...baseSpec, labels: ["spec", "feat", "decompose", "ready-for-agent"] },
+      children: [],
+    });
+    assert.equal(legacyDecomposeLabel.currentStage, "to-tickets");
 
     const implement = resolveSpecPipeline({
       spec: { ...baseSpec, labels: ["spec", "feat", "approved"] },
@@ -3137,7 +3149,7 @@ describe("live state aggregation", () => {
       assert.match(pipelineHtml, /data-stage="explore" data-status="done"/);
       assert.match(pipelineHtml, /data-stage="grilling" data-status="done"/);
       assert.match(pipelineHtml, /data-stage="spec" data-status="done"/);
-      assert.match(pipelineHtml, /data-stage="decompose" data-status="done"/);
+      assert.match(pipelineHtml, /data-stage="to-tickets" data-status="done"/);
       assert.match(pipelineHtml, /data-stage="implement" data-status="done"/);
       assert.match(pipelineHtml, /data-stage="verify" data-status="done"/);
       assert.match(pipelineHtml, /data-stage="review" data-status="current"/);

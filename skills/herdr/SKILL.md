@@ -21,12 +21,14 @@ herdr agent list
 
 ## Coordinate Neighboring Agents
 
-- Split only when needed (`herdr pane split --current --direction right --cwd "$PWD" --no-focus`, or `down` for tall/narrow panes) and start an agent with `herdr agent start <name> --kind <kind> --pane <pane-id>`.
-- Send prompts and wait cleanly:
+- Always discover and reuse existing idle/done agent panes across all tabs of `$HERDR_WORKSPACE_ID` first (`herdr pane list --workspace "$HERDR_WORKSPACE_ID"` and `herdr agent list`). Never run `herdr tab create`, `herdr workspace create`, `herdr pane split`, or `herdr agent start` when running under `/factory` (Existing-Pool Only) or unless the user explicitly asks to create a new pane/tab.
+- Only when explicitly requested outside `/factory` pool mode: split (`herdr pane split --current --direction right --cwd "$PWD" --no-focus`, or `down` for tall/narrow panes) and start an agent with `herdr agent start <name> --kind <kind> --pane <pane-id>`.
+- Send prompts and wait cleanly without timeout polling:
   ```bash
-  herdr agent prompt <target> "<text>" --wait --timeout 120000
+  herdr agent prompt <target> "<text>"
+  herdr agent wait <target>
   ```
-  `--wait` waits for `working`/`blocked` activity and settles on `idle`, `done`, or `blocked` (rejects with `agent_blocked` if already waiting on a prompt). Use `herdr agent wait <target> --until blocked` only when waiting for a specific state, and `herdr agent send-keys <target> esc` / `ctrl+c` for interactive keys.
+  Run `herdr agent wait <target>` (or `herdr agent prompt <target> "<text>" --wait`) without `--timeout` and without `--until idle` — Herdr's wait is event-driven and settles immediately on `idle`, `done`, or `blocked` (`--until idle` misses unfocused `done` and `blocked` states; `agent prompt --wait` rejects with `agent_blocked` if already waiting on a prompt). When the calling harness supports background shell commands with completion notifications (such as `run_in_background: true`), run `herdr agent wait <target>` in the background instead of blocking on a foreground timeout; use `herdr agent wait <target> --until blocked` only when waiting for a specific state, and `herdr agent send-keys <target> esc` / `ctrl+c` for interactive keys.
 - Read output cleanly:
   ```bash
   herdr agent get <target>

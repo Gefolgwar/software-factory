@@ -1472,7 +1472,7 @@ export const PIPELINE_STAGES = Object.freeze([
   { id: "explore", label: "explore" },
   { id: "grilling", label: "grilling" },
   { id: "spec", label: "spec" },
-  { id: "decompose", label: "decompose" },
+  { id: "to-tickets", label: "to-tickets" },
   { id: "implement", label: "implement" },
   { id: "verify", label: "verify" },
   { id: "review", label: "review", subStages: REVIEW_SUB_STAGES },
@@ -1549,8 +1549,8 @@ export function resolveSpecPipeline({ spec, project = null, children = [], run =
           ? "verify"
           : specLabels.has("implement")
             ? "implement"
-            : specLabels.has("decompose")
-              ? "decompose"
+            : specLabels.has("to-tickets") || specLabels.has("decompose")
+              ? "to-tickets"
               : specLabels.has("spec-ready")
                 ? "spec"
                 : specLabels.has("grilling")
@@ -1573,7 +1573,7 @@ export function resolveSpecPipeline({ spec, project = null, children = [], run =
   const runStage = run?.stage || null;
   const runState = run?.state || null;
 
-  let currentStage = "decompose";
+  let currentStage = "to-tickets";
   let reason = "";
 
   if (specClosed || (runStage === "done" && runState === "done")) {
@@ -1594,17 +1594,18 @@ export function resolveSpecPipeline({ spec, project = null, children = [], run =
     currentStage = "docs";
     reason = run?.detail || "Updating docs";
   } else if (normalizedChildren.length === 0) {
+    const normalizedRunStage = runStage === "decompose" ? "to-tickets" : runStage;
     const preChildStage =
       labelStage === "explore" ||
       labelStage === "grilling" ||
       labelStage === "spec" ||
-      labelStage === "decompose"
+      labelStage === "to-tickets"
         ? labelStage
-        : runStage === "explore" ||
-            runStage === "grilling" ||
-            runStage === "spec" ||
-            runStage === "decompose"
-          ? runStage
+        : normalizedRunStage === "explore" ||
+            normalizedRunStage === "grilling" ||
+            normalizedRunStage === "spec" ||
+            normalizedRunStage === "to-tickets"
+          ? normalizedRunStage
           : null;
     if (preChildStage) {
       currentStage = preChildStage;
@@ -1613,8 +1614,8 @@ export function resolveSpecPipeline({ spec, project = null, children = [], run =
       currentStage = labelStage;
       reason = run?.detail || `In ${labelStage} stage`;
     } else {
-      currentStage = "decompose";
-      reason = run?.detail || "Spec created; tickets not decomposed yet";
+      currentStage = "to-tickets";
+      reason = run?.detail || "Spec created; tickets not created yet";
     }
   } else if (openImplTasks.length > 0) {
     currentStage = "implement";
@@ -2848,7 +2849,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   };
   var stageLabels = {
     preflight: "preflight", classify: "classify", explore: "explore", grilling: "grilling",
-    spec: "spec", decompose: "decompose", plan: "spec + tickets",
+    spec: "spec", "to-tickets": "to-tickets", decompose: "to-tickets", plan: "spec + tickets",
     awaiting_approval: "approval gate", resume: "resume", implement: "implement", execute: "execute",
     verify: "verify", quality: "quality", review: "review", architecture: "improve-codebase-architecture",
     "improve-codebase-architecture": "improve-codebase-architecture", "loop-spec": "loop-spec",

@@ -1,6 +1,6 @@
 ---
 name: factory
-description: Autonomous spec-driven software factory orchestrator inside Herdr. Supports `/factory [prompt]`, `--auto`, `--resume #<spec-issue>`, and isolated single-stage flags (`--explore`, `--grilling`, `--spec`, `--decompose`, `--implement`, `--verify`, `--code-review`, `--architecture`, `--security`, `--review`, `--docs`, `--finalize`).
+description: Autonomous spec-driven software factory orchestrator inside Herdr. Supports `/factory [prompt]`, `--auto`, `--resume #<spec-issue>`, and isolated single-stage flags (`--explore`, `--grilling`, `--spec`, `--to-tickets`, `--implement`, `--verify`, `--code-review`, `--architecture`, `--security`, `--review`, `--docs`, `--finalize`).
 ---
 
 # Software Factory (`/factory`)
@@ -9,19 +9,19 @@ You are the **team lead (orchestrator)** running inside Herdr (harness-agnostic:
 
 ## Entry Points & Single-Stage Flags
 
-- `/factory [prompt]` — full lifecycle from `explore` to `done` (pauses at grilling if human input is needed, and at **"Approve spec & tickets to start implementation?"**).
-- `/factory --auto [prompt]` — full lifecycle skipping planned approval gates (never bypasses target validation or prerequisite gating).
+- `/factory [prompt]` — full lifecycle from `explore` to `done` (pauses at grilling if human input is needed, and at spec approval **"Approve spec and select ticket granularity (`standard` | `max`)?"** before `to-tickets`).
+- `/factory --auto [prompt]` — full lifecycle skipping planned approval gates (uses `max` granularity by default; never bypasses target validation or prerequisite gating).
 - `/factory --resume #<spec-issue>` — inspect GitHub (`gh issue view`, `sub_issues`) and OpenProject state (`GET /api/v3/work_packages/<id>`) and continue from the active stage without duplicating issues.
 - **Single-stage flags** — run only that stage (including its bounded rework loop where applicable), post its checkpoint when applicable, and stop before subsequent stages or `done` (continue later with `/factory --resume #<spec-issue>`):
   - Pre-spec or existing spec: `/factory --explore [prompt]`, `/factory --grilling [prompt]` (or `/factory --grilling #<spec-issue>`), `/factory --spec [prompt]` (or `/factory --spec #<spec-issue>`).
-  - Spec-based: `/factory --decompose #<spec-issue>`, `/factory --implement #<spec-issue>`, `/factory --verify #<spec-issue>`, `/factory --code-review #<spec-issue>`, `/factory --architecture #<spec-issue>` (includes nested `loop-spec`s up to depth 2), `/factory --security #<spec-issue>`, `/factory --review #<spec-issue>` (`code-review -> architecture -> security`), `/factory --docs #<spec-issue>`, `/factory --finalize #<spec-issue>` (`graphify . update`, summary, close).
+  - Spec-based: `/factory --to-tickets #<spec-issue>`, `/factory --implement #<spec-issue>`, `/factory --verify #<spec-issue>`, `/factory --code-review #<spec-issue>`, `/factory --architecture #<spec-issue>` (includes nested `loop-spec`s up to depth 2), `/factory --security #<spec-issue>`, `/factory --review #<spec-issue>` (`code-review -> architecture -> security`), `/factory --docs #<spec-issue>`, `/factory --finalize #<spec-issue>` (`graphify . update`, summary, close).
 
 ### Target Validation (`#<spec-issue>`)
 
 Before any spec-based stage, verify `#N` via `gh issue view <N>`:
 1. **Missing issue or omitted `#N`:** Explain the request does not match `/factory` workflow logic (spec-based stages need an open `spec` issue), list open specs (`gh issue list --label spec --state open --limit 10`), and offer `/factory [prompt]`.
 2. **Non-spec sub-issue of parent spec `#P`:** Explain `#N` is a child ticket/finding of `#P` and recommend `/factory --<stage> #<P>` or `/factory --resume #<P>`.
-3. **Standalone non-spec issue:** Explain `#N` is outside the `/factory` workflow and offer options with a recommendation: (recommended) start a new `/factory` spec referencing `#N`; promote `#N` into a `spec` (`grilling -> spec -> decompose`); or pick an existing open `spec`.
+3. **Standalone non-spec issue:** Explain `#N` is outside the `/factory` workflow and offer options with a recommendation: (recommended) start a new `/factory` spec referencing `#N`; promote `#N` into a `spec` (`grilling -> spec -> to-tickets`); or pick an existing open `spec`.
 4. **Closed `spec`:** Warn that `#N` is closed and offer options with a recommendation: (recommended) start a new `/factory` feat/fix; or reopen `#N` (`gh issue reopen <N>`) and run the requested stage.
 5. **Nested `loop-spec` (`spec` + `loop-spec`):** Allow direct single-stage execution while enforcing `Loop-Parent` and `Loop-Depth` (max 2).
 
@@ -29,7 +29,7 @@ Stop immediately on invalid targets and present the case-specific options with a
 
 ### Prerequisite Gating & Checkpoints
 
-Ordered chain: `spec -> approved -> decompose -> implement -> verify -> code-review -> architecture -> security -> docs -> finalize`
+Ordered chain: `spec -> approved -> to-tickets -> implement -> verify -> code-review -> architecture -> security -> docs -> finalize`
 
 - Verify real GitHub state (stage/status labels, sub-issues, findings, `loop-spec` children) and Stage Checkpoint Comments against current `HEAD` (`git rev-parse HEAD`). A draft in `explore` or `grilling` has not completed `spec`.
 - After clean `verify`, `code-review`, `architecture`, `security`, or `docs`, post an English checkpoint comment on `#<spec-issue>`:
@@ -51,24 +51,26 @@ Ordered chain: `spec -> approved -> decompose -> implement -> verify -> code-rev
 ## Canonical Pipeline
 
 ```text
-explore -> grilling -> spec -> decompose -> implement -> verify -> review (code-review -> improve-codebase-architecture -> security + bounded rework) -> docs -> finalize + graphify . update -> done
+explore -> grilling -> spec -> to-tickets -> implement -> verify -> review (code-review -> improve-codebase-architecture -> security + bounded rework) -> docs -> finalize + graphify . update -> done
   ▲                                                                   │
   └────────── ↩ loop-spec (Strong architecture findings, max depth 2) ─┘
 ```
 
 ## Core Principles
 
-- **Strict Orchestrator Role:** Never edit/write repository files, implement tickets, fix findings, or update docs in `$HERDR_PANE_ID` — even when `factory.json` sets `worktree: false` or `maxConcurrency: 1`. Always delegate work to neighboring panes via `herdr agent prompt` (`herdr agent wait` / `herdr agent read`).
-- **Lean Context & Compaction Recovery:** Never bulk-read source/test files during `Explore` or `Spec & Decompose`. Re-read `skills/factory/SKILL.md` in full after any context compaction or before downstream stages if not in context.
+- **Strict Orchestrator Role:** Never edit/write repository files, implement tickets, fix findings, or update docs in `$HERDR_PANE_ID` — even when `factory.json` sets `worktree: false` or `maxConcurrency: 1`. Always delegate work to existing agent panes via `herdr agent prompt` (`herdr agent wait` / `herdr agent read`).
+- **Existing-Pool Only (No New Tabs, Panes, Agents, or Subagents):** Unconditionally for every `/factory` run (regardless of `factory.json` settings), **never** run `herdr tab create`, `herdr workspace create`, `herdr pane split`, or `herdr agent start`, and **never** spawn harness-native subagents (`Agent` / `Task` tool / built-in subagents). Discover existing agent panes across **all tabs** of `$HERDR_WORKSPACE_ID` (`herdr agent list` / `herdr pane list --workspace "$HERDR_WORKSPACE_ID"`, excluding `$HERDR_PANE_ID`), reuse idle/done panes by resetting them with `/clear` (Claude/Gemini) or `/new` (OpenCode/Codex), and if all pool panes are busy (or none exist), wait via `herdr agent wait` or ask the user — never create new tabs/panes/subagents and never implement yourself.
+- **Event-Driven Waiting (No Timeout Polling):** Never pass `--until idle` (unfocused panes settle to `done` and question prompts settle to `blocked`, so `--until idle` stalls until timeout) and never poll with arbitrary `--timeout` timers. Submit work with `herdr agent prompt <target> ...` (without `--wait` / `--timeout`), then launch `herdr agent wait <target>` (omitting `--until` and `--timeout`) as an asynchronous background shell call (`run_in_background: true` when supported by the harness) so completion wakes the orchestrator immediately on `idle`, `done`, or `blocked`. Use foreground `--wait` without `--timeout` only when the harness has no background shell wakeup.
+- **Lean Context & Compaction Recovery:** Never bulk-read source/test files during `Explore` or `Spec & To-Tickets`. Re-read `skills/factory/SKILL.md` in full after any context compaction or before downstream stages if not in context.
 - **Human-Readable Worker Prompts:** Write clean, well-structured plain text with blank lines, clear indentation/bullets, and concise scope — never a single-line wall of text. Never paste full specs, `docs/constitution.md`, repo agent instructions (`AGENTS.md`), or code snippets/diffs into prompts; pass exact issue numbers (`gh issue view #N`), diff ranges, branch name, target file/symbol pointers, concrete check commands from config (without telling workers to read `factory.json`), and needed `skills/<name>/SKILL.md` paths. When building multi-line shell prompts for `herdr agent prompt`, use literal quoting (PowerShell single-quoted here-string `@'...'@` or POSIX `<<'EOF'`) and never double-quoted strings with backticks (in PowerShell `@"..."@`, `` `f `` becomes `\f` and strips `f` from `flutter`).
-- **Clean Replies & Panes:** Ask workers for concise plain-text replies (5–15 lines); only use a temporary file in `os.tmpdir()` as a fallback if terminal output is truncated or obscured by UI chrome. Reuse idle panes from `herdr pane list --workspace "$HERDR_WORKSPACE_ID"` (resetting with `/clear` or `/new`); if `"herdr": { "poolOnly": true }` and all panes are busy, wait or ask the user rather than implementing yourself.
+- **Clean Replies:** Ask workers for concise plain-text replies (5–15 lines); only use a temporary file in `os.tmpdir()` as a fallback if terminal output is truncated or obscured by UI chrome.
 - **Direct Branch & Zero Repo Clutter:** Work on `feat/<slug>` from `git.defaultBranch` for `feat`, or the default/current branch for `fix` (nested `loop-spec`s share their parent's `<targetBranch>`). Never create `.md`, `.specify/`, `.scratch/`, `jobs/`, `GLOSSARY.md`, `docs/adr/`, `docs/agents/`, `CLAUDE-SECURITY-*`, or HTML artifacts in the target repo; keep ephemeral files in `os.tmpdir()`.
 - **Language Policy:** Converse in the user's language; publish all GitHub/OpenProject artifacts in English.
 
 ## GitHub & OpenProject Reference
 
 - **GitHub (`gh` / `gh api`):**
-  - Keep exactly one active stage label on the spec (`explore -> grilling -> spec-ready -> decompose -> implement -> verify -> review -> docs -> finalize`); create missing labels with `gh label create <name> --force`.
+  - Keep exactly one active stage label on the spec (`explore -> grilling -> spec-ready -> to-tickets -> implement -> verify -> review -> docs -> finalize`); create missing labels with `gh label create <name> --force`.
   - Root draft spec: `gh issue create --title "..." --body "..." --label "spec,<feat|fix>,explore,ready-for-agent"`.
   - Nested `loop-spec`: `gh issue create --title "loop-spec: ..." --body "..." --label "spec,loop-spec,factory:architecture,explore,ready-for-agent"` (body must include `Loop-Parent: #<parent-spec>` and `Loop-Depth: <1|2>`).
   - Sub-issues & blockers: get DB ID via `gh api repos/{owner}/{repo}/issues/<N> --jq .id`, attach via `gh api repos/{owner}/{repo}/issues/<parent>/sub_issues -X POST -F sub_issue_id=<id>`, block via `gh api repos/{owner}/{repo}/issues/<N>/dependencies/blocked_by -X POST -F issue_id=<blocker_id>`.
@@ -87,16 +89,20 @@ Verify `HERDR_ENV=1`, `gh auth status`, clean `git status --short`, `factory.jso
 Immediately create the English draft spec issue (`explore`) and linked OpenProject parent (`todo`), cross-linking URLs/`OP#<id>` (for `loop-spec`, attach as sub-issue of `<parent-spec>`). Keep exploration lightweight (`docs/constitution.md`, `factory.json`, top-level layout, `graphify-out/`). Stop if `--explore`.
 
 ### 2. Grilling
-Set spec label `--remove-label explore --add-label grilling` (OpenProject `inProgress`). Reset a free pane and ask the Griller (`skills/grilling/SKILL.md`) to inspect the repo, `docs/constitution.md`, and `#<current-spec>` and ask frontier design questions without editing files. Answer from repo/prompt context; escalate only genuine product decisions to the user. Confirm synthesis. Stop if `--grilling`.
+Set spec label `--remove-label explore --add-label grilling` (OpenProject `inProgress`). Reset an idle existing pool pane in `$HERDR_WORKSPACE_ID` (across any tab) and ask the Griller (`skills/grilling/SKILL.md`) to inspect the repo, `docs/constitution.md`, and `#<current-spec>` and ask frontier design questions without editing files. Answer from repo/prompt context; escalate only genuine product decisions to the user. Confirm synthesis. Stop if `--grilling`.
 
-### 3. Spec & Decompose
+### 3. Spec & To-Tickets
 1. **Spec:** Following `skills/to-spec/SKILL.md`, edit `#<current-spec>` in place (`gh issue edit ... --remove-label grilling --add-label spec-ready`) and update OpenProject description. Stop if `--spec`.
-2. **Decompose:** Transition to `--remove-label spec-ready --add-label decompose`. Follow `skills/to-tickets/SKILL.md` to create maximally granular vertical-slice sub-issues (`task,ready-for-agent`) with concise file/symbol touch-points, attach `sub_issues`, wire `blocked_by`, and create OpenProject subtasks. Stop if `--decompose`.
-3. **Approval Gate:** For root specs (unless `--auto`), ask **"Approve spec & tickets to start implementation?"** and add `approved` on confirmation. Nested `loop-spec`s proceed autonomously after adding `approved`.
+2. **Approval Gate & Granularity Selection:** For root specs (unless `--auto`), ask **"Approve spec and select ticket granularity (`standard` | `max`)?"**, offering both options:
+   - `standard`: tracer-bullet vertical slices sized for one fresh context window (`mattpocock/skills` style, `expand–contract` for wide refactors).
+   - `max` (recommended): maximum granularity — smallest independent vertical slices chained via `blockedBy`.
+   On confirmation, add `approved` (`gh issue edit <current-spec> --add-label approved`). Nested `loop-spec`s and `--auto` runs proceed autonomously after adding `approved` using `max` granularity by default.
+   If running `/factory --to-tickets #<spec-issue>` directly without `--auto` (or `--granularity standard|max`), confirm the choice of `standard` vs `max` (default `max`) before creating tickets.
+3. **To-Tickets:** Transition to `--remove-label spec-ready --add-label to-tickets`. Follow `skills/to-tickets/SKILL.md` using the selected granularity mode (`standard` or `max`) to create vertical-slice sub-issues (`task,ready-for-agent`) with concise file/symbol touch-points, attach `sub_issues`, wire `blocked_by`, and create OpenProject subtasks. Stop if `--to-tickets`.
 
 ### 4. Implement & Verify
 Ensure `<targetBranch>` is checked out.
-1. **Implement:** Transition spec `--remove-label decompose --add-label implement`. Dispatch unblocked open tickets sequentially/in pool (`--remove-label ready-for-agent --add-label in-progress`, OpenProject `inProgress`) to cleared neighboring panes with a structured multi-line prompt, for example:
+1. **Implement:** Transition spec `--remove-label to-tickets --add-label implement`. Dispatch unblocked open tickets sequentially/in pool (`--remove-label ready-for-agent --add-label in-progress`, OpenProject `inProgress`) to cleared idle existing pool panes in `$HERDR_WORKSPACE_ID` (across any tab) with a structured multi-line prompt, for example:
    ```text
    Implement ticket #<N> (parent spec #<current-spec>, OP#<k>) on branch <targetBranch>.
 
@@ -108,7 +114,7 @@ Ensure `<targetBranch>` is checked out.
 2. **Verify:** Transition `--remove-label implement --add-label verify`, confirm clean `git status` and full `factory.json` checks pass (delegate fixes if needed), and post the `verify` checkpoint. Stop if `--verify`.
 
 ### 5. Review (`Code Review -> Improve Codebase Architecture -> Security Audit`)
-Transition spec `--remove-label verify --add-label review` (OpenProject `inReview`) and compute exact `<diffRange>` for the spec. Run each read-only audit in a cleared pane (no file edits, no report files):
+Transition spec `--remove-label verify --add-label review` (OpenProject `inReview`) and compute exact `<diffRange>` for the spec. Run each read-only audit in a cleared idle existing pool pane in `$HERDR_WORKSPACE_ID` (no file edits, no report files):
 
 - **5a. Code Review (`skills/code-review/SKILL.md`)** and **5c. Security Audit (`skills/security/SKILL.md`):**
   Ask for concise actionable findings in `<diffRange>`. Discard noise; for real findings, run the bounded rework loop (max 2 passes/stage, 3 total across code-review & security): create `factory:review` or `factory:security` sub-issues + OpenProject subtasks, delegate fixes, post a **Fix Report** comment, clean working labels, close, and re-audit. Escalate `ready-for-human` / `blocked` if the cap is exceeded. Post the stage checkpoint once clean.
@@ -116,7 +122,7 @@ Transition spec `--remove-label verify --add-label review` (OpenProject `inRevie
   Read the architect's plain-text report. Ignore `Worth exploring` / `Speculative`. For **`Strong`** findings, autonomously select high-value ones; if `currentDepth < 2`, pause `<current-spec>` at `review` and run each selected finding sequentially as a full nested `loop-spec` (`depth + 1` on `<targetBranch>`) through `done`, then refresh `<diffRange>` before **5c. Security Audit**. At `currentDepth === 2`, do not spawn further `loop-spec`s. Post the `architecture` checkpoint once clean.
 
 ### 6. Docs
-Transition `--remove-label review --add-label docs`. If user/project docs need updates, delegate the update to a worker in a cleared neighboring pane on `<targetBranch>` (do not edit documentation files directly in `$HERDR_PANE_ID`, respect Zero Repo Clutter). Post the `docs` checkpoint. Stop if `--docs`.
+Transition `--remove-label review --add-label docs`. If user/project docs need updates, delegate the update to a worker in a cleared idle existing pool pane in `$HERDR_WORKSPACE_ID` on `<targetBranch>` (do not edit documentation files directly in `$HERDR_PANE_ID`, respect Zero Repo Clutter). Post the `docs` checkpoint. Stop if `--docs`.
 
 ### 7. Finalize
 Transition `--remove-label docs --add-label finalize`. Run `graphify . update` if `graphify-out/` exists. Clean working/stage labels (`gh issue edit <current-spec> --remove-label finalize` plus any present working labels), post the **Final Factory Summary** comment, close `#<current-spec>`, and set OpenProject parent to `archived`. Return to parent `loop-spec` or report branch, commit range, and verification results to the user.

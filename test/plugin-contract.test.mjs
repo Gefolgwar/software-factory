@@ -73,7 +73,7 @@ describe("harness-agnostic skill store & package contract", () => {
     assert.match(skill, /^---\r?\n[\s\S]*name:\s*factory[\s\S]*---/);
     assert.match(skill, /--auto/);
     assert.match(skill, /--resume\s+#<spec-issue>/);
-    assert.match(skill, /Approve spec & tickets to start implementation\?/);
+    assert.match(skill, /Approve spec and select ticket granularity \(`standard` \| `max`\)\?/);
     assert.match(skill, /skills\/herdr\/SKILL\.md/);
     assert.match(skill, /herdr agent (?:prompt|read|list)/);
     assert.doesNotMatch(skill, /factory-cli/);
@@ -121,7 +121,7 @@ describe("harness-agnostic skill store & package contract", () => {
     assert.match(skill, /\/factory\s+--spec\s+#<spec-issue>/, "expected --spec to accept #<spec-issue>");
 
     const specFlags = [
-      "--decompose",
+      "--to-tickets",
       "--implement",
       "--verify",
       "--code-review",
@@ -174,7 +174,7 @@ describe("harness-agnostic skill store & package contract", () => {
     assert.match(skill, /outside the `?\/factory`? workflow/i);
     assert.match(skill, /start a new `?\/factory`? spec referencing `?#N`?/i);
     assert.match(skill, /promote `?#N`? into a `?spec`?/i);
-    assert.match(skill, /grilling -> spec -> decompose/);
+    assert.match(skill, /grilling -> spec -> to-tickets/);
     assert.match(skill, /existing open `?spec`?/i);
 
     // Closed spec
@@ -196,7 +196,7 @@ describe("harness-agnostic skill store & package contract", () => {
 
     assert.match(
       skill,
-      /spec -> approved -> decompose -> implement -> verify -> code-review -> architecture -> security -> docs -> finalize/
+      /spec -> approved -> to-tickets -> implement -> verify -> code-review -> architecture -> security -> docs -> finalize/
     );
     assert.match(skill, /real GitHub state/i);
     assert.match(skill, /sub-issues/i);
@@ -219,13 +219,20 @@ describe("harness-agnostic skill store & package contract", () => {
     assert.match(skill, /Cancel/i);
   });
 
-  it("enforces strict orchestrator-only delegation, lightweight explore, and compaction recovery in /factory", () => {
+  it("enforces strict orchestrator-only delegation, unconditional existing-pool-only panes, lightweight explore, and compaction recovery in /factory", () => {
     const skill = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
+    const herdrSkill = readFileSync(path.join(rootDir, "skills", "herdr", "SKILL.md"), "utf8");
 
     assert.match(skill, /Strict Orchestrator Role/i);
     assert.match(skill, /never[^\n]*implement tickets/i);
     assert.match(skill, /worktree:\s*false[\s\S]{0,120}maxConcurrency:\s*1/i);
-    assert.match(skill, /poolOnly[\s\S]{0,160}rather than implementing yourself/i);
+    assert.match(skill, /Existing-Pool Only/i);
+    assert.match(skill, /Unconditionally for every `\/factory` run/i);
+    assert.match(skill, /herdr tab create[\s\S]{0,100}herdr pane split[\s\S]{0,100}herdr agent start/i);
+    assert.match(skill, /native subagents|Agent`?\s*\/\s*`?Task/i);
+    assert.match(skill, /across \*\*all tabs\*\* of `\$HERDR_WORKSPACE_ID`/i);
+    assert.match(skill, /never implement yourself/i);
+    assert.match(herdrSkill, /Never run `herdr tab create`[\s\S]{0,100}`herdr pane split`[\s\S]{0,100}`herdr agent start` when running under `\/factory`/i);
     assert.match(skill, /Compaction Recovery/i);
     assert.match(skill, /re-read `skills\/factory\/SKILL\.md`/i);
     assert.match(skill, /Keep exploration lightweight/i);
@@ -238,12 +245,12 @@ describe("harness-agnostic skill store & package contract", () => {
 
     assert.match(skill, /spec,<feat\|fix>,explore,ready-for-agent/);
     assert.match(skill, /spec,loop-spec,factory:architecture,explore,ready-for-agent/);
-    assert.match(skill, /explore -> grilling -> spec-ready -> decompose -> implement -> verify -> review -> docs -> finalize/);
+    assert.match(skill, /explore -> grilling -> spec-ready -> to-tickets -> implement -> verify -> review -> docs -> finalize/);
     assert.match(skill, /gh label create/);
     assert.match(skill, /--remove-label explore --add-label grilling/);
     assert.match(skill, /--remove-label grilling --add-label spec-ready/);
-    assert.match(skill, /--remove-label spec-ready --add-label decompose/);
-    assert.match(skill, /--remove-label decompose --add-label implement/);
+    assert.match(skill, /--remove-label spec-ready --add-label to-tickets/);
+    assert.match(skill, /--remove-label to-tickets --add-label implement/);
     assert.match(skill, /--remove-label implement --add-label verify/);
     assert.match(skill, /--remove-label verify --add-label review/);
     assert.match(skill, /--remove-label review --add-label docs/);
@@ -280,5 +287,38 @@ describe("harness-agnostic skill store & package contract", () => {
 
     const tddSkill = readFileSync(path.join(rootDir, "skills", "tdd", "SKILL.md"), "utf8");
     assert.doesNotMatch(tddSkill, /\.claude\/factory\.json/);
+  });
+
+  it("enforces event-driven background herdr waiting without --until idle or arbitrary timeout polling", () => {
+    const factorySkill = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
+    const herdrSkill = readFileSync(path.join(rootDir, "skills", "herdr", "SKILL.md"), "utf8");
+
+    assert.match(factorySkill, /Event-Driven Waiting/i);
+    assert.match(factorySkill, /Never pass `--until idle`/);
+    assert.match(factorySkill, /run_in_background:\s*true/);
+    assert.match(factorySkill, /herdr agent wait <target>/);
+
+    assert.match(herdrSkill, /event-driven/i);
+    assert.match(herdrSkill, /without `--timeout` and without `--until idle`/i);
+    assert.match(herdrSkill, /run_in_background:\s*true/);
+  });
+
+  it("supports standard and max ticket granularity modes in /to-tickets and at spec approval in /factory", () => {
+    const factorySkill = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
+    const toTicketsSkill = readFileSync(path.join(rootDir, "skills", "to-tickets", "SKILL.md"), "utf8");
+
+    assert.match(factorySkill, /Approval Gate & Granularity Selection/i);
+    assert.match(factorySkill, /standard/i);
+    assert.match(factorySkill, /max/i);
+    assert.match(factorySkill, /`standard` \| `max`/);
+
+    assert.match(toTicketsSkill, /Granularity Modes/i);
+    assert.match(toTicketsSkill, /`standard`/);
+    assert.match(toTicketsSkill, /`max`/);
+    assert.match(toTicketsSkill, /tracer[- ]bullet/i);
+    assert.match(toTicketsSkill, /expand[–-]contract/i);
+    assert.match(toTicketsSkill, /Code Map/);
+    assert.match(toTicketsSkill, /Zero Repo Markdown/);
+    assert.match(toTicketsSkill, /English artifacts only/);
   });
 });
