@@ -350,6 +350,70 @@ describe("harness-agnostic skill store & package contract", () => {
     assert.doesNotMatch(tddSkill, /\.claude\/factory\.json/);
   });
 
+  it("ships a harness-agnostic AGENTS.md template as the repository entry point", () => {
+    const templatePath = path.join(rootDir, "deploy", "AGENTS.template.md");
+    assert.equal(existsSync(templatePath), true, "expected deploy/AGENTS.template.md to exist");
+    const template = readFileSync(templatePath, "utf8");
+
+    assert.match(template, /<path-to-software-factory>/);
+    assert.match(template, /`\/factory`/);
+    assert.match(template, /`Software Factory:`/);
+    assert.match(template, /skills\/factory\/SKILL\.md/);
+    assert.match(template, /skills\/herdr\/SKILL\.md/);
+    assert.match(template, /read (?:both|the) skill files in full|read[\s\S]{0,80}in full/i);
+    assert.match(template, /factory\.json/);
+    assert.match(template, /docs\/constitution\.md/);
+    assert.match(template, /project configuration[^\n]*rather than application code/i);
+    assert.match(template, /Senior coordinator/);
+    assert.match(template, /Spec Orchestrator/);
+    assert.match(template, /--resume #<spec-issue>/);
+    assert.match(template, /#<spec-issue>/);
+    assert.match(template, /never edit repository code directly/i);
+    assert.match(template, /delegate[\s\S]{0,80}Herdr agents/i);
+    assert.match(template, /only[^\n]*starts with `?\/factory`?[^\n]*`?Software Factory:`?/i);
+    assert.match(template, /every other message[^\n]*delegated worker tasks[^\n]*ignore/i);
+  });
+
+  it("documents repository-based installation without harness junctions, overlays, or setup scripts", () => {
+    const installPath = path.join(rootDir, "docs", "INSTALL.md");
+    const install = readFileSync(installPath, "utf8");
+
+    assert.doesNotMatch(install, /scripts[\\/]setup\.ps1/i);
+    assert.doesNotMatch(install, /New-Item -ItemType Junction/i);
+    assert.doesNotMatch(install, /~\/\.config\/opencode\/skills\/factory|\.config[\\/]opencode[\\/]skills[\\/]factory/i);
+    assert.doesNotMatch(install, /~\/\.claude\/skills\/factory|\.claude[\\/]skills[\\/]factory/i);
+    assert.doesNotMatch(install, /~\/\.agents\/skills\/factory|\.agents[\\/]skills[\\/]factory/i);
+    assert.doesNotMatch(install, /commands[\\/]factory\.md/i);
+    assert.doesNotMatch(install, /OPENCODE_CONFIG|CLAUDE_CONFIG_DIR|config overlay/i);
+
+    assert.match(install, /AGENTS\.template\.md/);
+    assert.match(install, /AGENTS\.md/);
+    assert.match(install, /<path-to-software-factory>/);
+    assert.match(install, /factory\.template\.json/);
+    assert.match(install, /factory\.json/);
+    assert.match(install, /docs\/constitution\.md/);
+    assert.match(install, /git status[^\n]*clean/i);
+    assert.match(install, /harness settings[^\n]*providers[^\n]*models[^\n]*API keys/i);
+    assert.match(install, /\/factory <prompt>/);
+    assert.match(install, /Software Factory: <prompt>/);
+  });
+
+  it("documents AGENTS.md as a repository prerequisite and the Software Factory: trigger in README and skill", () => {
+    const readme = readFileSync(path.join(rootDir, "README.md"), "utf8");
+    assert.match(readme, /`AGENTS\.md`/);
+    assert.match(readme, /AGENTS\.template\.md/);
+    assert.match(readme, /`factory\.json`/);
+    assert.match(readme, /`docs\/constitution\.md`/);
+    assert.match(readme, /Software Factory:/);
+
+    const skill = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
+    assert.match(skill, /Software Factory:/);
+    assert.match(skill, /starts with `\/factory`/);
+    assert.match(skill, /delegated worker tasks[^\n]*ignore/i);
+    assert.match(skill, /current working directory/i);
+    assert.match(skill, /no prompt text|bare `?\/factory`?/i);
+  });
+
   it("enforces event-driven background herdr waiting without --until idle or arbitrary timeout polling", () => {
     const factorySkill = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
     const herdrSkill = readFileSync(path.join(rootDir, "skills", "herdr", "SKILL.md"), "utf8");

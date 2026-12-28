@@ -17,36 +17,23 @@ This package is self-contained (zero npm dependencies) and bundles:
 
 ---
 
-## 2. Quick Setup (Automated)
+## 2. Quick Setup (Repository-Based)
 
-Extract or clone `software-factory`, then run from PowerShell:
+Software Factory setup is harness-independent: the target repository carries its own instructions, and the harness stays stock and untouched. Software Factory never modifies harness settings, providers, models, permissions, plugins, or API keys.
 
-```powershell
-# Basic setup: links ONLY /factory into ~/.claude/skills/factory and ~/.claude-five/skills/factory (when present)
-powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
-
-# Full setup with local OpenProject in Docker (default port 18321) + project + 5-column Board + API token:
-powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -WithOpenProject -Port 18321 -Project software-factory -UserLogin gefolgwar
-```
-
-Restart your Herdr session / terminal afterwards so the new `OPENPROJECT_BASE_URL` and `OPENPROJECT_API_TOKEN` user environment variables take effect.
+To connect a repository, follow [Section 4](#4-connecting-any-existing-project): copy `deploy/AGENTS.template.md` to `AGENTS.md`, replace `<path-to-software-factory>`, copy `deploy/factory.template.json` to `factory.json`, and create `docs/constitution.md`. Commit those files so `git status` is clean.
 
 ---
 
 ## 3. Manual Setup (Step by Step)
 
-### A. Link the Orchestrator Skill (No Context Bloat)
-Expose **only** the orchestrator `/factory` skill to your agent harness (for example `~/.config/opencode/skills/factory`, `~/.claude/skills/factory`, or `~/.agents/skills/factory`) so worker panes do not load all skills into every context window. Repeat for each harness/profile you use:
-```powershell
-# OpenCode
-New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.config\opencode\skills" | Out-Null
-New-Item -ItemType Junction -Path "$env:USERPROFILE\.config\opencode\skills\factory" -Target "<path-to-software-factory>\skills\factory"
+### A. Harness Entry Point
 
-# Claude Code (repeat for ~/.claude-five if used)
-New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.claude\skills" | Out-Null
-New-Item -ItemType Junction -Path "$env:USERPROFILE\.claude\skills\factory" -Target "<path-to-software-factory>\skills\factory"
-```
-*(All other global skills remain in the single `software-factory/skills/` store and are injected by path into worker prompts only when needed — they are read from the local `software-factory` skill store, independent of any harness plugin.)*
+No harness-specific installation is needed. Any harness that reads `AGENTS.md` in the repository root (OpenCode, Claude Code, Codex, and others) receives the Software Factory instructions directly from the target repository.
+
+From the target repository root, invoke Software Factory by writing `/factory <prompt>` or `Software Factory: <prompt>` (the universal fallback for harnesses that reject or transform unknown slash commands). Do not install harness junctions, custom launchers, or copies of provider/API-key configuration, and do not modify `~/.config/opencode`, `~/.claude`, or `~/.agents`.
+
+All skills remain in the single `software-factory/skills/` store and are read by agents through the absolute paths supplied in `AGENTS.md`.
 
 ### B. Deploy OpenProject in Docker
 1. Copy `deploy/docker-compose.yml` to your OpenProject data folder (e.g. `D:\openproject\docker-compose.yml`).
@@ -82,19 +69,23 @@ New-Item -ItemType Junction -Path "$env:USERPROFILE\.claude\skills\factory" -Tar
 ## 4. Connecting Any Existing Project
 
 Inside the target repository:
-1. Copy `deploy/factory.template.json` to `factory.json` in the repo root (`.claude/factory.json` is still supported as a legacy fallback) and update:
+1. Copy `deploy/AGENTS.template.md` to `AGENTS.md` in the repo root and replace `<path-to-software-factory>` with the absolute path to your `software-factory` checkout (for example `D:\Project\software-factory`).
+2. Copy `deploy/factory.template.json` to `factory.json` in the repo root (`.claude/factory.json` is still supported as a legacy fallback) and update:
    - `openproject.project` (OpenProject project identifier)
    - `git.defaultBranch`
    - `checks.test`, `checks.lint` (and optional `checks.typecheck`)
    - `"herdr": { "poolOnly": true }` — uses only open idle panes in your current Herdr space (`HERDR_WORKSPACE_ID`), never spawning extra panes.
    - `"worktree": false` *(optional, defaults to `true`)* — executes tickets sequentially directly in the repo directory without creating temporary `git worktree` copies on disk (forces `maxConcurrency: 1`).
-2. Create `docs/constitution.md` (using `deploy/constitution.template.md` / Spec-Kit `/speckit.constitution` structure) and fill in project principles and governance rules.
-3. Commit `factory.json` and `docs/constitution.md` so `git status` is clean.
-4. Verify directly:
+3. Create `docs/constitution.md` (using `deploy/constitution.template.md` / Spec-Kit `/speckit.constitution` structure) and fill in project principles and governance rules.
+4. Commit `AGENTS.md`, `factory.json`, and `docs/constitution.md` so `git status` is clean.
+5. Verify directly:
    ```powershell
    gh auth status
    herdr pane list --workspace $env:HERDR_WORKSPACE_ID
    ```
+6. From the target repository root, start Software Factory with `/factory <prompt>` or `Software Factory: <prompt>`. The agent reads `AGENTS.md`, loads the skills by absolute path, and selects Senior coordinator or Spec Orchestrator mode from the request.
+
+Software Factory setup never modifies harness settings, providers, models, permissions, plugins, or API keys.
 
 ---
 
