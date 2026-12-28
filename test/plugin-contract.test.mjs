@@ -219,17 +219,22 @@ describe("harness-agnostic skill store & package contract", () => {
     assert.match(skill, /Cancel/i);
   });
 
-  it("enforces strict orchestrator-only delegation, one tab per subagent, no harness subagents or pane splits, lightweight explore, and compaction recovery in /factory", () => {
+  it("enforces strict orchestrator-only delegation, one tab per subagent, immediate worker tab cleanup via herdr tab close, and compaction recovery in /factory", () => {
     const skill = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
     const herdrSkill = readFileSync(path.join(rootDir, "skills", "herdr", "SKILL.md"), "utf8");
 
     assert.match(skill, /Strict Orchestrator Role/i);
     assert.match(skill, /never[^\n]*implement tickets/i);
+    assert.match(skill, /Senior never conducts developer activities|never conduct grilling, code exploration, implementation, or verification/i);
+    assert.match(skill, /full spec lifecycle/i);
     assert.match(skill, /worktree:\s*false[\s\S]{0,120}maxConcurrency:\s*1/i);
     assert.match(skill, /Tab-Per-Subagent/i);
     assert.match(skill, /Unconditionally for every `\/factory` run/i);
     assert.match(skill, /dedicated new Herdr tab/i);
     assert.match(skill, /herdr tab create[\s\S]{0,260}herdr agent start/i);
+    assert.match(skill, /herdr tab close <tab-id>/i);
+    assert.match(skill, /immediate (?:worker )?tab cleanup|immediately close(?:s)? (?:completed )?(?:worker )?tab/i);
+    assert.match(skill, /terminal clutter/i);
     assert.match(skill, /never[^\n]*`?herdr pane split`?/i);
     assert.match(skill, /never[^\n]*`?herdr workspace create`?/i);
     assert.match(skill, /native subagents|Agent`?\s*\/\s*`?Task/i);
@@ -238,6 +243,7 @@ describe("harness-agnostic skill store & package contract", () => {
     assert.match(herdrSkill, /one dedicated tab per sub-agent/i);
     assert.match(herdrSkill, /One Agent per Tab/i);
     assert.match(herdrSkill, /herdr tab create[\s\S]{0,180}herdr agent start/i);
+    assert.match(herdrSkill, /herdr tab close <tab-id>/i);
     assert.match(herdrSkill, /Never run `herdr pane split`/i);
     assert.doesNotMatch(herdrSkill, /Never run `herdr tab create`/i);
     assert.match(skill, /Compaction Recovery/i);
