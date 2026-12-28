@@ -167,7 +167,7 @@ export const COMMAND_GROUPS = [
       {
         command: "/herdr",
         description:
-          "Official Herdr CLI skill: Senior owns one workspace per spec, Orchestrators create one dedicated tab per sub-agent, and agents wait event-driven.",
+          "Official Herdr CLI skill: Senior dispatches spec Orchestrators in dedicated tabs, Orchestrators create one dedicated tab per sub-agent, and agents wait event-driven.",
       },
       {
         command: "/grilling",

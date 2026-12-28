@@ -260,6 +260,7 @@ describe("harness-agnostic skill store & package contract", () => {
     assert.match(factory, /Analyze the Project|Analyze prompt/i);
     assert.match(factory, /gh issue list --label spec --state open/);
     assert.match(factory, /draft GitHub issues[^\n]*missing specs/i);
+    assert.match(factory, /OpenProject parent work packages[^\n]*POST \/api\/v3\/work_packages/i);
     assert.match(factory, /Spec Graph, Ordering, Harness\/Model Pool|dependency waves/i);
     assert.match(factory, /Parallel vs sequential/i);
     assert.match(factory, /Harness\/model pool/i);
