@@ -142,6 +142,35 @@ async function seedJournal(dir) {
   return journal;
 }
 
+function activeOrchestratorAgent(paneId = "wSF:p1") {
+  return {
+    pane_id: paneId,
+    agent: "opencode",
+    agent_status: "idle",
+    workspace_id: "wSF",
+    cwd: "D:\\software-factory",
+    terminal_title_stripped: "Senior",
+    focused: false,
+  };
+}
+
+async function seedActiveOrchestratorRun(
+  dir,
+  { runId = "sf-active-orch", paneId = "wSF:p1", workspaceId = "wSF" } = {}
+) {
+  const journal = createRunJournal({
+    runId,
+    base: { project: "software-factory", mode: "feat", orchestrator: { paneId, workspaceId } },
+    dir,
+    now: () => new Date("2026-01-01T00:02:00.000Z"),
+  });
+  await journal.emit({
+    stage: "awaiting_approval",
+    state: "waiting_human",
+    detail: "Approve spec & tickets to start implementation?",
+  });
+}
+
 describe("live state aggregation", () => {
   it("detects known model names from pane buffer text", () => {
     assert.equal(detectModelFromText("model: claude-sonnet-4-20250514\n"), "claude-sonnet-4-20250514");
@@ -196,7 +225,8 @@ describe("live state aggregation", () => {
       );
       writeFileSync(
         path.join(projectDir, "sess-123.jsonl"),
-        `${JSON.stringify({ type: "assistant", requestedModel: "aistudio/gemini-4-hydrogen" })}\n`
+        `${JSON.stringify({ type: "assistant", requestedModel: "aistudio/gemini-4-hydrogen" })}\n` +
+          `${JSON.stringify({ type: "user", message: { content: "<command-name>/factory</command-name>" } })}\n`
       );
 
       const state = await buildLiveState({
@@ -222,7 +252,7 @@ describe("live state aggregation", () => {
                         focused: false,
                       },
                     ],
-                    workspaces: [{ workspace_id: "wT", label: "omniroute" }],
+                    workspaces: [{ workspace_id: "wT", label: "software-factory" }],
                   },
                 },
               }),
@@ -388,7 +418,7 @@ describe("live state aggregation", () => {
 
       const questionJournal = createRunJournal({
         runId: "sf-question",
-        base: { project: "demo", mode: "feat" },
+        base: { project: "demo", mode: "feat", orchestrator: { paneId: "wX:p1", workspaceId: "wX" } },
         dir,
         now: () => new Date("2026-01-01T00:01:00.000Z"),
       });
@@ -422,6 +452,7 @@ describe("live state aggregation", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "sf-live-visible-"));
     const sources = [];
     try {
+      await seedActiveOrchestratorRun(dir, { paneId: "wX:p1", workspaceId: "wX" });
       const state = await buildLiveState({
         env: {},
         stateDir: dir,
@@ -638,6 +669,7 @@ describe("live state aggregation", () => {
         agentReleased: true,
         detail: "Agent finished; running verification checks",
       });
+      await seedActiveOrchestratorRun(dir, { paneId: "wK:p1", workspaceId: "wK" });
 
       const state = await buildLiveState({
         env: {},
@@ -724,6 +756,7 @@ describe("live state aggregation", () => {
         spec: { number: 461, title: "Closed pane approval", url: "http://gh/461" },
         detail: "Approve spec?",
       });
+      await seedActiveOrchestratorRun(dir);
 
       const state = await buildLiveState({
         env: {},
@@ -741,6 +774,7 @@ describe("live state aggregation", () => {
                       { pane_id: "wK:p1", agent: "opencode", agent_status: "idle", workspace_id: "wK", terminal_title_stripped: "OpenCode" },
                       { pane_id: "wK:p3", agent: "opencode", agent_status: "idle", workspace_id: "wK", terminal_title_stripped: "OpenCode" },
                       { pane_id: "wK:p4", agent: "opencode", agent_status: "idle", workspace_id: "wK", terminal_title_stripped: "OpenCode" },
+                      activeOrchestratorAgent(),
                     ],
                     workspaces: [{ workspace_id: "wK", label: "ExamDE" }],
                   },
@@ -954,7 +988,7 @@ describe("live state aggregation", () => {
       assert.equal(orch.assignment, null);
 
       const html = await fetch(`${server.url}/`).then((r) => r.text());
-      assert.match(html, /isOrchestratingRun/);
+      assert.match(html, /orchestratingRunId/);
     } finally {
       if (server) await server.close();
       rmSync(dir, { recursive: true, force: true });
@@ -975,6 +1009,7 @@ describe("live state aggregation", () => {
         state: "running",
         spec: { number: 460, title: "Restore", url: "https://github.com/Gefolgwar/ExamDE/issues/460" },
       });
+      await seedActiveOrchestratorRun(dir);
 
       const base = "http://op.local";
       const state = await buildLiveState({
@@ -982,7 +1017,11 @@ describe("live state aggregation", () => {
         stateDir: dir,
         exec: async (cmd, args) => {
           if (cmd === "herdr" && args[0] === "api" && args[1] === "snapshot") {
-            return { exitCode: 0, stderr: "", stdout: JSON.stringify({ result: { snapshot: { agents: [], workspaces: [] } } }) };
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({ result: { snapshot: { agents: [activeOrchestratorAgent()], workspaces: [] } } }),
+            };
           }
           if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") {
             return {
@@ -1145,6 +1184,7 @@ describe("live state aggregation", () => {
         spec: { number: 45, title: "Restore tests", url: "http://gh/45" },
         task: { issueNumber: 46, title: "Backup", url: "http://gh/46", opKey: "OP#47" },
       });
+      await seedActiveOrchestratorRun(dir, { paneId: "wX:p1", workspaceId: "wX" });
 
       const base = "http://op.local";
       const responses = new Map([
@@ -1204,7 +1244,7 @@ describe("live state aggregation", () => {
     }
   });
 
-  it("keeps journal runs visible and reports warnings when Herdr and OpenProject are unavailable", async () => {
+  it("returns journal runs and visible warnings when Herdr and OpenProject are unavailable", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "sf-live-partial-"));
     try {
       await seedJournal(dir);
@@ -1221,12 +1261,153 @@ describe("live state aggregation", () => {
       });
 
       assert.equal(state.ok, true);
+      assert.equal(state.active, false);
       assert.equal(state.runs.length, 1);
       assert.equal(state.projects.length, 0);
-      assert.ok(state.warnings.some((w) => /Herdr/.test(w)));
-      assert.ok(state.warnings.some((w) => /OpenProject/.test(w)));
+      assert.equal(state.agents.length, 0);
+      assert.ok(state.warnings.some((warning) => /^Herdr: /.test(warning)));
+      assert.ok(state.warnings.some((warning) => /^OpenProject: /.test(warning)));
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns live agents and projects before /factory while only activating for the software-factory Senior", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-idle-"));
+    const homeDir = mkdtempSync(path.join(tmpdir(), "sf-live-idle-home-"));
+    const mainRepo = path.join(homeDir, "software-factory");
+    const visRepo = path.join(homeDir, "software-factory-visualisation");
+    try {
+      mkdirSync(mainRepo, { recursive: true });
+      mkdirSync(visRepo, { recursive: true });
+      const staleJournal = createRunJournal({
+        runId: "sf-stale-running",
+        base: { project: "examde", mode: "fix" },
+        dir,
+        now: () => new Date("2026-01-01T00:00:00.000Z"),
+      });
+      await staleJournal.emit({
+        stage: "resume",
+        state: "running",
+        spec: { number: 482, title: "Old closed spec", url: "http://gh/482" },
+        opKey: "OP#66",
+      });
+
+      const profileDir = path.join(homeDir, ".claude");
+      const sessionsDir = path.join(profileDir, "sessions");
+      const slug = (cwd) => cwd.replace(/[^a-zA-Z0-9-]/g, "-");
+      const mainProjectDir = path.join(profileDir, "projects", slug(mainRepo));
+      const visProjectDir = path.join(profileDir, "projects", slug(visRepo));
+      mkdirSync(sessionsDir, { recursive: true });
+      mkdirSync(mainProjectDir, { recursive: true });
+      mkdirSync(visProjectDir, { recursive: true });
+      writeFileSync(
+        path.join(sessionsDir, "senior.json"),
+        JSON.stringify({ pid: process.pid, sessionId: "sess-senior", cwd: mainRepo, name: "Senior", updatedAt: Date.now() })
+      );
+      writeFileSync(
+        path.join(sessionsDir, "visualisation.json"),
+        JSON.stringify({ pid: process.pid, sessionId: "sess-vis", cwd: visRepo, name: "Visualisation", updatedAt: Date.now() })
+      );
+      const factoryLine = JSON.stringify({
+        type: "user",
+        message: { content: "<command-name>/factory</command-name>" },
+      });
+      writeFileSync(path.join(mainProjectDir, "sess-senior.jsonl"), `${factoryLine}\n`);
+      writeFileSync(path.join(visProjectDir, "sess-vis.jsonl"), `${factoryLine}\n`);
+
+      // The main Senior session has not run /factory yet; the visualisation workspace has.
+      writeFileSync(path.join(mainProjectDir, "sess-senior.jsonl"), "");
+
+      const makeExec = () => async (cmd, args) => {
+        if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
+        if (args[0] === "api" && args[1] === "snapshot") {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify({
+              result: {
+                snapshot: {
+                  agents: [
+                    {
+                      pane_id: "wX:p7",
+                      agent: "claude",
+                      agent_status: "working",
+                      workspace_id: "wX",
+                      cwd: mainRepo,
+                      terminal_title_stripped: "Senior",
+                      focused: false,
+                    },
+                    {
+                      pane_id: "w0:p1",
+                      agent: "claude",
+                      agent_status: "idle",
+                      workspace_id: "w0",
+                      cwd: visRepo,
+                      terminal_title_stripped: "Visualisation",
+                      focused: false,
+                    },
+                  ],
+                  workspaces: [
+                    { workspace_id: "wX", label: "software-factory" },
+                    { workspace_id: "w0", label: "software-factory-visualisation" },
+                  ],
+                },
+              },
+            }),
+          };
+        }
+        if (args[0] === "agent" && args[1] === "read") {
+          return { exitCode: 0, stderr: "", stdout: "" };
+        }
+        throw new Error(`Unexpected herdr args: ${args.join(" ")}`);
+      };
+      const fetchFn = async (url) => {
+        if (String(url).includes("/api/v3/projects?pageSize=100")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ _embedded: { elements: [{ id: 1, identifier: "examde", name: "ExamDE" }] } }),
+          };
+        }
+        if (String(url).includes("/work_packages?pageSize=100")) {
+          return { ok: true, status: 200, json: async () => ({ _embedded: { elements: [] } }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      };
+      const build = () =>
+        buildLiveState({
+          env: { USERPROFILE: homeDir, HOME: homeDir, OPENPROJECT_BASE_URL: "http://op.local", OPENPROJECT_API_TOKEN: "tok" },
+          stateDir: dir,
+          exec: makeExec(),
+          fetch: fetchFn,
+          detectModels: false,
+        });
+
+      const idle = await build();
+      assert.equal(idle.active, false);
+      assert.equal(idle.agents.length, 2);
+      assert.equal(idle.runs.length, 1);
+      assert.equal(idle.projects.length, 1);
+      assert.equal(idle.specPipelines.length, 1);
+      assert.deepEqual(idle.warnings, []);
+      const idleSenior = idle.agents.find((a) => a.paneId === "wX:p7");
+      assert.equal(idleSenior.workspaceLabel, "software-factory");
+      assert.equal(idleSenior.factorySkillUsed, false);
+      const visualisation = idle.agents.find((a) => a.paneId === "w0:p1");
+      assert.equal(visualisation.workspaceLabel, "software-factory-visualisation");
+      assert.equal(visualisation.factorySkillUsed, true);
+
+      writeFileSync(path.join(mainProjectDir, "sess-senior.jsonl"), `${factoryLine}\n`);
+      const active = await build();
+      assert.equal(active.active, true);
+      assert.equal(active.agents.length, 2);
+      assert.equal(active.runs.length, 1);
+      assert.equal(active.projects.length, 1);
+      assert.equal(active.agents.find((a) => a.paneId === "wX:p7").factorySkillUsed, true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(homeDir, { recursive: true, force: true });
     }
   });
 
@@ -1266,18 +1447,16 @@ describe("live state aggregation", () => {
       assert.match(html, /renderWpRows/);
       assert.match(html, /toggleWp/);
       assert.match(html, /<a href="\/docs">Docs<\/a>/);
-      assert.match(html, /class="card-head"/);
+      assert.match(html, /id="orbital-canvas"/);
+      assert.match(html, /id="inspector"/);
+      assert.match(html, /drawOrbital/);
+      assert.match(html, /renderInspector/);
+      assert.match(html, /selectSpec/);
       assert.match(html, /visibleRuns/);
-      assert.match(html, /id="run-projects"/);
-      assert.match(html, /id="run-agents"/);
-      assert.match(html, /class="tree-row/);
-      assert.match(html, /tree-title/);
-      assert.match(html, /tree-meta/);
-      assert.match(html, /Projects &amp; issues/);
-      assert.match(html, /Orchestrators &amp; subagents/);
-      assert.match(html, /run-panel/);
-      assert.match(html, /isActiveState/);
-      assert.match(html, /isActiveAgent/);
+      assert.doesNotMatch(html, /id="run-projects"/);
+      assert.doesNotMatch(html, /id="run-agents"/);
+      assert.doesNotMatch(html, /id="agents"/);
+      assert.doesNotMatch(html, /id="spec-pipeline"/);
       assert.match(html, /agentPaneHtml/);
       assert.match(html, /projectGithubMetaHtml/);
       assert.doesNotMatch(html, /<span class="badge b-neutral">project<\/span>/);
@@ -1437,12 +1616,17 @@ describe("live state aggregation", () => {
         ],
       ]);
 
+      await seedActiveOrchestratorRun(dir);
       const state = await buildLiveState({
         env: { OPENPROJECT_BASE_URL: base, OPENPROJECT_API_TOKEN: "secret" },
         stateDir: dir,
         exec: async (cmd, args) => {
           if (cmd === "herdr" && args[0] === "api" && args[1] === "snapshot") {
-            return { exitCode: 0, stderr: "", stdout: JSON.stringify({ result: { snapshot: { agents: [], workspaces: [] } } }) };
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({ result: { snapshot: { agents: [activeOrchestratorAgent()], workspaces: [] } } }),
+            };
           }
           return { exitCode: 1, stdout: "", stderr: "" };
         },
@@ -1536,7 +1720,7 @@ describe("live state aggregation", () => {
     }
   });
 
-  it("renders only currently executing work in Projects & issues with executor role, tab, and pane", async () => {
+  it("renders only currently executing work in the spec inspector with executor role, tab, and pane", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "sf-live-run-projects-"));
     try {
       const journal = createRunJournal({
@@ -1644,20 +1828,23 @@ describe("live state aggregation", () => {
         Date,
       };
       vm.runInNewContext(scriptMatch[1], sandbox);
-      sandbox.renderRunProjects(state);
+      sandbox.selectSpec("gh:460");
+      sandbox.render(state);
 
-      const rendered = getEl("run-projects").innerHTML;
-      assert.match(rendered, /#460 Fix: Restore tests/);
+      const rendered = getEl("inspector").innerHTML;
+      assert.match(rendered, /Spec #460/);
+      assert.match(rendered, /Fix: Restore tests/);
       assert.match(rendered, /orchestrator/);
-      assert.match(rendered, /tab 1o/);
-      assert.match(rendered, /pane wK:p1/);
-      assert.match(rendered, /#477 Active finding task/);
+      assert.match(rendered, /1o/);
+      assert.match(rendered, /wK:p1/);
+      assert.match(rendered, /#477/);
+      assert.match(rendered, /Active finding task/);
       assert.match(rendered, /worker/);
-      assert.match(rendered, /tab 2o/);
-      assert.match(rendered, /pane wK:p3/);
+      assert.match(rendered, /2o/);
+      assert.match(rendered, /wK:p3/);
       assert.match(rendered, /opencode \| deepseek-v4\.1-flash/);
       assert.doesNotMatch(rendered, /#476 Stale released task/);
-      assert.doesNotMatch(rendered, /pane wK:p4/);
+      assert.doesNotMatch(rendered, /wK:p4/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -2012,9 +2199,15 @@ describe("live state aggregation", () => {
       vm.runInNewContext(scriptMatch[1], sandbox);
       sandbox.render(state);
 
-      const agentsHtml = getEl("agents").innerHTML;
-      assert.match(agentsHtml, /#501 Build open-only table/);
-      assert.match(agentsHtml, /OP#71/);
+      sandbox.selectSpec("gh:500");
+      sandbox.render(state);
+      const agentsHtml = getEl("inspector").innerHTML;
+      assert.match(agentsHtml, /#501/);
+      assert.match(agentsHtml, /Build open-only table/);
+
+      sandbox.selectIssue(501, "gh:500");
+      sandbox.render(state);
+      assert.match(getEl("inspector").innerHTML, /OP#71/);
 
       const boardsHtml = getEl("boards").innerHTML;
       assert.match(boardsHtml, /#502 Finished slice under open spec/);
@@ -2475,6 +2668,111 @@ describe("live state aggregation", () => {
     }
   });
 
+  it("renders all panels continuously and always lists potential Seniors in the software-factory space with models and status", () => {
+    const html = renderDashboardHtml();
+    assert.doesNotMatch(html, /id="empty-state"/);
+    assert.match(html, /id="live-content">/);
+    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch);
+    const elements = new Map();
+    const getEl = (id) => {
+      if (!elements.has(id)) {
+        elements.set(id, { innerHTML: "", textContent: "", className: "", href: "", hidden: false });
+      }
+      return elements.get(id);
+    };
+    const sandbox = {
+      document: { getElementById: getEl },
+      setInterval: () => {},
+      fetch: async () => ({ json: async () => ({}) }),
+      Date,
+    };
+    vm.runInNewContext(scriptMatch[1], sandbox);
+    const state = {
+      active: false,
+      generatedAt: "2026-01-01T00:00:00.000Z",
+      openproject: { ok: true, baseUrl: "http://op.local", user: null, error: null },
+      runs: [],
+      agents: [
+        {
+          paneId: "wX:p2",
+          tabLabel: "Claude Code",
+          harness: "claude",
+          model: "claude-sonnet-4",
+          status: "idle",
+          workspaceLabel: "software-factory",
+          factorySkillUsed: false,
+          providerPause: null,
+          assignment: null,
+        },
+        {
+          paneId: "wX:p7",
+          tabLabel: "OC | Senior",
+          harness: "opencode",
+          model: "deepseek-v4.1-flash",
+          status: "working",
+          workspaceLabel: "software-factory",
+          factorySkillUsed: true,
+          providerPause: null,
+          assignment: null,
+        },
+        {
+          paneId: "w0:p1",
+          tabLabel: "Visualisation",
+          harness: "claude",
+          model: "aistudio/gemini-4-hydrogen",
+          status: "working",
+          workspaceLabel: "software-factory-visualisation",
+          factorySkillUsed: true,
+          providerPause: null,
+          assignment: null,
+        },
+      ],
+      projects: [
+        {
+          identifier: "examde",
+          name: "ExamDE",
+          url: "http://op.local/projects/examde",
+          boards: [],
+          workPackages: [],
+          openTasks: [],
+          runs: [],
+        },
+      ],
+      specPipelines: [],
+      warnings: [],
+    };
+    sandbox.render(state);
+
+    assert.match(getEl("summary").innerHTML, /Specs/);
+    assert.match(getEl("boards").innerHTML, /No OpenProject boards\./);
+    assert.match(getEl("projects").innerHTML, /ExamDE/);
+    assert.match(getEl("projects").innerHTML, /No open tasks/);
+    const inspector = getEl("inspector").innerHTML;
+    assert.match(inspector, /SENIOR/);
+    assert.match(inspector, /Agents in software-factory space/);
+    assert.match(inspector, /Senior is running in the software-factory space/);
+    assert.match(inspector, /wX:p7/);
+    assert.match(inspector, /deepseek-v4\.1-flash/);
+    assert.match(inspector, /active Senior/);
+    assert.match(inspector, /wX:p2/);
+    assert.match(inspector, /claude-sonnet-4/);
+    assert.match(inspector, /potential Senior/);
+    assert.match(inspector, />running</);
+    assert.match(inspector, />idle</);
+    assert.doesNotMatch(inspector, /w0:p1/);
+    assert.doesNotMatch(inspector, /gemini-4-hydrogen/);
+
+    sandbox.render({ ...state, agents: [], projects: [], warnings: ["Offline warning"] });
+    assert.match(getEl("warnings").innerHTML, /Offline warning/);
+    assert.match(getEl("boards").innerHTML, /No OpenProject boards\./);
+    assert.match(getEl("projects").innerHTML, /No OpenProject projects\./);
+    const emptyInspector = getEl("inspector").innerHTML;
+    assert.match(emptyInspector, /SENIOR/);
+    assert.match(emptyInspector, /No Senior is running in the software-factory space/);
+    assert.match(emptyInspector, /No agents in the software-factory space/);
+  });
+
   it("detects /factory skill invocations in OpenCode session parts", () => {
     assert.equal(
       detectFactorySkillInOpenCodeParts([
@@ -2691,8 +2989,8 @@ describe("live state aggregation", () => {
       assert.equal(planRun.state, "running");
       assert.equal(finalizeRun.spec?.number, 460);
 
-      // Verify dashboard rendering: wK:p1 is orchestrator with wK:p3 nested underneath,
-      // and Projects & issues shows only #482 (OP#66), NOT finished #460 (OP#46).
+      // Verify dashboard rendering: wK:p1 is the orchestrator (sun) for #482 with
+      // wK:p3 as its assigned worker, and finished #460 (OP#46) is not an active spec.
       const html = renderDashboardHtml();
       const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
       assert.ok(scriptMatch);
@@ -2710,15 +3008,14 @@ describe("live state aggregation", () => {
       vm.runInNewContext(scriptMatch[1], sandbox);
       sandbox.render(state);
 
-      const agentsHtml = getEl("run-agents").innerHTML;
-      assert.match(agentsHtml, /class="tree-row orchestrator"/);
-      assert.match(agentsHtml, /#482 Manual apply action/);
-      assert.match(agentsHtml, /class="tree-children"[\s\S]*wK:p3/);
-
-      const projectsHtml = getEl("run-projects").innerHTML;
-      assert.match(projectsHtml, /#482 Manual apply action/);
-      assert.doesNotMatch(projectsHtml, /Old closed fix/);
-      assert.doesNotMatch(projectsHtml, /OP#46/);
+      sandbox.selectSpec("gh:482");
+      const agentsHtml = getEl("inspector").innerHTML;
+      assert.match(agentsHtml, /Spec #482/);
+      assert.match(agentsHtml, /Manual apply action/);
+      assert.match(agentsHtml, /orchestrator/);
+      assert.match(agentsHtml, /#484/);
+      assert.doesNotMatch(agentsHtml, /Old closed fix/);
+      assert.doesNotMatch(agentsHtml, /OP#46/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
       rmSync(homeDir, { recursive: true, force: true });
@@ -2975,7 +3272,7 @@ describe("live state aggregation", () => {
     assert.ok(done.stages.every((s) => s.status === "done"));
   });
 
-  it("aggregates spec pipelines in buildLiveState and renders the Spec pipeline panel above OpenProject boards", async () => {
+  it("aggregates spec pipelines in buildLiveState and renders the planetary inspector above OpenProject boards", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "sf-live-spec-pipeline-"));
     try {
       const base = "http://op.local";
@@ -3033,12 +3330,17 @@ describe("live state aggregation", () => {
         ],
       ]);
 
+      await seedActiveOrchestratorRun(dir);
       const state = await buildLiveState({
         env: { OPENPROJECT_BASE_URL: base, OPENPROJECT_API_TOKEN: "tok" },
         stateDir: dir,
         exec: async (cmd, args) => {
           if (cmd === "herdr" && args[0] === "api" && args[1] === "snapshot") {
-            return { exitCode: 0, stderr: "", stdout: JSON.stringify({ result: { snapshot: { agents: [], workspaces: [] } } }) };
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({ result: { snapshot: { agents: [activeOrchestratorAgent()], workspaces: [] } } }),
+            };
           }
           if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") {
             return {
@@ -3124,9 +3426,10 @@ describe("live state aggregation", () => {
       assert.equal(item.activeFindings[0].number, 488);
 
       const html = renderDashboardHtml();
-      const pipelineIdx = html.indexOf('id="spec-pipeline"');
+      const inspectorIdx = html.indexOf('id="inspector"');
       const boardsIdx = html.indexOf('id="boards"');
-      assert.ok(pipelineIdx > 0 && boardsIdx > pipelineIdx, "Spec pipeline panel must appear above OpenProject boards");
+      assert.ok(inspectorIdx > 0 && boardsIdx > inspectorIdx, "Planetary inspector must appear above OpenProject boards");
+      assert.doesNotMatch(html, /id="spec-pipeline"/);
 
       const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
       const elements = new Map();
@@ -3142,9 +3445,12 @@ describe("live state aggregation", () => {
       };
       vm.runInNewContext(scriptMatch[1], sandbox);
       sandbox.render(state);
+      sandbox.selectSpec("gh:482");
+      sandbox.render(state);
 
-      const pipelineHtml = getEl("spec-pipeline").innerHTML;
-      assert.match(pipelineHtml, /#482 Manual apply action/);
+      const pipelineHtml = getEl("inspector").innerHTML;
+      assert.match(pipelineHtml, /Spec #482/);
+      assert.match(pipelineHtml, /Manual apply action/);
       assert.match(pipelineHtml, /OP#66/);
       assert.match(pipelineHtml, /data-stage="explore" data-status="done"/);
       assert.match(pipelineHtml, /data-stage="grilling" data-status="done"/);
@@ -3153,18 +3459,12 @@ describe("live state aggregation", () => {
       assert.match(pipelineHtml, /data-stage="implement" data-status="done"/);
       assert.match(pipelineHtml, /data-stage="verify" data-status="done"/);
       assert.match(pipelineHtml, /data-stage="review" data-status="current"/);
-      assert.match(pipelineHtml, /data-substage="code-review" data-status="current"/);
-      assert.match(pipelineHtml, /data-substage="improve-codebase-architecture" data-status="pending"/);
-      assert.match(pipelineHtml, /data-substage="security" data-status="pending"/);
       assert.match(pipelineHtml, /data-stage="docs" data-status="pending"/);
       assert.match(pipelineHtml, /data-stage="finalize" data-status="pending"/);
-      assert.match(pipelineHtml, /finalize \+ graphify \. update/);
-      assert.match(pipelineHtml, /data-edge="review-to-docs" data-status="pending"/);
-      assert.match(pipelineHtml, /data-edge="review-to-explore-loop" data-loop-status="pending" data-branch="pending"/);
       assert.match(pipelineHtml, /#488/);
-      assert.match(pipelineHtml, /next: docs → finalize \+ graphify \. update/);
 
-      // Render a spec currently branched into a loop-spec and verify the active backward arrow & paused straight arrow
+      // Render a spec currently branched into a loop-spec and verify the inspector
+      // still shows the parent stage while the loop-spec planet exists in state.
       sandbox.render({
         ...state,
         specPipelines: [
@@ -3178,10 +3478,8 @@ describe("live state aggregation", () => {
           }),
         ],
       });
-      const loopHtml = getEl("spec-pipeline").innerHTML;
-      assert.match(loopHtml, /data-edge="review-to-docs" data-status="paused"/);
-      assert.match(loopHtml, /data-edge="review-to-explore-loop" data-loop-status="active" data-branch="loop"/);
-      assert.match(loopHtml, /in loop \(#490\)/);
+      const loopHtml = getEl("inspector").innerHTML;
+      assert.match(loopHtml, /Manual apply action/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

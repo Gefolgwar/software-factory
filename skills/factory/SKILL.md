@@ -1,13 +1,63 @@
 ---
 name: factory
-description: Autonomous spec-driven software factory orchestrator inside Herdr. Supports `/factory [prompt]`, `--auto`, `--resume #<spec-issue>`, and isolated single-stage flags (`--explore`, `--grilling`, `--spec`, `--to-tickets`, `--implement`, `--verify`, `--code-review`, `--architecture`, `--security`, `--review`, `--docs`, `--finalize`).
+description: Autonomous spec-driven software factory orchestrator. Supports `/factory [prompt]` in any Herdr space as Senior coordinator (analyzes prompt, discovers open specs, drafts missing specs, plans dependency waves, and dispatches one Orchestrator per spec in a dedicated Herdr tab), `/factory --resume #<spec-issue>` (or `/factory [prompt]` with `#<spec-issue>`) as Spec Orchestrator owning the full spec lifecycle, `--auto`, and isolated single-stage flags (`--explore`, `--grilling`, `--spec`, `--to-tickets`, `--implement`, `--verify`, `--code-review`, `--architecture`, `--security`, `--review`, `--docs`, `--finalize`).
 ---
 
 # Software Factory (`/factory`)
 
-You are the **team lead (orchestrator)** running inside Herdr (harness-agnostic: Claude Code, Codex, OpenCode, Gemini, etc.). Coordinate neighboring agent panes via the native `herdr` CLI (`skills/herdr/SKILL.md`), manage repo/issues via `git` and `gh` / `gh api`, and sync OpenProject via REST API v3 (`$OPENPROJECT_BASE_URL/api/v3/...`, Basic Auth `apikey:$OPENPROJECT_API_TOKEN`). Never create or manage Pull Requests.
+`/factory` has two modes selected by its invocation target (harness-agnostic: Claude Code, Codex, OpenCode, Gemini, etc.):
 
-## Entry Points & Single-Stage Flags
+- **Senior mode** — activated when running `/factory [prompt]` in any Herdr space without a specific `#<spec-issue>`. Senior coordinates across specs: analyze prompt and project, discover open specs via `gh issue list --label spec --state open`, create draft GitHub issues (and OpenProject work packages) for missing specs identified in prompt, plan dependency waves (parallel vs sequential), agree spec plan and harness/model pool with the user, and open a dedicated Herdr tab for each spec Orchestrator (`herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd "<repo-path>" --label "orchestrator-spec-<N>" --no-focus`). You never edit repository files, never implement tickets, and never conduct grilling, exploration, verification, or audits yourself.
+- **Spec Orchestrator mode** — activated when running `/factory --resume #<spec-issue>` (or `/factory [prompt]` for a specific spec `#<N>`): owns only this spec, dispatches every sub-agent into its own dedicated Herdr tab inside `$HERDR_WORKSPACE_ID` via the native `herdr` CLI (`skills/herdr/SKILL.md`), manages repo/issues via `git` and `gh` / `gh api`, and syncs OpenProject via REST API v3 (`$OPENPROJECT_BASE_URL/api/v3/...`, Basic Auth `apikey:$OPENPROJECT_API_TOKEN`). Never coordinates other specs, never creates workspaces, and never creates or manages Pull Requests.
+
+## Senior Mode (Any Herdr Space)
+
+When `/factory [prompt]` runs in any Herdr space without an explicit `#<spec-issue>`, you are the **Senior coordinator**, not a single-spec Orchestrator. You never implement code yourself, never run tests or audits yourself, and never create harness-native subagents. You analyze prompt and project, discover open specs via `gh issue list --label spec --state open`, create draft GitHub issues and OpenProject work packages for missing specs identified in the prompt, plan dependency waves (parallel vs sequential), agree a plan and harness/model pool with the user, and dispatch one Orchestrator per spec in a dedicated Herdr tab (`herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd "<repo-path>" --label "orchestrator-spec-<N>" --no-focus` then start an agent running `/factory --resume #<N>`).
+
+### Senior Entry Points
+
+- `/factory [prompt]` — analyze prompt and project, discover open specs, draft missing specs, present a plan (spec graph, dependency waves with parallel vs sequential ordering, harness/model pool per role) and wait for user approval before dispatching any Orchestrator tab.
+- `/factory --auto [prompt]` — skip the plan/pool approval gate (use defaults: the project's configured pool when present, otherwise available harnesses; sequential unless specs are demonstrably independent), still stop on invalid targets or unmet prerequisites.
+
+**Single-Senior guard (mandatory):** Across Herdr spaces, only one active Senior may run at a time. Before planning or creating anything, inspect `herdr api snapshot` / `herdr agent list` for another live agent pane (other than `$HERDR_PANE_ID`) that is running `/factory` Senior (use `herdr agent read <target> --source recent-unwrapped --lines 120` to confirm if needed). If another Senior is already running, stop immediately and reply: "Factory cannot have more than one Senior: another Senior is already running (pane `<pane-id>`). Finish or stop it before starting a new Senior." Do not create workspaces, start agents, or modify repository/GitHub/OpenProject state.
+
+### Senior Flow
+
+1. **Preflight:** Verify `HERDR_ENV=1`, `gh auth status`, clean `git status --short`, and OpenProject credentials. Enforce the Single-Senior guard above across Herdr spaces. Read the target project's `factory.json` (fallback `.claude/factory.json`), `docs/constitution.md`, and current GitHub / OpenProject state (`gh issue list --label spec --state open`, `herdr agent list`).
+2. **Analyze Prompt & Discover Specs:**
+   - Run `gh issue list --label spec --state open` to discover existing open specs.
+   - Inspect the user prompt against discovered specs. Identify which specs already exist and which missing specs are needed to fulfill the prompt.
+   - For missing specs identified in prompt, immediately create draft GitHub issues (`gh issue create --title "<title>" --body "<summary>" --label "spec,feat,explore,ready-for-agent"`) and linked OpenProject parent work packages (`POST /api/v3/work_packages`, status `todo`), cross-linking URLs/`OP#<id>`.
+   - Keep exploration lightweight (`docs/constitution.md`, `factory.json`, top-level layout, `graphify-out/` if present); do not bulk-read source/test files and do not modify the repo.
+3. **Plan: Spec Graph, Dependency Waves, Harness/Model Pool:** Produce a concise English plan covering:
+   - **Specs:** which specs to run — existing `#N` issues via `/factory --resume #<N>` or newly drafted specs — plus their dependencies and wave ordering.
+   - **Parallel vs sequential:** run independent specs in parallel dependency waves (each spec Orchestrator will run in an isolated worktree/branch so they cannot collide); run dependent or overlapping specs sequentially, starting the next only after its predecessor reaches the agreed stage or `done`.
+   - **Harness/model pool:** choose `--kind <harness>` and model for each role — Orchestrator (per spec) and worker roles used by `/factory` (griller, implementer, reviewer, architect, security, docs). Prefer the project's configured pool when present; otherwise propose concrete available harnesses/models.
+4. **Agreement Gate:** Unless `--auto`, show the plan and harness/model pool to the user, state the parallel/sequential recommendation with reasoning, and ask for explicit approval or changes. Do not create any tab or start any agent before confirmation. On rejection, revise the plan and re-ask.
+5. **Dispatch One Dedicated Herdr Tab per Spec Orchestrator:** For each spec in the first wave:
+   1. Open a dedicated Herdr tab in the current workspace (not focused):
+      ```bash
+      herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd "<repo-path>" --label "orchestrator-spec-<N>" --no-focus
+      ```
+   2. Start the per-spec Orchestrator in that tab's pane with the agreed harness kind and model:
+      ```bash
+      herdr agent start "orchestrator-<N>" --kind <kind> --pane <pane-id>
+      ```
+      Pass the agreed model through the harness args after `--` or through `--env` where the harness supports it. Never run two agents in one pane/tab and never use `herdr pane split`.
+   3. Prompt the Orchestrator with a structured multi-line message:
+      - own this spec only (`#<N>` or the new spec prompt) and follow this skill (`/factory --resume #<N>` or `/factory <prompt>`);
+      - use the agreed harness/model pool for every role;
+      - dispatch every sub-agent in its own Herdr tab inside this workspace (`herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd "<repo-path>" --label "<role-or-ticket>" --no-focus` then `herdr agent start <name> --kind <kind> --pane <pane-id>`);
+      - never use harness-native subagents, never use `herdr pane split`, never edit files itself, and never create other workspaces;
+      - report progress, questions, and completion back to Senior.
+   For sequential specs, wait until the predecessor's Orchestrator reaches the agreed checkpoint or `done`, then dispatch the next tab. For parallel specs, open all tabs in the same wave and monitor them concurrently.
+6. **Monitor, Relay Gates, Report:** Monitor Orchestrators via `herdr agent list` / `herdr agent read <target> --source recent-unwrapped --lines 120`, waiting event-driven (`herdr agent wait <target>`, backgrounded with `run_in_background: true` when supported). Relay genuine user decisions and approval gates to the user in their language. On completion of a spec or wave, report status, branch, verification results, and the next wave. Do not close workspaces/tabs you created until the spec is done and the user agrees, and never close spaces/tabs created by someone else. Re-read this skill after any context compaction.
+
+**Invalid or missing input:** If the project or target spec is invalid, missing, closed, or ambiguous, stop and present concrete options with a recommendation (same recovery style as `/factory` target validation) rather than opening spaces blindly.
+
+## Spec Orchestrator Mode
+
+### Entry Points & Single-Stage Flags
 
 - `/factory [prompt]` — full lifecycle from `explore` to `done` (pauses at grilling if human input is needed, and at spec approval **"Approve spec and select ticket granularity (`standard` | `max`)?"** before `to-tickets`).
 - `/factory --auto [prompt]` — full lifecycle skipping planned approval gates (uses `max` granularity by default; never bypasses target validation or prerequisite gating).
@@ -58,8 +108,8 @@ explore -> grilling -> spec -> to-tickets -> implement -> verify -> review (code
 
 ## Core Principles
 
-- **Strict Orchestrator Role:** Never edit/write repository files, implement tickets, fix findings, or update docs in `$HERDR_PANE_ID` — even when `factory.json` sets `worktree: false` or `maxConcurrency: 1`. Always delegate work to existing agent panes via `herdr agent prompt` (`herdr agent wait` / `herdr agent read`).
-- **Existing-Pool Only (No New Tabs, Panes, Agents, or Subagents):** Unconditionally for every `/factory` run (regardless of `factory.json` settings), **never** run `herdr tab create`, `herdr workspace create`, `herdr pane split`, or `herdr agent start`, and **never** spawn harness-native subagents (`Agent` / `Task` tool / built-in subagents). Discover existing agent panes across **all tabs** of `$HERDR_WORKSPACE_ID` (`herdr agent list` / `herdr pane list --workspace "$HERDR_WORKSPACE_ID"`, excluding `$HERDR_PANE_ID`), reuse idle/done panes by resetting them with `/clear` (Claude/Gemini) or `/new` (OpenCode/Codex), and if all pool panes are busy (or none exist), wait via `herdr agent wait` or ask the user — never create new tabs/panes/subagents and never implement yourself.
+- **Strict Orchestrator Role:** Never edit/write repository files, implement tickets, fix findings, or update docs in `$HERDR_PANE_ID` — even when `factory.json` sets `worktree: false` or `maxConcurrency: 1`. Always delegate work to sub-agents in their own Herdr tabs via `herdr agent prompt` (`herdr agent wait` / `herdr agent read`).
+- **Tab-Per-Subagent (No Harness Subagents, No Pane Splits):** Unconditionally for every `/factory` run (regardless of `factory.json` settings), every sub-agent dispatch (griller, implementer, reviewer, architect, security, docs) gets its own dedicated new Herdr tab in `$HERDR_WORKSPACE_ID`: run `herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd "<repo>" --label "<role-or-ticket>" --no-focus`, then start the selected agent from the agreed harness/model pool with `herdr agent start <name> --kind <kind> --pane <pane-id>`. A finished tab may be reused for a later dispatch only after resetting it (`/clear` for Claude/Gemini or `/new` for OpenCode/Codex). **Never** spawn harness-native subagents (`Agent` / `Task` tool / built-in subagents), **never** run `herdr pane split`, **never** share one terminal/tab between two agents, and **never** run `herdr workspace create` (Senior owns per-spec workspaces) — and never implement yourself.
 - **Event-Driven Waiting (No Timeout Polling):** Never pass `--until idle` (unfocused panes settle to `done` and question prompts settle to `blocked`, so `--until idle` stalls until timeout) and never poll with arbitrary `--timeout` timers. Submit work with `herdr agent prompt <target> ...` (without `--wait` / `--timeout`), then launch `herdr agent wait <target>` (omitting `--until` and `--timeout`) as an asynchronous background shell call (`run_in_background: true` when supported by the harness) so completion wakes the orchestrator immediately on `idle`, `done`, or `blocked`. Use foreground `--wait` without `--timeout` only when the harness has no background shell wakeup.
 - **Lean Context & Compaction Recovery:** Never bulk-read source/test files during `Explore` or `Spec & To-Tickets`. Re-read `skills/factory/SKILL.md` in full after any context compaction or before downstream stages if not in context.
 - **Human-Readable Worker Prompts:** Write clean, well-structured plain text with blank lines, clear indentation/bullets, and concise scope — never a single-line wall of text. Never paste full specs, `docs/constitution.md`, repo agent instructions (`AGENTS.md`), or code snippets/diffs into prompts; pass exact issue numbers (`gh issue view #N`), diff ranges, branch name, target file/symbol pointers, concrete check commands from config (without telling workers to read `factory.json`), and needed `skills/<name>/SKILL.md` paths. When building multi-line shell prompts for `herdr agent prompt`, use literal quoting (PowerShell single-quoted here-string `@'...'@` or POSIX `<<'EOF'`) and never double-quoted strings with backticks (in PowerShell `@"..."@`, `` `f `` becomes `\f` and strips `f` from `flutter`).
@@ -83,13 +133,13 @@ explore -> grilling -> spec -> to-tickets -> implement -> verify -> review (code
 ## Orchestration Flow
 
 ### 0. Preflight
-Verify `HERDR_ENV=1`, `gh auth status`, clean `git status --short`, `factory.json` (fallback: `.claude/factory.json`), `docs/constitution.md`, and OpenProject env vars. If `--resume #<n>`, inspect GitHub + OpenProject state and `Loop-Depth` (default `0`) and jump to the active stage. Otherwise classify `feat` or `fix`.
+Verify `HERDR_ENV=1`, `gh auth status`, clean `git status --short`, `factory.json` (fallback: `.claude/factory.json`), `docs/constitution.md`, and OpenProject env vars. Confirm you are in the spec's own Herdr workspace (`$HERDR_WORKSPACE_ID`) and use the harness/model pool agreed with Senior; never run `herdr workspace create`. If `--resume #<n>`, inspect GitHub + OpenProject state and `Loop-Depth` (default `0`) and jump to the active stage. Otherwise classify `feat` or `fix`.
 
 ### 1. Explore
 Immediately create the English draft spec issue (`explore`) and linked OpenProject parent (`todo`), cross-linking URLs/`OP#<id>` (for `loop-spec`, attach as sub-issue of `<parent-spec>`). Keep exploration lightweight (`docs/constitution.md`, `factory.json`, top-level layout, `graphify-out/`). Stop if `--explore`.
 
 ### 2. Grilling
-Set spec label `--remove-label explore --add-label grilling` (OpenProject `inProgress`). Reset an idle existing pool pane in `$HERDR_WORKSPACE_ID` (across any tab) and ask the Griller (`skills/grilling/SKILL.md`) to inspect the repo, `docs/constitution.md`, and `#<current-spec>` and ask frontier design questions without editing files. Answer from repo/prompt context; escalate only genuine product decisions to the user. Confirm synthesis. Stop if `--grilling`.
+Set spec label `--remove-label explore --add-label grilling` (OpenProject `inProgress`). Create a dedicated tab for the Griller in `$HERDR_WORKSPACE_ID` (`herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd "<repo>" --label grilling --no-focus`), start the agreed agent in that tab's pane, and ask the Griller (`skills/grilling/SKILL.md`) to inspect the repo, `docs/constitution.md`, and `#<current-spec>` and ask frontier design questions without editing files. Answer from repo/prompt context; escalate only genuine product decisions to the user. Confirm synthesis. Stop if `--grilling`.
 
 ### 3. Spec & To-Tickets
 1. **Spec:** Following `skills/to-spec/SKILL.md`, edit `#<current-spec>` in place (`gh issue edit ... --remove-label grilling --add-label spec-ready`) and update OpenProject description. Stop if `--spec`.
@@ -102,7 +152,7 @@ Set spec label `--remove-label explore --add-label grilling` (OpenProject `inPro
 
 ### 4. Implement & Verify
 Ensure `<targetBranch>` is checked out.
-1. **Implement:** Transition spec `--remove-label to-tickets --add-label implement`. Dispatch unblocked open tickets sequentially/in pool (`--remove-label ready-for-agent --add-label in-progress`, OpenProject `inProgress`) to cleared idle existing pool panes in `$HERDR_WORKSPACE_ID` (across any tab) with a structured multi-line prompt, for example:
+1. **Implement:** Transition spec `--remove-label to-tickets --add-label implement`. Dispatch unblocked open tickets sequentially or in parallel, each to its own dedicated new Herdr tab in `$HERDR_WORKSPACE_ID` (`--remove-label ready-for-agent --add-label in-progress`, OpenProject `inProgress`; create the tab with `herdr tab create` and start the agreed agent from the harness/model pool) with a structured multi-line prompt, for example:
    ```text
    Implement ticket #<N> (parent spec #<current-spec>, OP#<k>) on branch <targetBranch>.
 
@@ -114,7 +164,7 @@ Ensure `<targetBranch>` is checked out.
 2. **Verify:** Transition `--remove-label implement --add-label verify`, confirm clean `git status` and full `factory.json` checks pass (delegate fixes if needed), and post the `verify` checkpoint. Stop if `--verify`.
 
 ### 5. Review (`Code Review -> Improve Codebase Architecture -> Security Audit`)
-Transition spec `--remove-label verify --add-label review` (OpenProject `inReview`) and compute exact `<diffRange>` for the spec. Run each read-only audit in a cleared idle existing pool pane in `$HERDR_WORKSPACE_ID` (no file edits, no report files):
+Transition spec `--remove-label verify --add-label review` (OpenProject `inReview`) and compute exact `<diffRange>` for the spec. Run each read-only audit in its own dedicated new Herdr tab in `$HERDR_WORKSPACE_ID` (no file edits, no report files):
 
 - **5a. Code Review (`skills/code-review/SKILL.md`)** and **5c. Security Audit (`skills/security/SKILL.md`):**
   Ask for concise actionable findings in `<diffRange>`. Discard noise; for real findings, run the bounded rework loop (max 2 passes/stage, 3 total across code-review & security): create `factory:review` or `factory:security` sub-issues + OpenProject subtasks, delegate fixes, post a **Fix Report** comment, clean working labels, close, and re-audit. Escalate `ready-for-human` / `blocked` if the cap is exceeded. Post the stage checkpoint once clean.
@@ -122,7 +172,7 @@ Transition spec `--remove-label verify --add-label review` (OpenProject `inRevie
   Read the architect's plain-text report. Ignore `Worth exploring` / `Speculative`. For **`Strong`** findings, autonomously select high-value ones; if `currentDepth < 2`, pause `<current-spec>` at `review` and run each selected finding sequentially as a full nested `loop-spec` (`depth + 1` on `<targetBranch>`) through `done`, then refresh `<diffRange>` before **5c. Security Audit**. At `currentDepth === 2`, do not spawn further `loop-spec`s. Post the `architecture` checkpoint once clean.
 
 ### 6. Docs
-Transition `--remove-label review --add-label docs`. If user/project docs need updates, delegate the update to a worker in a cleared idle existing pool pane in `$HERDR_WORKSPACE_ID` on `<targetBranch>` (do not edit documentation files directly in `$HERDR_PANE_ID`, respect Zero Repo Clutter). Post the `docs` checkpoint. Stop if `--docs`.
+Transition `--remove-label review --add-label docs`. If user/project docs need updates, delegate the update to a worker in a dedicated new Herdr tab in `$HERDR_WORKSPACE_ID` on `<targetBranch>` (do not edit documentation files directly in `$HERDR_PANE_ID`, respect Zero Repo Clutter). Post the `docs` checkpoint. Stop if `--docs`.
 
 ### 7. Finalize
 Transition `--remove-label docs --add-label finalize`. Run `graphify . update` if `graphify-out/` exists. Clean working/stage labels (`gh issue edit <current-spec> --remove-label finalize` plus any present working labels), post the **Final Factory Summary** comment, close `#<current-spec>`, and set OpenProject parent to `archived`. Return to parent `loop-spec` or report branch, commit range, and verification results to the user.

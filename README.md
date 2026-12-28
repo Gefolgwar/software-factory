@@ -6,7 +6,7 @@ Autonomous spec-driven software factory orchestrator for multi-harness agent poo
 
 - **Skills-First Native Orchestration (`skills/` + `project-skills/`)**: Global skills (`skills/`) and per-project skills (`project-skills/<project>/<skill>/SKILL.md`) live inside `software-factory` instead of polluting target repositories.
 - **Zero Wrapper CLI**: The orchestrator interacts directly with `herdr`, `git`, `gh` / `gh api`, and OpenProject REST API v3.
-- **Herdr Space Pool**: Coordinates already-open agent panes (`claude`, `codex`, `gemini`, `opencode`, etc.) directly via `herdr` without worktrees or extra harness wrappers.
+- **Senior -> Per-Spec Orchestrators via `/factory`**: `/factory [prompt]` in any Herdr space acts as the Senior coordinator: it analyzes prompt and project, discovers open specs, drafts missing specs, plans dependency waves (parallel vs sequential), agrees the harness/model pool with the user, and opens one dedicated Herdr tab per spec Orchestrator. Every sub-agent runs in its own dedicated Herdr tab (no harness-native subagents, no split panes).
 - **Single Live Panel**: `npm run live` (or `node src/live.mjs`) serves one zero-dependency dashboard at `http://127.0.0.1:18322` automatically combining Herdr panes/agents, GitHub issues, and OpenProject work packages over SSE.
 
 ## Prerequisites
@@ -19,7 +19,7 @@ Autonomous spec-driven software factory orchestrator for multi-harness agent poo
 
 ## Usage
 
-Run `/factory [prompt]` for guided execution with a spec approval & ticket granularity gate (`standard` | `max`), `/factory --auto [prompt]` for unattended execution, `/factory --resume #<spec-issue>` to resume from GitHub and OpenProject state through to `done`, or `/factory --<stage>` for isolated single-stage execution that stops after the requested stage without advancing. Pre-spec stages accept a prompt (`--explore`, `--grilling`, `--spec`) and spec stages accept `#<spec-issue>` (`--to-tickets`, `--implement`, `--verify`, `--code-review`, `--architecture`, `--security`, `--review`, `--docs`, `--finalize`). See the Live Panel `/docs` command reference for per-flag details and stop-after-stage semantics.
+Run `/factory [prompt]` in any Herdr space to act as Senior: analyze the prompt and project, discover open specs, draft missing specs, agree the spec plan, parallel vs sequential dependency waves, and harness/model pool, then open one dedicated Herdr tab per spec with its own Orchestrator. Only one Senior may run across Herdr spaces at a time; a second `/factory` launch is refused with a single-Senior notice. Run `/factory --resume #<spec-issue>` (or `/factory [prompt]` for an existing spec `#<spec-issue>`) for guided execution with a spec approval & ticket granularity gate (`standard` | `max`), `/factory --auto [prompt]` for unattended execution (skips planned approval gates in both modes), `/factory --resume #<spec-issue>` to resume from GitHub and OpenProject state through to `done`, or `/factory --<stage>` for isolated single-stage execution that stops after the requested stage without advancing. Pre-spec stages accept a prompt (`--explore`, `--grilling`, `--spec`) and spec stages accept `#<spec-issue>` (`--to-tickets`, `--implement`, `--verify`, `--code-review`, `--architecture`, `--security`, `--review`, `--docs`, `--finalize`). See the Live Panel `/docs` command reference for per-flag details and stop-after-stage semantics.
 
 ### Live panel
 

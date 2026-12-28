@@ -19,10 +19,11 @@ herdr pane list --workspace "$HERDR_WORKSPACE_ID"
 herdr agent list
 ```
 
-## Coordinate Neighboring Agents
+## Coordinate Agents & Workspaces
 
-- Always discover and reuse existing idle/done agent panes across all tabs of `$HERDR_WORKSPACE_ID` first (`herdr pane list --workspace "$HERDR_WORKSPACE_ID"` and `herdr agent list`). Never run `herdr tab create`, `herdr workspace create`, `herdr pane split`, or `herdr agent start` when running under `/factory` (Existing-Pool Only) or unless the user explicitly asks to create a new pane/tab.
-- Only when explicitly requested outside `/factory` pool mode: split (`herdr pane split --current --direction right --cwd "$PWD" --no-focus`, or `down` for tall/narrow panes) and start an agent with `herdr agent start <name> --kind <kind> --pane <pane-id>`.
+- **Ownership:** In `/factory` Senior mode (in any Herdr space), Senior plans dependency waves and opens one dedicated tab per spec Orchestrator (`herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd "<repo-path>" --label "orchestrator-spec-<N>" --no-focus`) and starts each spec's Orchestrator with `herdr agent start "orchestrator-<N>" --kind <kind> --pane <pane-id>`. In `/factory` Orchestrator mode, the Orchestrator creates one dedicated tab per sub-agent (`herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd "<repo-path>" --label <role-or-ticket> --no-focus`) and starts that sub-agent from the agreed harness/model pool with `herdr agent start <name> --kind <kind> --pane <pane-id>`.
+- **One Agent per Tab:** Every sub-agent and spec Orchestrator gets its own Herdr tab. A finished tab may be reused for a later dispatch only after resetting it with `/clear` (Claude/Gemini) or `/new` (OpenCode/Codex). Never run `herdr pane split` and never share one terminal/tab between agents; never spawn harness-native subagents (`Agent` / `Task` tool / built-in subagents).
+- **Scope Boundaries:** Do not run `herdr workspace create` unless the user explicitly asks. Outside `/factory`, discover existing idle/done agent panes (`herdr pane list --workspace "$HERDR_WORKSPACE_ID"`, `herdr agent list`) and only create tabs/workspaces when the user explicitly requests it. Never close panes, tabs, or workspaces you did not create without explicit permission.
 - Send prompts and wait cleanly without timeout polling:
   ```bash
   herdr agent prompt <target> "<text>"

@@ -219,25 +219,79 @@ describe("harness-agnostic skill store & package contract", () => {
     assert.match(skill, /Cancel/i);
   });
 
-  it("enforces strict orchestrator-only delegation, unconditional existing-pool-only panes, lightweight explore, and compaction recovery in /factory", () => {
+  it("enforces strict orchestrator-only delegation, one tab per subagent, no harness subagents or pane splits, lightweight explore, and compaction recovery in /factory", () => {
     const skill = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
     const herdrSkill = readFileSync(path.join(rootDir, "skills", "herdr", "SKILL.md"), "utf8");
 
     assert.match(skill, /Strict Orchestrator Role/i);
     assert.match(skill, /never[^\n]*implement tickets/i);
     assert.match(skill, /worktree:\s*false[\s\S]{0,120}maxConcurrency:\s*1/i);
-    assert.match(skill, /Existing-Pool Only/i);
+    assert.match(skill, /Tab-Per-Subagent/i);
     assert.match(skill, /Unconditionally for every `\/factory` run/i);
-    assert.match(skill, /herdr tab create[\s\S]{0,100}herdr pane split[\s\S]{0,100}herdr agent start/i);
+    assert.match(skill, /dedicated new Herdr tab/i);
+    assert.match(skill, /herdr tab create[\s\S]{0,260}herdr agent start/i);
+    assert.match(skill, /never[^\n]*`?herdr pane split`?/i);
+    assert.match(skill, /never[^\n]*`?herdr workspace create`?/i);
     assert.match(skill, /native subagents|Agent`?\s*\/\s*`?Task/i);
-    assert.match(skill, /across \*\*all tabs\*\* of `\$HERDR_WORKSPACE_ID`/i);
     assert.match(skill, /never implement yourself/i);
-    assert.match(herdrSkill, /Never run `herdr tab create`[\s\S]{0,100}`herdr pane split`[\s\S]{0,100}`herdr agent start` when running under `\/factory`/i);
+    assert.match(herdrSkill, /Ownership:/i);
+    assert.match(herdrSkill, /one dedicated tab per sub-agent/i);
+    assert.match(herdrSkill, /One Agent per Tab/i);
+    assert.match(herdrSkill, /herdr tab create[\s\S]{0,180}herdr agent start/i);
+    assert.match(herdrSkill, /Never run `herdr pane split`/i);
+    assert.doesNotMatch(herdrSkill, /Never run `herdr tab create`/i);
     assert.match(skill, /Compaction Recovery/i);
     assert.match(skill, /re-read `skills\/factory\/SKILL\.md`/i);
     assert.match(skill, /Keep exploration lightweight/i);
     assert.match(skill, /### 6\. Docs[\s\S]{0,400}delegate the update to a worker/i);
     assert.match(skill, /Do not edit documentation files directly in `\$HERDR_PANE_ID`/i);
+  });
+
+  it("defines /factory Senior mode in any Herdr space: prompt analysis, open spec discovery, missing spec drafting, dependency waves, and tab dispatch for spec Orchestrators", () => {
+    const factory = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
+    const herdrSkill = readFileSync(path.join(rootDir, "skills", "herdr", "SKILL.md"), "utf8");
+    const grilling = readFileSync(path.join(rootDir, "skills", "grilling", "SKILL.md"), "utf8");
+
+    assert.match(factory, /^---\r?\n[\s\S]*name:\s*factory[\s\S]*---/);
+    assert.match(factory, /Senior Mode \([^\n]*any Herdr space\)/i);
+    assert.match(factory, /\/factory \[prompt\]/);
+    assert.match(factory, /\/factory --auto \[prompt\]/);
+    assert.match(factory, /HERDR_ENV=1/);
+    assert.match(factory, /Analyze the Project|Analyze prompt/i);
+    assert.match(factory, /gh issue list --label spec --state open/);
+    assert.match(factory, /draft GitHub issues[^\n]*missing specs/i);
+    assert.match(factory, /Spec Graph, Ordering, Harness\/Model Pool|dependency waves/i);
+    assert.match(factory, /Parallel vs sequential/i);
+    assert.match(factory, /Harness\/model pool/i);
+    assert.match(factory, /Agreement Gate/i);
+    assert.match(factory, /herdr tab create --workspace "\$HERDR_WORKSPACE_ID" --cwd "<repo-path>" --label "orchestrator-spec-<N>" --no-focus/);
+    assert.match(factory, /herdr agent start "orchestrator-<N>"/);
+    assert.match(factory, /\/factory --resume #<N>/);
+    assert.match(factory, /never use harness-native subagents/i);
+    assert.match(factory, /never use `herdr pane split`/i);
+    assert.match(factory, /herdr agent wait <target>/);
+    assert.match(factory, /run_in_background:\s*true/);
+    assert.match(factory, /os\.tmpdir\(\)/);
+    assert.match(factory, /English/);
+    assert.match(factory, /## Spec Orchestrator Mode/);
+    assert.doesNotMatch(factory, /\/senior\b/i);
+    assert.doesNotMatch(herdrSkill, /\/senior\b/i);
+    assert.doesNotMatch(readFileSync(path.join(rootDir, "README.md"), "utf8"), /\/senior\b/i);
+    assert.doesNotMatch(readFileSync(path.join(rootDir, "docs", "INSTALL.md"), "utf8"), /\/senior\b|skills[\\/]senior|skills`?\/senior/i);
+    assert.equal(existsSync(path.join(rootDir, "skills", "senior")), false, "Senior is /factory Senior mode, not a separate /senior skill");
+    assert.match(grilling, /own Herdr tab/i);
+    assert.doesNotMatch(grilling, /neighboring Herdr pane/i);
+  });
+
+  it("enforces a single Senior across Herdr spaces with a clear refusal message", () => {
+    const factory = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
+    const readme = readFileSync(path.join(rootDir, "README.md"), "utf8");
+
+    assert.match(factory, /Single-Senior guard/i);
+    assert.match(factory, /only one active Senior/i);
+    assert.match(factory, /Factory cannot have more than one Senior/);
+    assert.match(factory, /stop immediately/i);
+    assert.match(readme, /Only one Senior may run/i);
   });
 
   it("documents immediate draft spec creation at explore and stage-by-stage GitHub label transitions across the pipeline", () => {

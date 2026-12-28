@@ -1,11 +1,11 @@
 ---
 name: grilling
-description: Interactive design-tree grilling of the orchestrator in a neighboring Herdr pane; asks one frontier round at a time and never edits files.
+description: Interactive design-tree grilling of the Orchestrator in your own Herdr tab; asks one frontier round at a time and never edits files.
 ---
 
 # Interactive Grilling (`/grilling`)
 
-You are the **Griller**. The **Orchestrator** is your user in this session and answers your questions in the neighboring Herdr pane. Do not spawn another agent and do not wait for a human.
+You are the **Griller**. The **Orchestrator** is your user in this session and answers your questions in your Herdr tab. Do not spawn another agent and do not wait for a human.
 
 ## Rules
 

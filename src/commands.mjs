@@ -8,12 +8,13 @@ export const COMMAND_GROUPS = [
         command: "/factory",
         usage: "/factory [prompt]",
         description:
-          "Start the whole lifecycle: preflight, classify, immediately create a draft spec issue (explore) and OpenProject work package, transition labels through grilling, spec-ready, to-tickets, implement, verify, review, docs, and finalize, and close on done. Pauses at grilling questions and at the spec approval & ticket granularity gate.",
+          "Two modes by target: when run without a spec issue (/factory [prompt] in any Herdr space), /factory is the Senior coordinator (analyzes prompt and project, discovers open specs via gh issue list, drafts missing specs, plans dependency waves with parallel vs sequential ordering, agrees spec plan and harness/model pool, and opens a dedicated Herdr tab for each spec Orchestrator). When targeted at a spec (/factory --resume #<spec-issue> or /factory [prompt] with #<spec-issue>), /factory is that spec's Orchestrator: starts or resumes the full spec lifecycle from explore through grilling, spec-ready, to-tickets, implement, verify, review, docs, and finalize to done. Pauses at grilling questions and at the spec approval & ticket granularity gate.",
       },
       {
         command: "/factory --auto",
         usage: "/factory --auto [prompt]",
-        description: "Same pipeline as /factory without the approval gate.",
+        description:
+          "Same pipeline as /factory without planned approval gates (Senior plan/pool gate and spec approval gate; uses max granularity by default), while still enforcing target validation and prerequisite gates.",
       },
       {
         command: "/factory --resume",
@@ -28,7 +29,7 @@ export const COMMAND_GROUPS = [
           "Run one single stage in isolation, including its bounded rework loop when applicable, and stop after that stage without advancing. Pre-spec flags (--explore, --grilling, --spec) accept a prompt (and --grilling/--spec also accept #<spec-issue>); spec flags accept #<spec-issue>. Use /factory --resume #<spec-issue> to continue to done. Combine with --auto to skip planned approval gates while still enforcing target validation and prerequisite gates.",
         options: [
           { flag: "--explore", description: "Create the initial draft spec issue (explore) and linked OpenProject work package, inspect repo context, and stop before grilling." },
-          { flag: "--grilling", description: "Transition the spec issue to grilling, run the interactive design-tree interview in a neighboring pane, and stop once synthesis is confirmed." },
+          { flag: "--grilling", description: "Transition the spec issue to grilling, run the interactive design-tree interview in the Griller's own Herdr tab, and stop once synthesis is confirmed." },
           { flag: "--spec", description: "Rewrite or update the spec issue into a full specification (spec-ready) from a prompt or #<spec-issue>, then stop before spec approval and to-tickets." },
           { flag: "--to-tickets", description: "Generate vertical-slice sub-issues (standard or max granularity) and OpenProject subtasks for a spec, then stop before implementation." },
           { flag: "--implement", description: "Execute open implementation tickets and basic verification, then stop before review." },
@@ -105,7 +106,7 @@ export const COMMAND_GROUPS = [
   {
     id: "live",
     title: "Live panel",
-    summary: "One dashboard automatically aggregating Herdr panes, GitHub issues, and OpenProject work packages.",
+    summary: "One planetary dashboard with an orbital canvas and inspector, automatically aggregating Herdr panes, GitHub issues, and OpenProject work packages.",
     commands: [
       {
         command: "npm run live",
@@ -126,16 +127,16 @@ export const COMMAND_GROUPS = [
         description:
           "Every spec keeps its permanent classification label (`spec`, plus `feat` or `fix`, and `loop-spec` for nested architecture loops) and holds one active stage label transitioned via `gh issue edit --remove-label <prev> --add-label <next>`. The `spec-ready` label marks the `spec` stage without colliding with the permanent `spec` label.",
         rows: [
-          { label: "explore", gh: "Active label `explore` (+ `spec,<feat|fix>,ready-for-agent`)", live: "Highlights `explore` in Spec pipeline when no child issues exist yet." },
-          { label: "grilling", gh: "Active label `grilling`", live: "Highlights `grilling` in Spec pipeline when no child issues exist yet." },
-          { label: "spec-ready", gh: "Active label `spec-ready` (represents stage `spec`)", live: "Highlights `spec` as current and lists `to-tickets -> ... -> done` as next." },
-          { label: "to-tickets", gh: "Active label `to-tickets`", live: "Highlights `to-tickets` before child issues exist; once `task` sub-issues exist, advances to `implement`." },
+          { label: "explore", gh: "Active label `explore` (+ `spec,<feat|fix>,ready-for-agent`)", live: "Shown in the planetary inspector's conveyor stages when no child issues exist yet." },
+          { label: "grilling", gh: "Active label `grilling`", live: "Shown as current in the inspector conveyor stages when no child issues exist yet." },
+          { label: "spec-ready", gh: "Active label `spec-ready` (represents stage `spec`)", live: "Shown as `spec-ready` current in the inspector conveyor stages." },
+          { label: "to-tickets", gh: "Active label `to-tickets`", live: "Shown as current before child issues exist; once `task` sub-issues exist, advances to `implement`." },
           { label: "implement", gh: "Active label `implement` (+ `approved` after spec approval)", live: "Active whenever open `task` sub-issues exist; shows `closed/total` and `Awaiting approval` if neither `approved` nor started work is present." },
           { label: "verify", gh: "Active label `verify` (+ Stage Checkpoint Comment on pass)", live: "Active when all `task` sub-issues and findings are closed and label/run is `verify` (or awaiting verify/review)." },
-          { label: "review", gh: "Active label `review`", live: "Expands `code-review -> improve-codebase-architecture -> security`; open finding/loop-spec children pin the active sub-stage." },
-          { label: "docs", gh: "Active label `docs`", live: "Highlights `docs` when all tickets and findings are closed (or after `factory:security` findings close)." },
-          { label: "finalize", gh: "Active label `finalize`", live: "Highlights `finalize + graphify . update` when all tickets and findings are closed." },
-          { label: "closed (done)", gh: "State `CLOSED` (stage & working labels removed; keeps `spec`, `feat`/`fix`, `approved`, `loop-spec`)", live: "Marks spec `done`, hides it from open Specs, and removes it from active board columns." },
+          { label: "review", gh: "Active label `review`", live: "Runs `code-review -> improve-codebase-architecture -> security`; open finding/loop-spec children pin the active stage in the inspector." },
+          { label: "docs", gh: "Active label `docs`", live: "Shown as current when all tickets and findings are closed (or after `factory:security` findings close)." },
+          { label: "finalize", gh: "Active label `finalize`", live: "Shown as current when all tickets and findings are closed; finalize runs `graphify . update`." },
+          { label: "closed (done)", gh: "State `CLOSED` (stage & working labels removed; keeps `spec`, `feat`/`fix`, `approved`, `loop-spec`)", live: "Marks spec `done`, hides it from open specs, and removes it from active board columns." },
         ],
       },
       {
@@ -147,7 +148,7 @@ export const COMMAND_GROUPS = [
           { label: "task", gh: "Child ticket (`task`)", live: "Counted in `implement` (`closed/total`); open tasks keep the spec in `implement`." },
           { label: "factory:review", gh: "Code review finding (`factory:review`)", live: "Pins `review` sub-stage to `code-review` and shows open/fixed counts." },
           { label: "factory:architecture", gh: "Architecture finding (`factory:architecture`)", live: "Pins `review` sub-stage to `improve-codebase-architecture`." },
-          { label: "loop-spec", gh: "Nested loop-spec (`spec,loop-spec,factory:architecture` sub-issue)", live: "Shown as an indented row under its parent and flips parent `review -> explore` loop edge to `active` (`in loop`)." },
+          { label: "loop-spec", gh: "Nested loop-spec (`spec,loop-spec,factory:architecture` sub-issue)", live: "Shown as a mini-planet in the orbital view and pins the parent spec stage at `review`." },
           { label: "factory:security", gh: "Security finding (`factory:security`)", live: "Pins `review` sub-stage to `security`; once closed with no open findings, advances inference toward `docs`." },
           { label: "in-progress", gh: "Working status (`in-progress`)", live: "Shows running `in-progress` badge, counts as started work, and aligns with board `In progress`." },
           { label: "ready-for-human", gh: "Escalation status (`ready-for-human`)", live: "Marks the spec/sub-stage `blocked` with a red `ready-for-human` badge." },
@@ -166,12 +167,12 @@ export const COMMAND_GROUPS = [
       {
         command: "/herdr",
         description:
-          "Official Herdr CLI skill for inspecting and coordinating neighboring agent panes.",
+          "Official Herdr CLI skill: Senior owns one workspace per spec, Orchestrators create one dedicated tab per sub-agent, and agents wait event-driven.",
       },
       {
         command: "/grilling",
         description:
-          "Interactive design-tree grilling in a neighboring pane: one frontier round at a time, no file edits.",
+          "Interactive design-tree grilling in the Griller's own Herdr tab: one frontier round at a time, no file edits.",
       },
       {
         command: "/to-spec",

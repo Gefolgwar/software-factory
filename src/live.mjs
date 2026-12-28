@@ -2583,6 +2583,36 @@ export async function buildLiveState({
     }
   }
 
+  const livePaneIds = new Set(agents.map((agent) => agent.paneId).filter(Boolean));
+  const isFactoryWorkspace = (agent) =>
+    String(agent.workspaceLabel ?? "").trim().toLowerCase() === "software-factory";
+  const hasFactorySession = agents.some((agent) => agent.factorySkillUsed && isFactoryWorkspace(agent));
+  const runIsClosed = (run) =>
+    String(run.spec?.ghState ?? "").toLowerCase() === "closed" ||
+    Boolean(run.opKey && closedOpKeys.has(run.opKey));
+  const runHasLiveAnchor = (run) =>
+    [run.orchestrator?.paneId, run.agent?.paneId, ...run.tasks.map((task) => task.agent?.paneId)]
+      .filter(Boolean)
+      .some((paneId) => livePaneIds.has(paneId));
+  const hasActiveRun = runs.some(
+    (run) =>
+      !["done", "failed", "stopped"].includes(String(run.state ?? "")) &&
+      !runIsClosed(run) &&
+      herdrAvailable &&
+      runHasLiveAnchor(run)
+  );
+  const active = hasFactorySession || hasActiveRun;
+  const runningSeniorAgents = agents.filter(
+    (agent) => agent.factorySkillUsed && isFactoryWorkspace(agent) && agent.status === "working"
+  );
+  if (runningSeniorAgents.length > 1) {
+    warnings.push(
+      `Factory cannot have more than one Senior: multiple running Senior agents detected in the software-factory space (${runningSeniorAgents
+        .map((agent) => agent.paneId || agent.tabLabel || "unknown")
+        .join(", ")}).`
+    );
+  }
+
   const specPipelines = [];
   const seenPipelineSpecs = new Set();
   const pipelineKey = (projectId, specNumber, opKey) =>
@@ -2650,6 +2680,7 @@ export async function buildLiveState({
 
   return {
     ok: true,
+    active,
     generatedAt: now().toISOString(),
     liveUrl,
     openproject: {
@@ -2684,13 +2715,14 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Software Factory - Live</title>
 <style>
-  :root { color-scheme: dark; --bg:#0b1020; --panel:#141b31; --panel2:#1b2440; --text:#e8edf9; --muted:#8e9bb8; --line:#2a3557; --accent:#6ea8fe; --ok:#43d19e; --warn:#f7b955; --bad:#ff6b81; }
+  :root { color-scheme: dark; --bg:#050811; --panel:#0B1220; --panel2:#1b2440; --text:#e8edf9; --muted:#8e9bb8; --line:#2a3557; --accent:#38BDF8; --ok:#43d19e; --warn:#f7b955; --bad:#ff6b81; }
   * { box-sizing: border-box; }
+  [hidden] { display:none !important; }
   body { margin:0; background:radial-gradient(1200px 600px at 20% -10%, #1b2a55 0%, var(--bg) 60%); color:var(--text); font:14px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif; }
   a { color:var(--accent); text-decoration:none; }
   a:hover { text-decoration:underline; }
-  header { position:sticky; top:0; z-index:10; backdrop-filter:blur(10px); background:rgba(11,16,32,.82); border-bottom:1px solid var(--line); padding:14px 22px; display:flex; gap:18px; align-items:center; flex-wrap:wrap; }
-  h1 { font-size:18px; margin:0; letter-spacing:.2px; }
+  header { position:sticky; top:0; z-index:10; backdrop-filter:blur(10px); background:rgba(5,8,17,.88); border-bottom:1px solid var(--line); padding:10px 18px; display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+  h1 { font-size:17px; margin:0; letter-spacing:.2px; }
   h2 { font-size:15px; margin:22px 0 10px; color:#c8d4ee; text-transform:uppercase; letter-spacing:.12em; }
   .tabs { display:flex; gap:4px; background:rgba(142,155,184,.1); border:1px solid var(--line); border-radius:10px; padding:3px; }
   .tabs a { padding:5px 12px; border-radius:8px; color:var(--muted); font-size:13px; }
@@ -2700,29 +2732,17 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   .dot.live { background:var(--ok); }
   .muted { color:var(--muted); }
   .spacer { flex:1; }
-  main { padding:18px 22px 60px; max-width:1500px; margin:0 auto; }
-  .summary { display:flex; gap:12px; flex-wrap:wrap; margin-bottom:8px; }
-  .stat { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:10px 14px; min-width:130px; }
+  main { padding:14px 18px 60px; max-width:1700px; margin:0 auto; }
+  .summary { display:flex; gap:12px; flex-wrap:wrap; margin-bottom:10px; }
+  .stat { background:#0B1220; border:1px solid var(--line); border-radius:12px; padding:10px 14px; min-width:130px; }
   .stat b { display:block; font-size:20px; }
   .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(420px, 1fr)); gap:14px; }
-  .card { background:linear-gradient(180deg, var(--panel) 0%, #11182b 100%); border:1px solid var(--line); border-radius:14px; padding:14px; }
+  .card { background:linear-gradient(180deg, #0B1220 0%, #11182b 100%); border:1px solid var(--line); border-radius:14px; padding:14px; }
   .card h3 { margin:0 0 6px; font-size:15px; }
   .card-head h3 { overflow-wrap:anywhere; }
-  .run-layout { display:grid; grid-template-columns:minmax(0, 1fr) minmax(0, 1fr); gap:14px; align-items:stretch; }
-  .run-panel { display:flex; flex-direction:column; min-width:0; max-height:calc(100vh - 170px); }
-  .run-tree { margin-top:4px; overflow:auto; flex:1; }
-  .tree-node { margin:6px 0; }
-  .tree-children { margin-left:9px; padding-left:13px; border-left:1px solid rgba(42,53,87,.9); }
-  .tree-row { padding:7px 9px; border:1px solid var(--line); border-radius:10px; background:rgba(20,27,49,.55); }
-  .tree-row.project-row { border-color:rgba(142,155,184,.4); }
-  .tree-row.spec-row { border-color:rgba(110,168,254,.4); background:rgba(110,168,254,.07); }
-  .tree-row.orchestrator { border-color:rgba(110,168,254,.55); background:rgba(110,168,254,.1); box-shadow:inset 3px 0 0 var(--accent); }
-  .tree-title { font-size:13px; line-height:1.4; overflow-wrap:anywhere; }
-  .tree-meta { margin-top:5px; display:flex; gap:7px; align-items:center; flex-wrap:wrap; }
-  .tree-meta .small { min-width:0; overflow-wrap:anywhere; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; letter-spacing:.02em; border:1px solid transparent; }
-  .b-running { background:rgba(110,168,254,.14); color:#9dc4ff; border-color:rgba(110,168,254,.35); }
+  .b-running { background:rgba(56,189,248,.14); color:#7dd3fc; border-color:rgba(56,189,248,.35); }
   .b-wait { background:rgba(247,185,85,.14); color:#ffd28a; border-color:rgba(247,185,85,.4); }
   .b-done { background:rgba(67,209,158,.14); color:#8ff0c9; border-color:rgba(67,209,158,.35); }
   .b-bad { background:rgba(255,107,129,.14); color:#ff9aa9; border-color:rgba(255,107,129,.4); }
@@ -2741,17 +2761,17 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   .tree-toggle { flex:0 0 auto; display:inline-flex; align-items:center; justify-content:center; width:16px; height:17px; margin-right:4px; padding:0; border:0; background:transparent; color:var(--muted); font-size:11px; line-height:1; cursor:pointer; }
   .tree-toggle:hover { color:var(--text); }
   .tree-toggle.leaf { pointer-events:none; }
-  tr.wp-spec td { background:rgba(110,168,254,.07); }
+  tr.wp-spec td { background:rgba(56,189,248,.07); }
   tr.wp-spec td:first-child { box-shadow:inset 3px 0 0 var(--spec-color); }
-  tr.wp-spec.spec-feat { --spec-color:#6ea8fe; }
-  tr.wp-spec.spec-fix { --spec-color:#f7b955; }
-  tr.wp-spec.spec-bug { --spec-color:#ff6b81; }
-  tr.wp-spec.spec-fix td { background:rgba(247,185,85,.07); }
-  tr.wp-spec.spec-bug td { background:rgba(255,107,129,.08); }
+  tr.wp-spec.spec-feat { --spec-color:#38BDF8; }
+  tr.wp-spec.spec-fix { --spec-color:#FBBF24; }
+  tr.wp-spec.spec-bug { --spec-color:#FB7185; }
+  tr.wp-spec.spec-fix td { background:rgba(251,191,36,.07); }
+  tr.wp-spec.spec-bug td { background:rgba(251,113,133,.08); }
   tr.wp-spec .wp-link { font-weight:600; }
-  .badge.b-spec-feat { background:rgba(110,168,254,.16); color:#9dc4ff; border-color:rgba(110,168,254,.4); }
-  .badge.b-spec-fix { background:rgba(247,185,85,.16); color:#ffd28a; border-color:rgba(247,185,85,.4); }
-  .badge.b-spec-bug { background:rgba(255,107,129,.16); color:#ff9aa9; border-color:rgba(255,107,129,.4); }
+  .badge.b-spec-feat { background:rgba(56,189,248,.16); color:#7dd3fc; border-color:rgba(56,189,248,.4); }
+  .badge.b-spec-fix { background:rgba(251,191,36,.16); color:#fcd34d; border-color:rgba(251,191,36,.4); }
+  .badge.b-spec-bug { background:rgba(251,113,133,.16); color:#fda4af; border-color:rgba(251,113,133,.4); }
   .gh-ref { font-family:ui-monospace, SFMono-Regular, Consolas, monospace; font-size:11px; padding:1px 6px; border-radius:6px; border:1px solid rgba(142,155,184,.35); color:#c8d4ee; background:rgba(142,155,184,.1); white-space:nowrap; }
   a.gh-ref:hover { text-decoration:none; border-color:var(--accent); color:#fff; }
   .boards { display:flex; flex-direction:column; gap:14px; }
@@ -2759,9 +2779,9 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   .board-head h3 { margin:0; font-size:15px; }
   .board-filters { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
   .board-filter { appearance:none; border:1px solid var(--line); background:rgba(142,155,184,.08); color:var(--muted); border-radius:999px; padding:3px 10px; font:inherit; font-size:12px; cursor:pointer; }
-  .board-filter:hover { color:var(--text); border-color:rgba(110,168,254,.5); }
-  .board-filter.active { background:rgba(110,168,254,.18); color:#dce9ff; border-color:rgba(110,168,254,.55); font-weight:600; }
-  .board-proj { font-size:11px; font-weight:600; padding:1px 7px; border-radius:999px; border:1px solid rgba(110,168,254,.38); background:rgba(110,168,254,.12); color:#bcd7ff; white-space:nowrap; }
+  .board-filter:hover { color:var(--text); border-color:rgba(56,189,248,.5); }
+  .board-filter.active { background:rgba(56,189,248,.18); color:#dce9ff; border-color:rgba(56,189,248,.55); font-weight:600; }
+  .board-proj { font-size:11px; font-weight:600; padding:1px 7px; border-radius:999px; border:1px solid rgba(56,189,248,.38); background:rgba(56,189,248,.12); color:#7dd3fc; white-space:nowrap; }
   a.board-proj:hover { text-decoration:none; border-color:var(--accent); color:#fff; }
   .board-cols { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:10px; align-items:start; }
   .board-col { background:rgba(11,16,32,.48); border:1px solid var(--line); border-radius:12px; padding:10px; min-width:0; }
@@ -2772,40 +2792,43 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   .board-card { background:rgba(20,27,49,.82); border:1px solid var(--line); border-radius:10px; padding:8px 10px; font-size:12.5px; }
   .board-card-title { line-height:1.35; overflow-wrap:anywhere; }
   .board-card-meta { margin-top:6px; display:flex; gap:5px; flex-wrap:wrap; align-items:center; }
-  .spec-pipeline { display:flex; flex-direction:column; gap:10px; }
-  .pipeline-list { display:grid; grid-template-columns:repeat(auto-fit, minmax(430px, 1fr)); gap:12px; align-items:start; }
-  .pipeline-item { background:rgba(11,16,32,.48); border:1px solid var(--line); border-radius:12px; padding:12px 14px; }
-  .pipeline-head { display:flex; align-items:center; gap:7px; flex-wrap:wrap; margin-bottom:10px; }
-  .pipeline-title { font-size:13.5px; font-weight:600; overflow-wrap:anywhere; }
-  .pipeline-flow { display:grid; grid-template-columns:minmax(235px, 310px) minmax(150px, 1fr); align-items:stretch; column-gap:0; }
-  .pipeline-row { grid-column:1; display:flex; flex-direction:column; align-items:stretch; }
-  .stage-step { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:5px 10px; border-radius:9px; font-size:12px; border:1px solid var(--line); line-height:1.25; white-space:nowrap; }
-  .stage-step-main { display:inline-flex; align-items:center; gap:6px; min-width:0; }
-  .stage-done { background:rgba(67,209,158,.12); border-color:rgba(67,209,158,.38); color:#8ff0c9; }
-  .stage-current { background:rgba(110,168,254,.2); border-color:rgba(110,168,254,.65); color:#dce9ff; font-weight:600; box-shadow:0 0 0 1px rgba(110,168,254,.22); }
-  .stage-blocked { background:rgba(255,107,129,.16); border-color:rgba(255,107,129,.55); color:#ff9aa9; font-weight:600; }
-  .stage-pending { background:rgba(142,155,184,.06); border-color:rgba(42,53,87,.8); color:var(--muted); }
-  .stage-group { border-radius:10px; padding:8px 10px; border:1px solid var(--line); display:flex; flex-direction:column; }
-  .stage-group-head { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:11.5px; font-weight:600; letter-spacing:.02em; text-transform:uppercase; margin-bottom:6px; }
-  .stage-sublist { display:flex; flex-direction:column; align-items:stretch; }
-  .stage-substep { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:4px 9px; border-radius:7px; font-size:11.5px; border:1px solid var(--line); line-height:1.25; white-space:nowrap; }
-  .stage-v-arrow { display:flex; align-items:center; justify-content:center; gap:6px; height:14px; color:var(--muted); font-size:11px; line-height:1; user-select:none; }
-  .stage-v-arrow.stage-sub-arrow { height:11px; font-size:10px; }
-  .stage-v-arrow.stage-branch-arrow { height:20px; }
-  .stage-arrow-taken { color:#43d19e; font-weight:700; }
-  .stage-arrow-paused { opacity:.42; }
-  .stage-edge-tag { font-size:10px; padding:0 6px; border-radius:999px; border:1px solid currentColor; opacity:.9; }
-  .stage-meta { font-size:11px; padding:0 6px; border-radius:999px; background:rgba(11,16,32,.48); opacity:.92; flex:0 0 auto; }
-  .pipeline-loop-col { grid-column:2; grid-row:1 / 8; position:relative; min-height:0; }
-  .pipeline-loop-track { position:absolute; left:0; top:14px; bottom:74px; width:30px; border-top:2px dashed rgba(142,155,184,.45); border-right:2px dashed rgba(142,155,184,.45); border-bottom:2px dashed rgba(142,155,184,.45); border-radius:0 12px 12px 0; color:var(--muted); }
-  .pipeline-loop-track::before { content:"◀"; position:absolute; left:-5px; top:-8px; font-size:10px; line-height:1; color:inherit; }
-  .pipeline-loop-track.loop-active { border-style:solid; border-color:#f7b955; color:#f7b955; }
-  .pipeline-loop-track.loop-done { border-style:solid; border-color:rgba(67,209,158,.65); color:#8ff0c9; }
-  .pipeline-loop-track.loop-skipped { opacity:.42; }
-  .pipeline-loop-label { position:absolute; left:36px; top:50%; transform:translateY(-50%); padding:3px 9px; border-radius:999px; font-size:11px; background:#121931; border:1px solid currentColor; white-space:nowrap; display:inline-flex; align-items:center; gap:5px; }
-  .pipeline-detail { margin-top:10px; padding-top:8px; border-top:1px solid rgba(42,53,87,.55); display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:12px; color:var(--muted); }
-  @media (max-width:900px) { .run-layout { grid-template-columns:1fr; } }
-  @media (max-width:640px) { .grid { grid-template-columns:1fr; } main { padding:12px; } header { padding:12px; } }
+  .fleet { display:grid; grid-template-columns:minmax(0,1.55fr) minmax(340px,1fr); gap:0; border:1px solid var(--line); border-radius:14px; overflow:hidden; background:#0B1220; }
+  .fleet-left { display:flex; flex-direction:column; min-width:0; }
+  .fleet-canvas { position:relative; height:560px; max-height:62vh; min-height:340px; background:#050811; }
+  #orbital-canvas { display:block; width:100%; height:100%; }
+  .fleet-legend { display:flex; gap:14px; flex-wrap:wrap; padding:8px 12px; border-top:1px solid var(--line); font-size:11.5px; color:var(--muted); background:#0A101D; }
+  .fleet-legend b { color:var(--text); font-weight:600; }
+  #inspector { border-left:1px solid var(--line); background:#0A101D; padding:12px; overflow:auto; max-height:calc(62vh + 41px); min-height:200px; }
+  .insp-card { border-radius:10px; padding:12px; margin-bottom:12px; }
+  .insp-spec { border:1px solid rgba(56,189,248,.4); background:rgba(56,189,248,.08); }
+  .insp-head { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+  .insp-id { font-family:ui-monospace, Consolas, monospace; font-size:12px; font-weight:700; color:#7dd3fc; }
+  .insp-title { margin-top:4px; font-size:14px; font-weight:700; color:#fff; overflow-wrap:anywhere; }
+  .insp-meta { margin-top:6px; font-family:ui-monospace, Consolas, monospace; font-size:11px; color:var(--muted); display:flex; gap:6px; flex-wrap:wrap; }
+  .insp-status { border-radius:6px; background:#1e293b; padding:2px 7px; font-family:ui-monospace, Consolas, monospace; font-size:10px; color:#e2e8f0; }
+  .insp-label { font-size:11px; font-weight:600; color:var(--muted); text-transform:uppercase; letter-spacing:.08em; margin:4px 0 6px; }
+  .stage-grid { display:grid; grid-template-columns:1fr 1fr; gap:5px; }
+  .stage-cell { border-radius:8px; padding:5px 9px; font-family:ui-monospace, Consolas, monospace; font-size:11.5px; display:flex; align-items:center; justify-content:space-between; gap:6px; border:1px solid var(--line); color:var(--muted); background:rgba(11,18,32,.5); }
+  .stage-cell.stage-done { border-color:rgba(67,209,158,.45); background:rgba(6,78,59,.25); color:#6ee7b7; }
+  .stage-cell.stage-current { border-color:#38BDF8; background:rgba(12,74,110,.4); color:#bae6fd; }
+  .stage-cell.stage-blocked { border-color:#FB7185; background:rgba(80,7,36,.4); color:#fecdd3; }
+  .stage-ic { font-size:11px; line-height:1; }
+  .insp-kv { display:grid; grid-template-columns:auto 1fr; gap:4px 12px; font-size:12.5px; margin:6px 0; }
+  .insp-kv dt { color:var(--muted); }
+  .insp-kv dd { margin:0; overflow-wrap:anywhere; }
+  .insp-pre { border-radius:8px; border:1px solid var(--line); background:#050811; padding:8px; font-family:ui-monospace, Consolas, monospace; font-size:11px; color:#cbd5e1; white-space:pre-wrap; overflow-wrap:anywhere; max-height:180px; overflow:auto; }
+  .insp-tasks { display:flex; flex-direction:column; gap:5px; }
+  .insp-task { border:1px solid var(--line); border-radius:8px; padding:6px 9px; font-size:12px; background:rgba(11,18,32,.5); cursor:pointer; }
+  .insp-task:hover { border-color:var(--accent); }
+  .insp-task.sel { border-color:#fff; }
+  .insp-hint { font-size:12px; color:var(--muted); border:1px dashed var(--line); border-radius:10px; padding:12px; text-align:center; }
+  .insp-senior { border:1px solid rgba(251,191,36,.4); background:rgba(69,26,3,.25); }
+  .insp-senior .insp-id { color:#fcd34d; }
+  .insp-agent { border:1px solid var(--line); background:rgba(11,18,32,.6); }
+  .insp-candidate { display:flex; gap:6px; align-items:center; flex-wrap:wrap; border:1px solid var(--line); background:rgba(11,18,32,.6); border-radius:8px; padding:6px 9px; margin-top:6px; font-size:12px; cursor:pointer; }
+  .insp-candidate:hover { border-color:var(--accent); }
+  @media (max-width:1000px) { .fleet { grid-template-columns:1fr; } #inspector { border-left:0; border-top:1px solid var(--line); max-height:none; } .fleet-canvas { height:480px; } }
+  @media (max-width:640px) { .grid { grid-template-columns:1fr; } main { padding:12px; } header { padding:12px 12px; } }
 </style>
 </head>
 <body>
@@ -2819,49 +2842,45 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   <a id="op-link" class="small" href="#" target="_blank" rel="noreferrer">OpenProject</a>
 </header>
 <main>
-  <div class="summary" id="summary"></div>
-  <div id="warnings"></div>
-  <h2>Runs</h2>
-  <div class="run-layout">
-    <section class="card run-panel">
-      <div class="card-head"><h3>Projects &amp; issues</h3></div>
-      <div class="run-tree" id="run-projects"><div class="empty">Loading...</div></div>
-    </section>
-    <section class="card run-panel">
-      <div class="card-head"><h3>Orchestrators &amp; subagents</h3></div>
-      <div class="run-tree" id="run-agents"><div class="empty">Loading...</div></div>
-    </section>
+  <div id="live-content">
+    <div class="summary" id="summary"></div>
+    <div id="warnings"></div>
+    <div class="fleet" id="fleet">
+      <div class="fleet-left">
+        <div class="fleet-canvas"><canvas id="orbital-canvas" data-testid="orbital-factory-canvas"></canvas></div>
+        <div class="fleet-legend"><span><b>SENIOR</b> · software-factory space</span><span><b>Sun</b> · per-spec Orchestrator</span><span><b>Planet</b> · spec (click to inspect)</span><span><b>Moons</b> · tickets (click to inspect)</span><span><b>Mini-planet</b> · loop-spec</span></div>
+      </div>
+      <aside id="inspector"><div class="insp-hint">Loading...</div></aside>
+    </div>
+    <h2>OpenProject boards</h2>
+    <div class="boards" id="boards"><div class="empty">Loading...</div></div>
+    <h2>OpenProject projects</h2>
+    <div class="grid" id="projects"><div class="empty">Loading...</div></div>
   </div>
-  <h2>Herdr agents</h2>
-  <div class="card scroll" id="agents"><div class="empty">Loading...</div></div>
-  <h2>Spec pipeline</h2>
-  <div class="spec-pipeline" id="spec-pipeline"><div class="empty">Loading...</div></div>
-  <h2>OpenProject boards</h2>
-  <div class="boards" id="boards"><div class="empty">Loading...</div></div>
-  <h2>OpenProject projects</h2>
-  <div class="grid" id="projects"><div class="empty">Loading...</div></div>
 </main>
 <script>
   var stateLabels = {
-    running: "running", queued: "queued", waiting_agent: "waiting for agent",
+    running: "running", working: "running", idle: "idle", queued: "queued", waiting_agent: "waiting for agent",
     waiting_dependency: "waiting for dependency", waiting_human: "waiting for human",
     retrying: "retrying", done: "done", failed: "failed", stopped: "stopped", blocked: "blocked", unknown: "unknown"
   };
   var stageLabels = {
     preflight: "preflight", classify: "classify", explore: "explore", grilling: "grilling",
-    spec: "spec", "to-tickets": "to-tickets", decompose: "to-tickets", plan: "spec + tickets",
+    spec: "spec", "spec-ready": "spec-ready", "to-tickets": "to-tickets", decompose: "to-tickets", plan: "spec + tickets",
     awaiting_approval: "approval gate", resume: "resume", implement: "implement", execute: "execute",
     verify: "verify", quality: "quality", review: "review", architecture: "improve-codebase-architecture",
     "improve-codebase-architecture": "improve-codebase-architecture", "loop-spec": "loop-spec",
     security: "security", docs: "docs", finalize: "finalize + graphify . update", done: "done", failed: "failed", unknown: "-"
   };
+  var PIPELINE_ORDER = ["explore","grilling","spec","to-tickets","implement","verify","review","docs","finalize","done"];
+  var PIPELINE_SHORT = { explore:"explore", grilling:"grilling", spec:"spec-ready", "to-tickets":"to-tickets", implement:"implement", verify:"verify", review:"review", docs:"docs", finalize:"finalize", done:"done" };
   function esc(value) {
     return String(value == null ? "" : value).replace(/[&<>"']/g, function (ch) {
       return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch];
     });
   }
   function stateClass(state) {
-    if (state === "running") return "b-running";
+    if (state === "running" || state === "working") return "b-running";
     if (state === "waiting_human" || state === "waiting_agent" || state === "waiting_dependency" || state === "queued" || state === "blocked" || state === "retrying") return "b-wait";
     if (state === "done") return "b-done";
     if (state === "failed") return "b-bad";
@@ -2902,6 +2921,11 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     if (isNaN(d.getTime())) return esc(ts);
     return d.toLocaleTimeString("en-US");
   }
+  function isHistoricalRun(run) {
+    if (!run) return true;
+    if (run.state === "done") return true;
+    return String((run.spec && run.spec.ghState) || "").toLowerCase() === "closed";
+  }
   function visibleRuns(runs) {
     var all = runs || [];
     var latest = {};
@@ -2917,19 +2941,38 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       if (!latest[key]) { latest[key] = run; order.push(key); }
       else if (String(run.updatedAt || "") > String(latest[key].updatedAt || "")) latest[key] = run;
     });
-    return order.map(function (key) { return latest[key]; });
+    return order.map(function (key) { return latest[key]; }).filter(function (run) { return !isHistoricalRun(run); });
+  }
+  function isSoftwareFactoryWorkspace(agent) {
+    return Boolean(agent) && String(agent.workspaceLabel || "").trim().toLowerCase() === "software-factory";
+  }
+  function softwareFactoryAgents(state) {
+    return (state.agents || []).filter(isSoftwareFactoryWorkspace);
+  }
+  function seniorAgents(state) {
+    return softwareFactoryAgents(state).filter(function (agent) { return Boolean(agent.factorySkillUsed); });
+  }
+  function isSeniorAgent(agent) {
+    return Boolean(agent && agent.factorySkillUsed && isSoftwareFactoryWorkspace(agent));
+  }
+  function relevantAgents(state) {
+    return (state.agents || []).filter(function (agent) {
+      if (isSoftwareFactoryWorkspace(agent) || agent.orchestratingRunId) return true;
+      return Boolean(agent.assignment && agent.assignment.active);
+    });
   }
   function renderSummary(state) {
     var runs = visibleRuns(state.runs);
-    var agents = state.agents || [];
+    var agents = relevantAgents(state);
     var waitingHuman = runs.filter(function (r) { return r.state === "waiting_human"; }).length;
     var working = agents.filter(function (a) { return a.status === "working"; }).length;
     var waitingAgents = runs.reduce(function (n, r) {
       return n + (r.tasks || []).filter(function (t) { return t.state === "waiting_agent"; }).length;
     }, 0);
     var el = document.getElementById("summary");
+    if (!el) return;
     el.innerHTML =
-      '<div class="stat"><span class="muted small">Runs</span><b>' + runs.length + '</b></div>' +
+      '<div class="stat"><span class="muted small">Specs</span><b>' + runs.length + '</b></div>' +
       '<div class="stat"><span class="muted small">Waiting for human</span><b>' + waitingHuman + '</b></div>' +
       '<div class="stat"><span class="muted small">Agents working</span><b>' + working + '</b></div>' +
       '<div class="stat"><span class="muted small">Tasks waiting for agent</span><b>' + waitingAgents + '</b></div>';
@@ -2976,452 +3019,13 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     return '<span class="badge ' + cls + '">' + esc(s) + '</span>' +
       (readyForHuman ? ' <span class="badge b-bad">ready-for-human</span>' : '');
   }
-  function opSubjectText(opKey, subjects, compareTitle) {
-    var subject = String((subjects && subjects[opKey]) || "").replace(/^\\s*\\[#\\d+\\]\\s*/, "");
-    var cmp = String(compareTitle || "").replace(/^\\s*\\[#\\d+\\]\\s*/, "");
-    if (subject && cmp && subject === cmp) return "";
-    return subject;
-  }
-  function findRunForAgent(agent, runs) {
-    var i;
-    if (agent.orchestratingRunId) {
-      for (i = 0; i < runs.length; i += 1) {
-        if (runs[i].runId === agent.orchestratingRunId) return runs[i];
-      }
-    }
-    var assignment = agent.assignment;
-    if (assignment && assignment.runId) {
-      for (i = 0; i < runs.length; i += 1) {
-        if (runs[i].runId === assignment.runId) return runs[i];
-      }
-    }
-    for (i = 0; i < runs.length; i += 1) {
-      if (isActiveState(runs[i].state) && runs[i].orchestrator && runs[i].orchestrator.paneId === agent.paneId) return runs[i];
-    }
-    var match = String(agent.title || "").match(/(?:run|spec)\\s*#(\\d+)/i);
-    if (match) {
-      var number = Number(match[1]);
-      for (i = 0; i < runs.length; i += 1) {
-        if (runs[i].spec && runs[i].spec.number === number) return runs[i];
-      }
-    }
-    return null;
-  }
-  function collectSpecIssues(specNumber, specOpKey, allRuns, project) {
-    var map = {};
-    function add(issue) {
-      var key = issue.opKey || (issue.issueNumber != null ? "#" + issue.issueNumber : issue.title || "issue");
-      var existing = map[key];
-      if (!existing) { map[key] = issue; return; }
-      var newer = issue.updatedAt && (!existing.updatedAt || String(issue.updatedAt) >= String(existing.updatedAt));
-      if (!newer) return;
-      map[key] = {
-        issueNumber: issue.issueNumber != null ? issue.issueNumber : existing.issueNumber,
-        title: issue.title || existing.title,
-        url: issue.url || existing.url,
-        opKey: issue.opKey || existing.opKey,
-        opUrl: issue.opUrl || existing.opUrl,
-        ghType: issue.ghType || existing.ghType,
-        ghState: issue.ghState || existing.ghState,
-        readyForHuman: Boolean(issue.readyForHuman || existing.readyForHuman),
-        state: issue.state || existing.state,
-        stage: issue.stage || existing.stage,
-        agent: issue.agent || existing.agent,
-        detail: issue.detail || existing.detail,
-        updatedAt: issue.updatedAt || existing.updatedAt,
-      };
-    }
-    (allRuns || []).forEach(function (run) {
-      if (!run.spec || run.spec.number !== specNumber) return;
-      (run.tasks || []).forEach(function (task) {
-        add({
-          issueNumber: task.issueNumber,
-          title: task.title,
-          url: task.url,
-          opKey: task.opKey,
-          opUrl: task.opUrl,
-          ghType: task.ghType,
-          ghState: task.ghState,
-          readyForHuman: task.readyForHuman,
-          state: task.state,
-          stage: task.stage,
-          agent: task.agent,
-          detail: task.detail,
-          updatedAt: task.updatedAt,
-        });
-      });
-    });
-    if (project && specOpKey) {
-      (project.workPackages || []).forEach(function (wp) {
-        if (wp.key !== specOpKey) return;
-        (function walk(nodes) {
-          (nodes || []).forEach(function (child) {
-            if (!map[child.key]) {
-              var opClosed = /^(closed|rejected|done|archived)$/i.test(String(child.status || "").trim());
-              add({
-                issueNumber: child.ghIssue && child.ghIssue.number,
-                title: child.subject,
-                url: child.ghIssue && child.ghIssue.url,
-                opKey: child.key,
-                opUrl: child.url,
-                ghType: child.ghType,
-                ghState: child.ghState,
-                readyForHuman: child.readyForHuman,
-                state: (child.live && child.live.state) || (opClosed ? "done" : null),
-                stage: child.live && child.live.stage,
-                agent: child.live && child.live.agent,
-                updatedAt: null,
-              });
-            }
-            walk(child.children);
-          });
-        })(wp.children || []);
-      });
-    }
-    return Object.keys(map).map(function (key) { return map[key]; }).sort(function (a, b) {
-      var an = a.issueNumber != null ? Number(a.issueNumber) : 999999;
-      var bn = b.issueNumber != null ? Number(b.issueNumber) : 999999;
-      if (an !== bn) return an - bn;
-      return String(a.opKey || "").localeCompare(String(b.opKey || ""));
-    });
-  }
-  function isRunningAgent(agent) {
-    return Boolean(agent) && (agent.status === "working" || Boolean(agent.providerPause));
-  }
-  function executorHtml(agent) {
-    if (!agent) return "";
-    var role = agent.role || agentRole(agent);
-    var parts = [];
-    if (agent.harness) parts.push(esc(agent.harness));
-    if (agent.model) parts.push(esc(agent.model + (agent.modelSource === "buffer" ? " (buffer)" : "")));
-    return roleBadge(role) +
-      (agent.tabLabel ? '<span class="badge b-neutral">tab ' + esc(agent.tabLabel) + '</span>' : '') +
-      (agent.paneId ? '<span class="badge b-neutral">pane ' + esc(agent.paneId) + '</span>' : '') +
-      (parts.length ? '<span class="agent">' + parts.join(" | ") + '</span>' : '');
-  }
-  function activeAssignmentForIssue(issue, agents) {
-    var i;
-    var issueKey = issue.opKey || (issue.issueNumber != null ? "#" + issue.issueNumber : null);
-    if (!issueKey) return null;
-    for (i = 0; i < (agents || []).length; i += 1) {
-      var agent = agents[i];
-      if (!isRunningAgent(agent)) continue;
-      var a = agent.assignment;
-      if (!a || !a.task) continue;
-      var aKey = a.task.opKey || (a.task.issueNumber != null ? "#" + a.task.issueNumber : null);
-      if (aKey !== issueKey) continue;
-      if (a.active || a.state === "retrying") {
-        return {
-          paneId: agent.paneId,
-          tabId: agent.tabId,
-          tabLabel: agent.tabLabel,
-          harness: agent.harness,
-          model: agent.model,
-          modelSource: agent.modelSource,
-          providerPause: agent.providerPause,
-          role: agentRole(agent),
-          state: a.state,
-          stage: a.stage,
-        };
-      }
-    }
-    return null;
-  }
-  function activeExecutorsForRun(run, agents) {
-    var result = [];
-    var seen = {};
-    var runActive = isActiveState(run.state);
-    (agents || []).forEach(function (agent) {
-      if (!isRunningAgent(agent) || seen[agent.paneId]) return;
-      var isOrch = runActive &&
-        agentRole(agent) === "orchestrator" &&
-        (agent.orchestratingRunId === run.runId ||
-          (!agent.orchestratingRunId && run.orchestrator && run.orchestrator.paneId === agent.paneId));
-      var isRunWorker = agent.assignment &&
-        agent.assignment.runId === run.runId &&
-        !agent.assignment.task &&
-        (agent.assignment.active || agent.assignment.state === "retrying");
-      if (!isOrch && !isRunWorker) return;
-      seen[agent.paneId] = true;
-      result.push({
-        paneId: agent.paneId,
-        tabId: agent.tabId,
-        tabLabel: agent.tabLabel,
-        harness: agent.harness,
-        model: agent.model,
-        modelSource: agent.modelSource,
-        providerPause: agent.providerPause,
-        role: isOrch ? "orchestrator" : agentRole(agent),
-      });
-    });
-    return result;
-  }
   function isActiveState(state) {
     return state === "running" || state === "waiting_agent" || state === "waiting_dependency" || state === "queued" || state === "retrying" || state === "waiting_human";
-  }
-  function isActiveAgent(agent) {
-    return agent.status === "working" || Boolean(agent.assignment && agent.assignment.active) || Boolean(agent.providerPause);
-  }
-  function projectGithubMetaHtml(info) {
-    var gh = info && info.github;
-    if (!gh) return "";
-    return '<a class="gh-ref" href="' + esc(gh.url) + '" target="_blank" rel="noreferrer">' + esc(gh.repo) + '</a>' +
-      '<span class="badge b-running">' + esc(gh.openIssues) + ' open issues</span>' +
-      '<span class="badge b-neutral">' + esc(gh.closedIssues) + ' closed issues</span>' +
-      '<span class="badge ' + (gh.openPrs > 0 ? 'b-wait' : 'b-neutral') + '">' + esc(gh.openPrs) + ' open PRs</span>' +
-      '<span class="badge b-done">' + esc(gh.mergedPrs) + ' merged PRs</span>';
-  }
-  function renderRunProjects(state) {
-    var el = document.getElementById("run-projects");
-    var allRuns = state.runs || [];
-    var runs = visibleRuns(allRuns);
-    var agents = state.agents || [];
-    var subjects = collectOpSubjects(state.projects);
-    var projectInfo = {};
-    (state.projects || []).forEach(function (project) { projectInfo[project.identifier] = project; });
-    var groups = [];
-    var byProject = {};
-    runs.forEach(function (run) {
-      var info = projectInfo[run.project];
-      var runExecutors = activeExecutorsForRun(run, agents);
-      var runExecHtml = runExecutors.map(executorHtml).join("");
-      var runHtml = "";
-      if (!run.spec) {
-        var activeTasks = (run.tasks || []).map(function (task) {
-          var liveAgent = activeAssignmentForIssue(task, agents);
-          return liveAgent ? { task: task, liveAgent: liveAgent } : null;
-        }).filter(Boolean);
-        if (!runExecutors.length && !activeTasks.length) return;
-        var taskNodes = activeTasks.map(function (entry) {
-          var task = entry.task;
-          var liveAgent = entry.liveAgent;
-          var opSubject = opSubjectText(task.opKey, subjects, task.title);
-          var liveState = liveAgent.state || task.state;
-          var liveStage = liveAgent.stage || task.stage;
-          return '<div class="tree-node"><div class="tree-row">' +
-            '<div class="tree-title">' + issueLink(task.issueNumber, task.title, task.url) + '</div>' +
-            '<div class="tree-meta">' +
-            opBadge(task.opKey, task.opUrl) +
-            typeBadge(task.ghType) +
-            ghStateBadge(task.ghState, task.readyForHuman) +
-            (opSubject ? '<span class="small muted">' + esc(opSubject) + '</span>' : '') +
-            stateBadge(liveState || "unknown") + stageBadge(liveStage) + executorHtml(liveAgent) +
-            '</div>' + pauseNotice(liveAgent) +
-            '</div></div>';
-        }).join("");
-        runHtml = '<div class="tree-node"><div class="tree-row">' +
-          '<div class="tree-title">' + esc(run.detail || run.stage || run.runId) + '</div>' +
-          '<div class="tree-meta">' + stateBadge(run.state) + stageBadge(run.stage) +
-          runExecHtml +
-          '<span class="small muted">' + esc(run.runId) + '</span></div>' +
-          '</div>' + (taskNodes ? '<div class="tree-children">' + taskNodes + '</div>' : '') + '</div>';
-      } else {
-        var issues = collectSpecIssues(run.spec.number, run.opKey, allRuns, info);
-        var activeIssues = issues.map(function (issue) {
-          var liveAgent = activeAssignmentForIssue(issue, agents);
-          return liveAgent ? { issue: issue, liveAgent: liveAgent } : null;
-        }).filter(Boolean);
-        if (!runExecutors.length && !activeIssues.length) return;
-        var issueNodes = activeIssues.map(function (entry) {
-          var issue = entry.issue;
-          var liveAgent = entry.liveAgent;
-          var opSubject = opSubjectText(issue.opKey, subjects, issue.title);
-          var liveState = liveAgent.state || issue.state;
-          var liveStage = liveAgent.stage || issue.stage;
-          return '<div class="tree-node"><div class="tree-row">' +
-            '<div class="tree-title">' + issueLink(issue.issueNumber, issue.title, issue.url) + '</div>' +
-            '<div class="tree-meta">' +
-            opBadge(issue.opKey, issue.opUrl) +
-            typeBadge(issue.ghType) +
-            ghStateBadge(issue.ghState, issue.readyForHuman) +
-            (opSubject ? '<span class="small muted">' + esc(opSubject) + '</span>' : '') +
-            stateBadge(liveState || "unknown") + stageBadge(liveStage) + executorHtml(liveAgent) +
-            '</div>' + pauseNotice(liveAgent) +
-            '</div></div>';
-        }).join("");
-        var specSubject = opSubjectText(run.opKey, subjects, run.spec.title);
-        runHtml = '<div class="tree-node">' +
-          '<div class="tree-row spec-row">' +
-          '<div class="tree-title">' + issueLink(run.spec.number, run.spec.title, run.spec.url) + '</div>' +
-          '<div class="tree-meta">' +
-          opBadge(run.opKey, run.opUrl) +
-          typeBadge(run.spec.ghType) +
-          ghStateBadge(run.spec.ghState, run.spec.readyForHuman) +
-          (specSubject ? '<span class="small muted">' + esc(specSubject) + '</span>' : '') +
-          stateBadge(run.state) + stageBadge(run.stage) +
-          runExecHtml +
-          (run.detail ? '<span class="small muted">' + esc(run.detail) + '</span>' : '') +
-          '</div></div>' +
-          (issueNodes ? '<div class="tree-children">' + issueNodes + '</div>' : '') +
-          '</div>';
-      }
-      var key = run.project || "no project";
-      if (!byProject[key]) { byProject[key] = []; groups.push(key); }
-      byProject[key].push(runHtml);
-    });
-    if (!groups.length) { el.innerHTML = '<div class="empty">No tasks currently running.</div>'; return; }
-    el.innerHTML = groups.map(function (projectKey) {
-      var info = projectInfo[projectKey];
-      var projectTitle = info && info.url
-        ? '<a href="' + esc(info.url) + '" target="_blank" rel="noreferrer">' + esc(info.name || projectKey) + '</a>'
-        : esc((info && info.name) || projectKey);
-      var ghMeta = projectGithubMetaHtml(info);
-      return '<div class="tree-node">' +
-        '<div class="tree-row project-row">' +
-        '<div class="tree-title">' + projectTitle + '</div>' +
-        (ghMeta ? '<div class="tree-meta">' + ghMeta + '</div>' : '') +
-        '</div>' +
-        '<div class="tree-children">' + byProject[projectKey].join("") + '</div>' +
-        '</div>';
-    }).join("");
-  }
-  function agentWorkHtml(agent, assignment, run, subjects) {
-    var html = [];
-    var isOrchestratingRun = agent.role === "orchestrator" && run && run.spec && (!assignment || !assignment.active || assignment.runId !== run.runId);
-    if (!isOrchestratingRun && assignment && assignment.task && (assignment.active || assignment.state === "waiting_human" || assignment.state === "retrying")) {
-      var task = assignment.task;
-      var opKey = task.opKey || (run && run.opKey);
-      var opUrl = task.opUrl || (run && run.opUrl);
-      var opSubject = opSubjectText(opKey, subjects, task.title);
-      html.push('<div class="tree-title" style="margin-top:5px">' + issueLink(task.issueNumber, task.title, task.url) + '</div>');
-      html.push('<div class="tree-meta">' +
-        opBadge(opKey, opUrl) +
-        typeBadge(task.ghType) +
-        ghStateBadge(task.ghState, task.readyForHuman) +
-        (opSubject ? '<span class="small muted">' + esc(opSubject) + '</span>' : '') +
-        (assignment.stage ? stageBadge(assignment.stage) : '') +
-        (assignment.state ? stateBadge(assignment.state) : '') +
-        '</div>');
-    } else if ((agent.role === "orchestrator" || (assignment && assignment.active)) && run && run.spec) {
-      var specSubject = opSubjectText(run.opKey, subjects, run.spec.title);
-      html.push('<div class="tree-title" style="margin-top:5px">' + issueLink(run.spec.number, run.spec.title, run.spec.url) + '</div>');
-      html.push('<div class="tree-meta">' +
-        opBadge(run.opKey, run.opUrl) +
-        typeBadge(run.spec.ghType) +
-        ghStateBadge(run.spec.ghState, run.spec.readyForHuman) +
-        (specSubject ? '<span class="small muted">' + esc(specSubject) + '</span>' : '') +
-        stateBadge(run.state) + stageBadge(run.stage) +
-        '</div>');
-    } else if (agent.status === "working" && agent.title) {
-      html.push('<div class="tree-title" style="margin-top:5px">' + esc(agent.title) + '</div>');
-    } else {
-      html.push('<div class="tree-title muted" style="margin-top:5px">idle</div>');
-    }
-    return html.join("");
-  }
-  function renderRunAgents(state) {
-    var el = document.getElementById("run-agents");
-    var agents = state.agents || [];
-    if (!agents.length) { el.innerHTML = '<div class="empty">Herdr returned no agents.</div>'; return; }
-    var runs = visibleRuns(state.runs);
-    var subjects = collectOpSubjects(state.projects);
-    var roleOf = {};
-    agents.forEach(function (agent) { roleOf[agent.paneId] = agentRole(agent); });
-    var orchestrators = agents.filter(function (agent) { return roleOf[agent.paneId] === "orchestrator"; });
-    var orchestratorRuns = {};
-    orchestrators.forEach(function (agent) { orchestratorRuns[agent.paneId] = findRunForAgent(agent, runs); });
-    var children = {};
-    agents.forEach(function (agent) { children[agent.paneId] = []; });
-    var parentOf = {};
-    agents.forEach(function (agent) {
-      if (roleOf[agent.paneId] === "orchestrator") return;
-      if (!isActiveAgent(agent)) return;
-      var parent = null;
-      var runId = agent.assignment && agent.assignment.runId;
-      var i;
-      if (runId) {
-        for (i = 0; i < orchestrators.length; i += 1) {
-          var oRun = orchestratorRuns[orchestrators[i].paneId];
-          if (oRun && oRun.runId === runId) { parent = orchestrators[i]; break; }
-        }
-      }
-      if (!parent && agent.workspaceId) {
-        for (i = 0; i < orchestrators.length; i += 1) {
-          if (orchestrators[i].workspaceId === agent.workspaceId) { parent = orchestrators[i]; break; }
-        }
-      }
-      if (parent) {
-        children[parent.paneId].push(agent);
-        parentOf[agent.paneId] = parent.paneId;
-      }
-    });
-    var rank = { orchestrator: 0, worker: 1 };
-    function nodeRank(agent) {
-      var role = roleOf[agent.paneId];
-      var active = isActiveAgent(agent);
-      return (rank[role] == null ? 3 : rank[role]) * 10 + (active ? 0 : 1);
-    }
-    function sortAgents(list) {
-      return list.slice().sort(function (a, b) {
-        var ra = nodeRank(a);
-        var rb = nodeRank(b);
-        if (ra !== rb) return ra - rb;
-        return String(a.paneId || "").localeCompare(String(b.paneId || ""));
-      });
-    }
-    function renderNode(agent) {
-      var role = roleOf[agent.paneId];
-      var run = orchestratorRuns[agent.paneId] || findRunForAgent(agent, runs);
-      var model = agent.model
-        ? esc(agent.model) + (agent.modelSource === "buffer" ? ' <span class="muted">(buffer)</span>' : '')
-        : '<span class="muted">unknown model</span>';
-      var kids = sortAgents(children[agent.paneId] || []);
-      var kidsHtml = kids.length ? '<div class="tree-children">' + kids.map(renderNode).join("") + '</div>' : "";
-      return '<div class="tree-node">' +
-        '<div class="tree-row' + (role === "orchestrator" ? " orchestrator" : "") + '">' +
-        '<div class="tree-meta">' + roleBadge(role) + agentStateBadge(agent) +
-        '<span class="agent">' + agentPaneHtml(agent) + '</span>' +
-        '<span class="badge b-neutral">' + esc(agent.harness || "-") + '</span>' +
-        '<span class="small">' + model + '</span>' +
-        (agent.workspaceLabel || agent.workspaceId ? '<span class="small muted">' + esc(agent.workspaceLabel || agent.workspaceId) + '</span>' : '') +
-        '</div>' +
-        pauseNotice(agent) +
-        agentWorkHtml(agent, agent.assignment, run, subjects) +
-        '</div>' + kidsHtml + '</div>';
-    }
-    var roots = sortAgents(agents.filter(function (agent) {
-      var role = roleOf[agent.paneId];
-      if (role === "orchestrator") {
-        var oRun = orchestratorRuns[agent.paneId];
-        var runActive = oRun && isActiveState(oRun.state);
-        return isActiveAgent(agent) || runActive || (children[agent.paneId] && children[agent.paneId].length > 0);
-      }
-      return !parentOf[agent.paneId] && isActiveAgent(agent);
-    }));
-    if (!roots.length) { el.innerHTML = '<div class="empty">No active orchestrators or subagents.</div>'; return; }
-    el.innerHTML = roots.map(renderNode).join("");
-  }
-  function renderAgents(state) {
-    var agents = state.agents || [];
-    var el = document.getElementById("agents");
-    if (!agents.length) { el.innerHTML = '<div class="empty">Herdr returned no agents.</div>'; return; }
-    var rows = agents.map(function (agent) {
-      var a = agent.assignment;
-      var t = a && a.task;
-      var taskHtml = t
-        ? issueLink(t.issueNumber, t.title, t.url) +
-          (t.opKey ? " " + opBadge(t.opKey, t.opUrl) : "") +
-          (t.ghType ? " " + typeBadge(t.ghType) : "")
-        : "";
-      return '<tr><td class="mono">' + agentPaneHtml(agent) + '</td>' +
-        '<td>' + esc(agent.workspaceLabel || agent.workspaceId || "-") + '</td>' +
-        '<td>' + esc(agent.harness || "-") + '</td>' +
-        '<td>' + esc(agent.model || "-") + (agent.modelSource === "buffer" ? ' <span class="muted small">(buffer)</span>' : '') + '</td>' +
-        '<td>' + agentStateBadge(agent) + pauseNotice(agent) + '</td>' +
-        '<td class="small">' + (a ? stageBadge(a.stage) + " " + stateBadge(a.state) + (taskHtml ? " " + taskHtml : "") : '<span class="muted">-</span>') + '</td></tr>';
-    }).join("");
-    el.innerHTML = '<table><thead><tr><th>Pane</th><th>Workspace</th><th>Harness</th><th>Model</th><th>Herdr</th><th>Current work</th></tr></thead><tbody>' + rows + '</tbody></table>';
   }
   var collapsed = {};
   var selectedBoardProject = "all";
   var lastState = null;
-  function selectBoardProject(target) {
-    var projectKey = typeof target === "string"
-      ? target
-      : (target && target.getAttribute ? target.getAttribute("data-project") : "all");
-    selectedBoardProject = projectKey || "all";
-    if (lastState) renderBoards(lastState);
-  }
+  var selection = { kind: "senior" };
   function isWpCollapsed(projectId, key) {
     return collapsed[projectId + "|" + key] === true;
   }
@@ -3501,9 +3105,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       var ts = Date.parse(item.updatedAt);
       if (!isNaN(ts)) return ts;
     }
-    var idNum = Number(item && item.id);
-    if (!isNaN(idNum) && idNum > 0) return idNum;
-    var keyMatch = String((item && item.key) || "").match(/(\d+)/);
+    var keyMatch = String((item && item.key) || "").match(/(\\d+)/);
     return keyMatch ? Number(keyMatch[1]) : 0;
   }
   function projectColorStyle(projectKey) {
@@ -3515,151 +3117,25 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     var hue = (hash * 47 + 205) % 360;
     return "border-color:hsla(" + hue + ",75%,65%,.42);background:hsla(" + hue + ",75%,55%,.14);color:hsl(" + hue + ",88%,82%)";
   }
-  function stageStatusIcon(status) {
-    if (status === "done") return "&#10003;";
-    if (status === "blocked") return "!";
-    if (status === "current") return "&#9679;";
-    return "&#9675;";
+  function projectGithubMetaHtml(info) {
+    var gh = info && info.github;
+    if (!gh) return "";
+    return '<a class="gh-ref" href="' + esc(gh.url) + '" target="_blank" rel="noreferrer">' + esc(gh.repo) + '</a>' +
+      '<span class="badge b-running">' + esc(gh.openIssues) + ' open issues</span>' +
+      '<span class="badge b-neutral">' + esc(gh.closedIssues) + ' closed issues</span>' +
+      '<span class="badge ' + (gh.openPrs > 0 ? 'b-wait' : 'b-neutral') + '">' + esc(gh.openPrs) + ' open PRs</span>' +
+      '<span class="badge b-done">' + esc(gh.mergedPrs) + ' merged PRs</span>';
   }
-  function renderStageChainHtml(stages, branch) {
-    var b = branch || { direction: "pending", loopStatus: "pending", forwardStatus: "pending", activeLoopSpecs: [], closedLoopCount: 0 };
-    var list = stages || [];
-    var rowsHtml = list.map(function (stage, idx) {
-      var status = stage.status || "pending";
-      var icon = stageStatusIcon(status);
-      var meta = stage.meta ? '<span class="stage-meta">' + esc(stage.meta) + '</span>' : "";
-      var nodeHtml = "";
-      if (stage.id === "review" && Array.isArray(stage.subStages) && stage.subStages.length) {
-        var subsHtml = stage.subStages.map(function (sub, subIdx) {
-          var subStatus = sub.status || "pending";
-          var subMeta = sub.meta ? '<span class="stage-meta">' + esc(sub.meta) + '</span>' : "";
-          var subArrow = subIdx > 0 ? '<div class="stage-v-arrow stage-sub-arrow">&#8595;</div>' : "";
-          return subArrow +
-            '<div class="stage-substep stage-' + esc(subStatus) + '" data-substage="' + esc(sub.id) + '" data-status="' + esc(subStatus) + '">' +
-            '<span class="stage-step-main"><span>' + stageStatusIcon(subStatus) + '</span><span>' + esc(sub.label) + '</span></span>' +
-            subMeta + '</div>';
-        }).join("");
-        nodeHtml =
-          '<div class="stage-group stage-' + esc(status) + '" data-stage="' + esc(stage.id) + '" data-status="' + esc(status) + '">' +
-          '<div class="stage-group-head"><span class="stage-step-main"><span>' + icon + '</span><span>' + esc(stage.label) + '</span></span>' + meta + '</div>' +
-          '<div class="stage-sublist">' + subsHtml + '</div>' +
-          '</div>';
-      } else {
-        nodeHtml =
-          '<div class="stage-step stage-' + esc(status) + '" data-stage="' + esc(stage.id) + '" data-status="' + esc(status) + '">' +
-          '<span class="stage-step-main"><span>' + icon + '</span><span>' + esc(stage.label) + '</span></span>' +
-          meta + '</div>';
-      }
-
-      var downArrow = "";
-      if (idx < list.length - 1) {
-        if (stage.id === "review") {
-          var fwdCls = "stage-v-arrow stage-branch-arrow" +
-            (b.forwardStatus === "taken" ? " stage-arrow-taken" : (b.forwardStatus === "paused" ? " stage-arrow-paused" : ""));
-          var fwdTag = b.forwardStatus === "taken"
-            ? '<span class="stage-edge-tag">straight</span>'
-            : (b.forwardStatus === "paused" ? '<span class="stage-edge-tag">paused (in loop)</span>' : "");
-          downArrow = '<div class="' + fwdCls + '" data-edge="review-to-docs" data-status="' + esc(b.forwardStatus) + '" title="Straight path to docs">&#8595;' + fwdTag + '</div>';
-        } else {
-          var nextStatus = list[idx + 1] && list[idx + 1].status;
-          var arrowCls = "stage-v-arrow" + (status === "done" && nextStatus !== "pending" ? " stage-arrow-taken" : "");
-          downArrow = '<div class="' + arrowCls + '">&#8595;</div>';
-        }
-      }
-      return '<div class="pipeline-row" style="grid-row:' + (idx + 1) + '">' + nodeHtml + downArrow + '</div>';
-    }).join("");
-
-    var loopStatus = b.loopStatus || "pending";
-    var loopRefs = (b.activeLoopSpecs || []).map(function (ls) {
-      return ls.number != null ? "#" + ls.number : (ls.title || "loop-spec");
-    });
-    var loopText = "&#8617; loop-spec (max depth 2)";
-    if (loopStatus === "active") {
-      loopText = "&#8617; in loop" + (loopRefs.length ? " (" + loopRefs.join(", ") + ")" : "") + " &#8594; explore";
-    } else if (loopStatus === "done") {
-      loopText = "&#8617; looped (" + (b.closedLoopCount || 1) + ") &#8594; straight";
-    } else if (loopStatus === "skipped") {
-      loopText = "&#8617; no loop &#8594; straight";
-    }
-    var loopColHtml =
-      '<div class="pipeline-loop-col">' +
-      '<div class="pipeline-loop-track loop-' + esc(loopStatus) + '" data-edge="review-to-explore-loop" data-loop-status="' + esc(loopStatus) + '" data-branch="' + esc(b.direction || "pending") + '">' +
-      '<span class="pipeline-loop-label">' + loopText + '</span>' +
-      '</div></div>';
-
-    return '<div class="pipeline-flow">' + rowsHtml + loopColHtml + '</div>';
-  }
-  function renderSpecPipeline(state) {
-    var el = document.getElementById("spec-pipeline");
-    if (!el) return;
-    var pipelines = state.specPipelines || [];
-    var defaultStages = (state.pipelineStages || []).map(function (s) {
-      var entry = { id: s.id, label: s.label, status: "pending", meta: null };
-      if (Array.isArray(s.subStages)) {
-        entry.subStages = s.subStages.map(function (sub) {
-          return { id: sub.id, label: sub.label, status: "pending", meta: null };
-        });
-      }
-      return entry;
-    });
-    if (!pipelines.length) {
-      el.innerHTML = '<div class="card">' +
-        (defaultStages.length ? '<div style="margin-bottom:8px">' + renderStageChainHtml(defaultStages) + '</div>' : '') +
-        '<div class="empty small" style="padding:10px">No open specs in pipeline.</div></div>';
-      return;
-    }
-    var rows = pipelines.map(function (item) {
-      var spec = item.spec || {};
-      var proj = item.project;
-      var projBadge = proj && (proj.name || proj.identifier)
-        ? (proj.url
-          ? '<a class="board-proj" style="' + projectColorStyle(proj.identifier || proj.name) + '" href="' + esc(proj.url) + '" target="_blank" rel="noreferrer">' + esc(proj.name || proj.identifier) + '</a>'
-          : '<span class="board-proj" style="' + projectColorStyle(proj.identifier || proj.name) + '">' + esc(proj.name || proj.identifier) + '</span>')
-        : '';
-      var titleHtml = spec.number != null
-        ? issueLink(spec.number, spec.title, spec.url)
-        : (spec.opUrl
-          ? '<a class="wp-link" href="' + esc(spec.opUrl) + '" target="_blank" rel="noreferrer">' + esc(spec.title || spec.opKey || "Spec") + '</a>'
-          : esc(spec.title || spec.opKey || "Spec"));
-      var findingsHtml = (item.activeFindings || []).map(function (f) {
-        var label = f.number != null ? "#" + f.number : (f.opKey || f.title || "finding");
-        var link = f.url
-          ? '<a class="gh-ref" href="' + esc(f.url) + '" target="_blank" rel="noreferrer" title="' + esc(f.title || "") + '">' + esc(label) + '</a>'
-          : '<span class="gh-ref" title="' + esc(f.title || "") + '">' + esc(label) + '</span>';
-        return link;
-      }).join("");
-      var remaining = (item.stages || [])
-        .filter(function (s) { return s.status === "pending" && s.id !== "done"; })
-        .map(function (s) { return s.label; });
-      var nextHtml = remaining.length
-        ? '<span class="small muted">next: ' + esc(remaining.join(" \u2192 ")) + '</span>'
-        : '';
-      var loopBadge = spec.isLoopSpec
-        ? '<span class="badge b-wait">loop-spec' +
-          (spec.loopParentNumber != null ? ' of #' + esc(spec.loopParentNumber) : '') +
-          '</span>'
-        : '';
-      return '<div class="pipeline-item">' +
-        '<div class="pipeline-head">' +
-        projBadge +
-        loopBadge +
-        '<span class="pipeline-title">' + titleHtml + '</span>' +
-        opBadge(spec.opKey, spec.opUrl) +
-        typeBadge(spec.ghType) +
-        ghStateBadge(spec.ghState, spec.readyForHuman) +
-        '</div>' +
-        renderStageChainHtml(item.stages, item.branch) +
-        '<div class="pipeline-detail">' +
-        (item.reason ? '<span>' + esc(item.reason) + '</span>' : '') +
-        findingsHtml +
-        nextHtml +
-        '</div>' +
-        '</div>';
-    }).join("");
-    el.innerHTML = '<div class="card"><div class="pipeline-list">' + rows + '</div></div>';
+  function selectBoardProject(target) {
+    var projectKey = typeof target === "string"
+      ? target
+      : (target && target.getAttribute ? target.getAttribute("data-project") : "all");
+    selectedBoardProject = projectKey || "all";
+    if (lastState) renderBoards(lastState);
   }
   function renderBoards(state) {
     var el = document.getElementById("boards");
+    if (!el) return;
     var projects = state.projects || [];
     var hasAnyBoard = false;
     var boardLinks = [];
@@ -3842,6 +3318,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   function renderProjects(state) {
     var projects = state.projects || [];
     var el = document.getElementById("projects");
+    if (!el) return;
     if (!projects.length) {
       var error = state.openproject && state.openproject.error ? state.openproject.error : "No OpenProject projects.";
       el.innerHTML = '<div class="empty">' + esc(error) + '</div>';
@@ -3860,11 +3337,981 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
         '</div>';
     }).join("");
   }
+  function specKeyOf(entry) {
+    if (!entry) return "";
+    var s = entry.spec || {};
+    if (s.number != null) return "gh:" + s.number;
+    return entry.opKey || s.opKey || "";
+  }
+  function pipelineForRun(state, run) {
+    if (!run) return null;
+    var list = state.specPipelines || [];
+    var key = specKeyOf(run);
+    if (key) {
+      for (var i = 0; i < list.length; i += 1) {
+        if (specKeyOf(list[i]) === key) return list[i];
+      }
+    }
+    if (run.spec && run.spec.number != null) {
+      for (var j = 0; j < list.length; j += 1) {
+        if (list[j].spec && list[j].spec.number === run.spec.number) return list[j];
+      }
+    }
+    return null;
+  }
+  function specNumberOf(run) {
+    if (run && run.spec && run.spec.number != null) return run.spec.number;
+    return null;
+  }
+  function specTitleOf(state, run) {
+    var p = pipelineForRun(state, run);
+    if (p && p.spec && p.spec.title) return p.spec.title;
+    return (run.spec && run.spec.title) || "";
+  }
+  function specStageOf(state, run) {
+    var p = pipelineForRun(state, run);
+    if (p && p.currentStage) return p.currentStage === "spec" ? "spec-ready" : p.currentStage;
+    var st = run.stage || "";
+    if (st === "plan") return "spec-ready";
+    if (st === "decompose") return "to-tickets";
+    if (st === "execute") return "implement";
+    if (st === "quality") return "review";
+    return st;
+  }
+  function specStatusOf(run) {
+    var st = String(run.state || "");
+    if (st === "failed" || st === "stopped") return "failed";
+    if (st === "waiting_human" || st === "waiting_agent" || st === "waiting_dependency" || st === "blocked") return "waiting_human";
+    if (st === "done") return "done";
+    return "running";
+  }
+  function stageProgressOf(state, run) {
+    var p = pipelineForRun(state, run);
+    var stages = p && p.stages ? p.stages : null;
+    var cur = p ? p.currentStage : null;
+    var idx = cur ? PIPELINE_ORDER.indexOf(cur === "spec" ? "spec" : cur) : -1;
+    if (idx < 0) {
+      var cs = specStageOf(state, run);
+      idx = PIPELINE_ORDER.indexOf(cs === "spec-ready" ? "spec" : cs);
+    }
+    if (idx < 0) return 0;
+    if (p && stages && stages.length) {
+      var doneCount = stages.filter(function (s) { return s.status === "done"; }).length;
+      return Math.min(1, Math.max(0, doneCount / stages.length));
+    }
+    return Math.min(1, Math.max(0.05, idx / Math.max(1, PIPELINE_ORDER.length - 1)));
+  }
+  function isLoopPipeline(p) {
+    return !!(p && p.spec && p.spec.isLoopSpec);
+  }
+  function loopParentOf(p) {
+    return p && p.spec ? (p.spec.loopParentNumber != null ? p.spec.loopParentNumber : null) : null;
+  }
+  function loopDepthOf(p, run) {
+    if (p && p.spec && Number.isInteger(p.spec.loopDepth)) return p.spec.loopDepth;
+    if (run && run.spec && Number.isInteger(run.spec.loopDepth)) return run.spec.loopDepth;
+    return isLoopPipeline(p) ? 1 : 0;
+  }
+  function rootRuns(state) {
+    var runs = visibleRuns(state.runs);
+    var loops = {};
+    (state.specPipelines || []).forEach(function (p) {
+      if (isLoopPipeline(p)) {
+        var parent = loopParentOf(p);
+        var key = p.spec && p.spec.number != null ? "gh:" + p.spec.number : specKeyOf(p);
+        if (key) loops[key] = parent;
+      }
+    });
+    var fromRuns = runs.map(function (run) {
+      var p = pipelineForRun(state, run);
+      var depth = loopDepthOf(p, run);
+      var num = specNumberOf(run);
+      return {
+        run: run,
+        pipeline: p,
+        number: num,
+        title: specTitleOf(state, run),
+        stage: specStageOf(state, run),
+        status: specStatusOf(run),
+        progress: stageProgressOf(state, run),
+        isLoop: depth > 0,
+        loopDepth: depth,
+        loopParentNumber: loopParentOf(p),
+        key: specKeyOf(run) || (num != null ? "gh:" + num : run.runId),
+        color: "#60A5FA",
+      };
+    }).filter(function (e) { return !e.isLoop; });
+    var seen = {};
+    fromRuns.forEach(function (e) {
+      if (e.key) seen[e.key] = true;
+      if (e.number != null) seen["gh:" + e.number] = true;
+    });
+    var fromPipelines = (state.specPipelines || []).filter(function (p) {
+      if (isLoopPipeline(p)) return false;
+      if (!p.spec || p.spec.number == null) return false;
+      return !seen["gh:" + p.spec.number];
+    }).map(function (p) {
+      return specEntryFromPipeline(p, null);
+    });
+    return fromRuns.concat(fromPipelines);
+  }
+  function specEntryFromPipeline(p, run) {
+    var num = p.spec && p.spec.number != null ? p.spec.number : null;
+    var stages = p.stages || [];
+    var doneCount = stages.filter(function (s) { return s.status === "done"; }).length;
+    var stage = p.currentStage === "spec" ? "spec-ready" : (p.currentStage || "");
+    var status = p.blocked || (p.spec && p.spec.readyForHuman)
+      ? "waiting_human"
+      : (p.currentStage === "done" ? "done" : "running");
+    return {
+      run: run,
+      pipeline: p,
+      number: num,
+      title: (p.spec && p.spec.title) || "",
+      stage: stage,
+      status: status,
+      progress: stages.length ? doneCount / stages.length : 0,
+      isLoop: isLoopPipeline(p),
+      loopDepth: loopDepthOf(p, run),
+      loopParentNumber: loopParentOf(p),
+      key: specKeyOf(p) || (num != null ? "gh:" + num : ""),
+      color: isLoopPipeline(p) ? "#FB923C" : "#60A5FA",
+    };
+  }
+  function loopRuns(state) {
+    var runs = visibleRuns(state.runs);
+    var fromRuns = runs.map(function (run) {
+      var p = pipelineForRun(state, run);
+      var depth = loopDepthOf(p, run);
+      if (!(depth > 0)) return null;
+      return {
+        run: run,
+        pipeline: p,
+        number: specNumberOf(run),
+        title: specTitleOf(state, run),
+        stage: specStageOf(state, run),
+        status: specStatusOf(run),
+        progress: stageProgressOf(state, run),
+        isLoop: true,
+        loopDepth: depth,
+        loopParentNumber: loopParentOf(p),
+        key: specKeyOf(run) || run.runId,
+        color: "#FB923C",
+      };
+    }).filter(Boolean);
+    var seen = {};
+    fromRuns.forEach(function (e) {
+      if (e.key) seen[e.key] = true;
+      if (e.number != null) seen["gh:" + e.number] = true;
+    });
+    var fromPipelines = (state.specPipelines || []).filter(function (p) {
+      if (!isLoopPipeline(p)) return false;
+      if (!p.spec || p.spec.number == null) return false;
+      return !seen["gh:" + p.spec.number];
+    }).map(function (p) {
+      return specEntryFromPipeline(p, null);
+    });
+    return fromRuns.concat(fromPipelines);
+  }
+  function taskListForRun(state, run, pipeline) {
+    var map = {};
+    function add(t) {
+      var key = t.opKey || (t.issueNumber != null ? "gh:" + t.issueNumber : null) || t.key || t.title || "task";
+      var prev = map[key];
+      if (!prev) { map[key] = t; return; }
+      if (String(t.updatedAt || "") >= String(prev.updatedAt || "")) map[key] = t;
+    }
+    ((run && run.tasks) || []).forEach(add);
+    var p = pipeline || pipelineForRun(state, run);
+    if (p && p.project) {
+      var proj = null;
+      (state.projects || []).forEach(function (candidate) {
+        if (candidate.identifier === p.project.identifier || candidate.id === p.project.id || candidate.name === p.project.name) proj = candidate;
+      });
+      if (proj) {
+        var specOpKey = (p.spec && p.spec.opKey) || (run && run.opKey);
+        (proj.workPackages || []).forEach(function (wp) {
+          if (specOpKey && wp.key === specOpKey) {
+            (function walk(nodes) {
+              (nodes || []).forEach(function (child) {
+                add({
+                  issueNumber: child.ghIssue && child.ghIssue.number,
+                  title: child.subject,
+                  url: child.ghIssue && child.ghIssue.url,
+                  opKey: child.key,
+                  opUrl: child.url,
+                  ghType: child.ghType,
+                  ghState: child.ghState,
+                  readyForHuman: child.readyForHuman,
+                  state: (child.live && child.live.state) || null,
+                  stage: child.live && child.live.stage,
+                  agent: child.live && child.live.agent,
+                  blockedBy: [],
+                  updatedAt: null,
+                });
+                walk(child.children);
+              });
+            })(wp.children || []);
+          }
+        });
+      }
+    }
+    var p2 = pipelineForRun(state, run);
+    if (p2 && p2.counts) {
+      var total = Number(p2.counts.implTotal) || 0;
+      if (total > 0 && Object.keys(map).length === 0) {
+        return [];
+      }
+    }
+    return Object.keys(map).map(function (k) { return map[k]; }).sort(function (a, b) {
+      var an = a.issueNumber != null ? Number(a.issueNumber) : 999999;
+      var bn = b.issueNumber != null ? Number(b.issueNumber) : 999999;
+      if (an !== bn) return an - bn;
+      return String(a.opKey || "").localeCompare(String(b.opKey || ""));
+    });
+  }
+  function findAgentForRun(state, run) {
+    if (!run) return null;
+    var agents = state.agents || [];
+    var i;
+    for (i = 0; i < agents.length; i += 1) {
+      if (run.orchestrator && run.orchestrator.paneId && agents[i].paneId === run.orchestrator.paneId) return agents[i];
+    }
+    for (i = 0; i < agents.length; i += 1) {
+      if (agents[i].orchestratingRunId === run.runId) return agents[i];
+    }
+    for (i = 0; i < agents.length; i += 1) {
+      var a = agents[i].assignment;
+      if (a && a.runId === run.runId && !a.task) return agents[i];
+    }
+    if (run.orchestrator) return run.orchestrator;
+    return null;
+  }
+  function findAgentByPane(state, paneId) {
+    if (!paneId) return null;
+    var agents = state.agents || [];
+    for (var i = 0; i < agents.length; i += 1) {
+      if (agents[i].paneId === paneId) return agents[i];
+    }
+    return null;
+  }
+  function seniorAgent(state) {
+    var candidates = seniorAgents(state);
+    for (var i = 0; i < candidates.length; i += 1) {
+      if (candidates[i].status === "working") return candidates[i];
+    }
+    return candidates[0] || null;
+  }
+  function seniorStatus(state) {
+    var runs = visibleRuns(state.runs);
+    var gate = runs.some(function (r) { return r.state === "waiting_human"; });
+    if (gate) return "waiting_human";
+    var sAgent = seniorAgent(state);
+    if (sAgent) {
+      if (sAgent.status === "working") return "running";
+      if (runs.some(function (r) { return r.state === "running" || r.state === "waiting_agent" || r.state === "retrying"; })) return "running";
+      return sAgent.status || "idle";
+    }
+    var running = runs.some(function (r) { return r.state === "running" || r.state === "waiting_agent" || r.state === "retrying"; });
+    if (running) return "running";
+    if (runs.length && runs.every(function (r) { return r.state === "done"; })) return "done";
+    return runs.length ? "running" : "idle";
+  }
+  function selectionKey(sel) {
+    if (!sel) return "";
+    if (sel.kind === "senior") return "senior";
+    if (sel.kind === "spec") return "spec:" + sel.key;
+    if (sel.kind === "issue") return "issue:" + sel.issueNumber;
+    if (sel.kind === "pane") return "pane:" + sel.paneId;
+    return "";
+  }
+  function select(sel) {
+    selection = sel;
+    renderInspector(lastState);
+    drawOrbital(lastState);
+  }
+  function selectSenior() { select({ kind: "senior" }); }
+  function selectSpec(key) { select({ kind: "spec", key: key }); }
+  function selectIssue(number, specKey) { select({ kind: "issue", issueNumber: number, specKey: specKey }); }
+  function selectPane(paneId) { select({ kind: "pane", paneId: paneId }); }
+  function findSpecEntry(state, key) {
+    if (!state) return null;
+    var roots = rootRuns(state);
+    for (var i = 0; i < roots.length; i += 1) {
+      if (roots[i].key === key) return roots[i];
+    }
+    var loops = loopRuns(state);
+    for (var j = 0; j < loops.length; j += 1) {
+      if (loops[j].key === key) return loops[j];
+    }
+    if (key && key.indexOf("gh:") === 0) {
+      var num = Number(key.slice(3));
+      for (var k = 0; k < roots.length; k += 1) if (roots[k].number === num) return roots[k];
+      for (var m = 0; m < loops.length; m += 1) if (loops[m].number === num) return loops[m];
+    }
+    return null;
+  }
+  function findTaskInState(state, issueNumber) {
+    if (!state || issueNumber == null) return null;
+    var work = rootRuns(state).concat(loopRuns(state));
+    for (var i = 0; i < work.length; i += 1) {
+      var tasks = taskListForRun(state, work[i].run, work[i].pipeline);
+      for (var j = 0; j < tasks.length; j += 1) {
+        if (tasks[j].issueNumber != null && Number(tasks[j].issueNumber) === Number(issueNumber)) {
+          return { spec: work[i], task: tasks[j] };
+        }
+      }
+    }
+    return null;
+  }
+  function agentLineHtml(agent) {
+    if (!agent) return "";
+    var parts = [];
+    if (agent.harness) parts.push(esc(agent.harness));
+    if (agent.model) parts.push(esc(agent.model + (agent.modelSource === "buffer" ? " (buffer)" : "")));
+    return '<span class="row">' + roleBadge(agentRole(agent)) + '<span class="agent">' + agentPaneHtml(agent) + '</span>' +
+      (parts.length ? '<span class="agent muted">' + parts.join(" | ") + '</span>' : '') +
+      agentStateBadge(agent) + '</span>' + pauseNotice(agent);
+  }
+  function renderInspector(state) {
+    var el = document.getElementById("inspector");
+    if (!el) return;
+    if (!state) { el.innerHTML = '<div class="insp-hint">Loading...</div>'; return; }
+    var sel = selection || { kind: "senior" };
+    var html = "";
+    if (sel.kind === "spec") {
+      var entry = findSpecEntry(state, sel.key);
+      if (!entry) {
+        html = '<div class="insp-hint">Spec no longer available. Select a planet again.</div>';
+      } else {
+        html = renderSpecInspector(state, entry, sel);
+      }
+    } else if (sel.kind === "issue") {
+      var hit = findTaskInState(state, sel.issueNumber);
+      if (!hit) {
+        html = '<div class="insp-hint">Ticket #' + esc(sel.issueNumber) + ' is not in the current live state.</div>';
+      } else {
+        html = renderTaskInspector(state, hit.spec, hit.task);
+      }
+    } else if (sel.kind === "pane") {
+      var agent = findAgentByPane(state, sel.paneId);
+      if (!agent) {
+        html = '<div class="insp-hint">Agent ' + esc(sel.paneId) + ' is not in the current live state.</div>';
+      } else {
+        html = renderPaneInspector(state, agent);
+      }
+    } else {
+      html = renderSeniorInspector(state);
+    }
+    el.innerHTML = html;
+  }
+  function seniorCandidateHtml(agent) {
+    if (!agent) return "";
+    var active = isSeniorAgent(agent);
+    var modelHtml = agent.model
+      ? esc(agent.model + (agent.modelSource === "buffer" ? " (buffer)" : ""))
+      : '<span class="muted">model unknown</span>';
+    return '<div class="insp-candidate" data-pane="' + esc(agent.paneId || "") + '">' +
+      '<span class="badge ' + (active ? 'b-spec-feat' : 'b-neutral') + '">' + (active ? 'active Senior' : 'potential Senior') + '</span>' +
+      '<span class="agent">' + agentPaneHtml(agent) + '</span>' +
+      (agent.harness ? '<span class="agent muted">' + esc(agent.harness) + '</span>' : '') +
+      '<span class="agent">' + modelHtml + '</span>' +
+      agentStateBadge(agent) +
+      '</div>' + pauseNotice(agent);
+  }
+  function renderSeniorInspector(state) {
+    var sAgent = seniorAgent(state);
+    var status = seniorStatus(state);
+    var roots = rootRuns(state);
+    var gate = visibleRuns(state.runs).filter(function (r) { return r.state === "waiting_human"; }).length;
+    var candidates = softwareFactoryAgents(state);
+    var multiSenior = seniorAgents(state).length > 1;
+    var runningNote = sAgent
+      ? (sAgent.status === "working"
+        ? "Senior is running in the software-factory space."
+        : "Senior is present in the software-factory space but is not running.")
+      : "No Senior is running in the software-factory space. Start /factory in one of the candidate agents below.";
+    var candidateHtml = candidates.length
+      ? candidates.map(seniorCandidateHtml).join("")
+      : '<div class="insp-hint">No agents in the software-factory space.</div>';
+    var lines =
+      '<div class="small muted" style="margin-top:8px">' + esc(runningNote) + '</div>' +
+      (sAgent ? '<div class="insp-label">Senior agent</div>' + agentLineHtml(sAgent) : '') +
+      (multiSenior ? '<div class="small warn" style="margin-top:6px">Factory cannot have more than one Senior in the software-factory space.</div>' : '') +
+      '<dl class="insp-kv">' +
+      '<dt>Role</dt><dd>Senior · <span class="mono">software-factory</span> space</dd>' +
+      '<dt>Status</dt><dd>' + esc(status) + '</dd>' +
+      '<dt>Model</dt><dd>' + (sAgent && sAgent.model ? esc(sAgent.model) : '<span class="muted">-</span>') + '</dd>' +
+      '<dt>Specs</dt><dd>' + roots.length + ' orchestrator space(s)</dd>' +
+      '<dt>Gates</dt><dd>' + gate + ' waiting for human</dd>' +
+      '</dl>' +
+      '<div class="insp-label" style="margin-top:10px">Agents in software-factory space</div>' +
+      '<div class="small muted">Agents that can potentially act as Senior:</div>' +
+      '<div class="insp-candidates">' + candidateHtml + '</div>' +
+      '<p class="small muted" style="margin:6px 0 0">Senior analyzes the project, agrees the spec graph and the harness/model pool with you, then opens a Herdr space per spec and hands each spec to its own Orchestrator.</p>';
+    return '<div class="insp-card insp-senior"><div class="insp-head"><span class="insp-id">SENIOR · software-factory</span>' +
+      '<span class="insp-status">' + esc(status) + '</span></div>' +
+      '<div class="insp-title">Black hole - /factory Senior mode</div>' +
+      '<div style="margin-top:8px">' + lines + '</div></div>' +
+      '<div class="small muted">Select a planet (spec), a moon (ticket), a sun (Orchestrator) or the black hole to inspect it here.</div>';
+  }
+  function renderSpecInspector(state, entry, sel) {
+    var run = entry.run;
+    var p = entry.pipeline;
+    var specNum = entry.number;
+    var runSpec = (run && run.spec) || {};
+    var title = entry.title || runSpec.title || "";
+    var branch = runSpec.branch || (p && p.spec && p.spec.branch) || "";
+    var granularity = runSpec.granularity || (p && p.spec && p.spec.granularity) || "";
+    var rework = runSpec.rework || (p && p.spec && p.spec.rework) || "";
+    var reworkText = "";
+    if (rework && typeof rework === "object") {
+      var used = rework.total != null ? rework.total : ((rework.codeReview || 0) + (rework.security || 0));
+      var cap = rework.cap != null ? rework.cap : 3;
+      reworkText = used + "/" + cap;
+    } else if (rework != null && rework !== "") {
+      reworkText = String(rework);
+    }
+    var meta = "";
+    if (branch) meta += '<span>branch:&nbsp;' + esc(branch) + '</span>';
+    if (granularity) meta += '<span>· granularity:&nbsp;' + esc(granularity) + '</span>';
+    if (reworkText) meta += '<span>· rework:&nbsp;' + esc(reworkText) + '</span>';
+    if (!meta) meta = '<span class="muted">branch / granularity / rework — emitted once the Orchestrator reports them in the journal spec payload</span>';
+    var stagesHtml = "";
+    if (p && Array.isArray(p.stages) && p.stages.length) {
+      stagesHtml = p.stages.map(function (st) {
+        var cls = st.status === "done" ? "stage-done" : (st.status === "blocked" ? "stage-blocked" : (st.status === "current" ? "stage-current" : ""));
+        var ic = st.status === "done" ? "&#10003;" : (st.status === "blocked" ? "!" : (st.status === "current" ? "&#9679;" : "&#9675;"));
+        return '<div class="stage-cell ' + cls + '" data-stage="' + esc(st.id) + '" data-status="' + esc(st.status) + '"><span>' + esc(PIPELINE_SHORT[st.id] || st.label || st.id) + '</span><span class="stage-ic">' + ic + '</span></div>';
+      }).join("");
+    } else {
+      var curIdx = PIPELINE_ORDER.indexOf(entry.stage === "spec-ready" ? "spec" : entry.stage);
+      stagesHtml = PIPELINE_ORDER.map(function (id, idx) {
+        var stStatus = idx < curIdx || entry.status === "done" ? "done" : (idx === curIdx ? (entry.status === "waiting_human" || entry.status === "failed" ? "blocked" : "current") : "pending");
+        var cls = stStatus === "done" ? "stage-done" : (stStatus === "blocked" ? "stage-blocked" : (stStatus === "current" ? "stage-current" : ""));
+        var ic = stStatus === "done" ? "&#10003;" : (stStatus === "blocked" ? "!" : (stStatus === "current" ? "&#9679;" : "&#9675;"));
+        return '<div class="stage-cell ' + cls + '" data-stage="' + esc(id) + '" data-status="' + esc(stStatus) + '"><span>' + esc(PIPELINE_SHORT[id] || id) + '</span><span class="stage-ic">' + ic + '</span></div>';
+      }).join("");
+    }
+    var orch = findAgentForRun(state, run);
+    var tasks = taskListForRun(state, run, p);
+    var tasksHtml = tasks.length
+      ? tasks.map(function (t) {
+          var num = t.issueNumber != null ? "#" + t.issueNumber : (t.opKey || "task");
+          var tTitle = String(t.title || "").replace(/^\\s*\\[#\\d+\\]\\s*/, "");
+          var st = t.state || (t.ghState ? String(t.ghState) : "");
+          return '<div class="insp-task" data-issue="' + (t.issueNumber != null ? Number(t.issueNumber) : "") + '" data-spec="' + esc(entry.key) + '">' +
+            '<span class="mono">' + esc(num) + '</span> ' + esc(tTitle) +
+            (st ? ' ' + stateBadge(st === "in-progress" ? "running" : st) : '') +
+            (t.agent ? '<div style="margin-top:4px">' + agentLineHtml(t.agent) + '</div>' : '') +
+            '</div>';
+        }).join("")
+      : '<div class="small muted">No tickets in live state yet.</div>';
+    var statusText = entry.status;
+    if (entry.status === "waiting_human" && p && p.blocked) statusText = "blocked / waiting_human";
+    var headId = specNum != null ? "Spec #" + specNum : ((run && run.opKey) || "Spec");
+    if (entry.isLoop) headId += " · loop-spec";
+    var specOpKey = (p && p.spec && p.spec.opKey) || (run && run.opKey) || "";
+    var specOpUrl = (p && p.spec && p.spec.opUrl) || null;
+    return '<div class="insp-card insp-spec">' +
+      '<div class="insp-head"><span class="insp-id">' + esc(headId) + '</span><span class="row">' +
+      (specOpKey ? opBadge(specOpKey, specOpUrl) : '') +
+      '<span class="insp-status">' + esc(statusText) + '</span></span></div>' +
+      '<div class="insp-title">' + esc(title) + '</div>' +
+      '<div class="insp-meta">' + meta + '</div>' +
+      ((run && run.detail) ? '<div class="small" style="margin-top:6px">' + esc(run.detail) + '</div>' : '') +
+      '<div class="insp-label" style="margin-top:10px">Conveyor stages</div>' +
+      '<div class="stage-grid">' + stagesHtml + '</div>' +
+      '</div>' +
+      (orch ? '<div class="insp-card insp-agent"><div class="insp-label">Orchestrator (sun)</div>' + agentLineHtml(orch) + '<div class="small muted" style="margin-top:6px">Owns each spec in its Herdr space; distributes tickets to sub-agents in separate tabs.</div></div>' : '') +
+      '<div class="insp-label">Tickets (moons)</div><div class="insp-tasks">' + tasksHtml + '</div>';
+  }
+  function renderTaskInspector(state, specEntry, task) {
+    var num = task.issueNumber != null ? "#" + task.issueNumber : (task.opKey || "task");
+    var title = String(task.title || "").replace(/^\\s*\\[#\\d+\\]\\s*/, "");
+    var agent = task.agent ? (findAgentByPane(state, task.agent.paneId) || task.agent) : null;
+    var st = task.state || "";
+    var stage = task.stage || "";
+    var blockedBy = Array.isArray(task.blockedBy) ? task.blockedBy.join(", ") : (task.blockedBy ? String(task.blockedBy) : "");
+    var kv =
+      '<dl class="insp-kv">' +
+      '<dt>Spec</dt><dd>' + (specEntry.number != null ? "#" + specEntry.number + " " : "") + esc(specEntry.title || "") + '</dd>' +
+      '<dt>State</dt><dd>' + (st ? stateBadge(st) : '<span class="muted">-</span>') + (task.readyForHuman ? ' ' + ghStateBadge(task.ghState, true) : (task.ghState ? ' ' + ghStateBadge(task.ghState, false) : '')) + '</dd>' +
+      '<dt>Stage</dt><dd>' + (stage ? stageBadge(stage) : '<span class="muted">-</span>') + '</dd>' +
+      (task.opKey ? '<dt>OpenProject</dt><dd>' + opBadge(task.opKey, task.opUrl) + '</dd>' : '') +
+      (blockedBy ? '<dt>Blocked by</dt><dd class="mono">' + esc(blockedBy) + '</dd>' : '') +
+      (task.detail ? '<dt>Detail</dt><dd>' + esc(task.detail) + '</dd>' : '') +
+      '<dt>Updated</dt><dd>' + esc(timeText(task.updatedAt)) + '</dd>' +
+      '</dl>';
+    return '<div class="insp-card insp-spec"><div class="insp-head"><span class="insp-id">Ticket ' + esc(num) + '</span>' +
+      (st ? stateBadge(st) : '') + '</div>' +
+      '<div class="insp-title">' + esc(issueLink(task.issueNumber, title, task.url)) + '</div>' +
+      '<div style="margin-top:8px">' + kv + '</div></div>' +
+      (agent ? '<div class="insp-card insp-agent"><div class="insp-label">Assigned agent (own tab)</div>' + agentLineHtml(agent) + pauseNotice(agent) + '</div>' : '<div class="insp-hint">No agent attached in live state.</div>') +
+      '<button type="button" class="board-filter" data-spec="' + esc(specEntry.key) + '">Back to spec #' + esc(specEntry.number != null ? specEntry.number : "") + '</button>';
+  }
+  function renderPaneInspector(state, agent) {
+    var a = agent.assignment;
+    var t = a && a.task;
+    var kv =
+      '<dl class="insp-kv">' +
+      '<dt>Pane</dt><dd class="mono">' + esc(agent.paneId || "-") + '</dd>' +
+      '<dt>Tab</dt><dd>' + esc(agent.tabLabel || agent.tabId || "-") + '</dd>' +
+      '<dt>Workspace</dt><dd>' + esc(agent.workspaceLabel || agent.workspaceId || "-") + '</dd>' +
+      '<dt>Harness / model</dt><dd>' + esc(agent.harness || "-") + (agent.model ? " · " + esc(agent.model) : "") + '</dd>' +
+      '<dt>Status</dt><dd>' + agentStateBadge(agent) + '</dd>' +
+      (a ? '<dt>Assignment</dt><dd>' + (a.stage ? stageBadge(a.stage) : "") + " " + (a.state ? stateBadge(a.state) : "") + (a.detail ? '<div class="small muted" style="margin-top:4px">' + esc(a.detail) + '</div>' : "") + '</dd>' : '') +
+      (t ? '<dt>Task</dt><dd>' + issueLink(t.issueNumber, t.title, t.url) + ' ' + opBadge(t.opKey, t.opUrl) + '</dd>' : '') +
+      '</dl>';
+    return '<div class="insp-card insp-agent"><div class="insp-head"><span class="insp-id">Agent ' + esc(agent.tabLabel || agent.paneId || "") + '</span>' + roleBadge(agentRole(agent)) + '</div>' +
+      '<div style="margin-top:8px">' + kv + pauseNotice(agent) + '</div></div>';
+  }
+  function outlinedText(ctx, text, x, y, color, font, align) {
+    ctx.font = font;
+    ctx.textAlign = align || "center";
+    ctx.textBaseline = "middle";
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "rgba(4,7,14,0.94)";
+    ctx.lineJoin = "round";
+    ctx.strokeText(text, x, y);
+    ctx.fillStyle = color;
+    ctx.fillText(text, x, y);
+  }
+  var orbitalHits = [];
+  var orbitalHoverKey = "";
+  var orbitalVisualTime = 0;
+  var orbitalLastTs = 0;
+  var orbitalState = null;
+  function orbitalRun() {
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(orbitalRun);
+  }
+  function drawOrbital(state) {
+    orbitalState = state || orbitalState;
+    var canvas = (typeof document !== "undefined" && document.getElementById) ? document.getElementById("orbital-canvas") : null;
+    if (!canvas || !canvas.getContext) return;
+    var ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    var wrap = canvas.parentElement;
+    var W = canvas.clientWidth || (wrap && wrap.clientWidth) || 900;
+    var H = canvas.clientHeight || (wrap && wrap.clientHeight) || 520;
+    if (W < 10 || H < 10) return;
+    var dpr = (typeof window !== "undefined" && window.devicePixelRatio) || 1;
+    if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
+      canvas.width = Math.round(W * dpr);
+      canvas.height = Math.round(H * dpr);
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    var now = orbitalLastTs;
+    ctx.clearRect(0, 0, W, H);
+    var cx = W * 0.5;
+    var cy = H * 0.5;
+    var bg = ctx.createRadialGradient(cx, cy, Math.min(W, H) * 0.05, cx, cy, Math.max(W, H) * 0.8);
+    bg.addColorStop(0, "#0F182D");
+    bg.addColorStop(0.55, "#070C18");
+    bg.addColorStop(1, "#03060D");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+    for (var si = 0; si < 110; si += 1) {
+      var sx = ((Math.sin(si * 12.9898) * 43758.5453) % 1 + 1) % 1;
+      var sy = ((Math.sin(si * 78.233 + 1.4) * 24634.6345) % 1 + 1) % 1;
+      var tw = 0.72 + Math.sin(now * 0.001 + si) * 0.28;
+      ctx.fillStyle = "rgba(226,232,240," + (0.2 * tw).toFixed(3) + ")";
+      ctx.beginPath();
+      ctx.arc(sx * W, sy * H, 1.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    var st = orbitalState;
+    var roots = st ? rootRuns(st) : [];
+    var loops = st ? loopRuns(st) : [];
+    var sel = selection || { kind: "senior" };
+    var selKey = selectionKey(sel);
+    var padX = 14;
+    var padY = 16;
+    var centerGap = Math.max(144, Math.min(220, W * 0.22));
+    var boxW = Math.max(220, Math.min(340, (W - padX * 2 - centerGap) * 0.5));
+    var positions = {};
+    var targets = [];
+    var boxes = [];
+    function accentColor(status) {
+      if (status === "done") return { border: "rgba(52,211,153,0.72)", bg: "rgba(6,28,30,0.76)", dot: "#34D399", ring: "#34D399" };
+      if (status === "waiting_human" || status === "failed") return { border: "rgba(244,63,94,0.8)", bg: "rgba(32,10,22,0.76)", dot: "#FB7185", ring: "#FB7185" };
+      if (status === "paused_for_loop") return { border: "rgba(251,146,60,0.78)", bg: "rgba(30,18,12,0.76)", dot: "#FB923C", ring: "#FB923C" };
+      return { border: "rgba(56,189,248,0.68)", bg: "rgba(10,22,42,0.76)", dot: "#38BDF8", ring: "#38BDF8" };
+    }
+    roots.forEach(function (entry, idx) {
+      var side = idx % 2 === 0 ? "left" : "right";
+      var row = Math.floor(idx / 2);
+      var rowsInCol = side === "left" ? Math.max(1, Math.ceil(roots.length / 2)) : Math.max(1, Math.floor(roots.length / 2));
+      var availH = H - padY * 2;
+      var rowGap = 14;
+      var maxBoxH = Math.min(245, Math.max(150, (availH - rowGap * (rowsInCol - 1)) / rowsInCol));
+      var totalColH = rowsInCol * maxBoxH + Math.max(0, rowsInCol - 1) * rowGap;
+      var startY = (H - totalColH) * 0.5;
+      var x = side === "left" ? padX : W - padX - boxW;
+      var y = startY + row * (maxBoxH + rowGap);
+      var planetR = Math.min(25, Math.max(18, maxBoxH * 0.125));
+      var starR = 11.5;
+      var planetX = side === "left" ? x + boxW * 0.44 : x + boxW * 0.56;
+      var planetY = y + maxBoxH * 0.49;
+      var starX = side === "left" ? x + boxW * 0.8 : x + boxW * 0.2;
+      var starY = y + maxBoxH * 0.62;
+      var box = { x: x, y: y, w: boxW, h: maxBoxH, side: side, entry: entry, planetX: planetX, planetY: planetY, planetR: planetR, starX: starX, starY: starY, starR: starR, index: idx + 1 };
+      boxes.push(box);
+      positions[entry.key] = { x: planetX, y: planetY, r: planetR };
+    });
+    loops.forEach(function (entry) {
+      var parentKey = entry.loopParentNumber != null ? "gh:" + entry.loopParentNumber : null;
+      var parentBox = null;
+      boxes.forEach(function (b) { if (b.entry.key === parentKey || b.entry.number === entry.loopParentNumber) parentBox = b; });
+      if (!parentBox) return;
+      var siblings = loops.filter(function (l) { return l.loopParentNumber === (parentBox.entry.number != null ? parentBox.entry.number : entry.loopParentNumber); });
+      var lIdx = siblings.indexOf(entry);
+      if (lIdx < 0) lIdx = 0;
+      var lx = parentBox.side === "left" ? parentBox.planetX + parentBox.w * 0.23 : parentBox.planetX - parentBox.w * 0.23;
+      var ly = parentBox.y + 52 + lIdx * 34;
+      positions[entry.key] = { x: lx, y: ly, r: 12 };
+    });
+    boxes.forEach(function (box) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(box.starX, box.starY);
+      ctx.strokeStyle = box.entry.status === "done" ? "rgba(52,211,153,0.35)" : (box.entry.status === "waiting_human" || box.entry.status === "failed" ? "rgba(244,63,94,0.55)" : "rgba(251,191,36,0.38)");
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      if (box.entry.status === "running") {
+        var t = ((now * 0.0005 + box.index * 0.27) % 1);
+        ctx.beginPath();
+        ctx.arc(cx + (box.starX - cx) * t, cy + (box.starY - cy) * t, 2.6, 0, Math.PI * 2);
+        ctx.fillStyle = "#FDE68A";
+        ctx.fill();
+      }
+      ctx.restore();
+    });
+    boxes.forEach(function (box) {
+      var entry = box.entry;
+      var acc = accentColor(entry.status);
+      var isSel = selKey === selectionKey({ kind: "spec", key: entry.key }) || orbitalHoverKey === selectionKey({ kind: "spec", key: entry.key });
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(box.x, box.y, box.w, box.h, 12); else ctx.rect(box.x, box.y, box.w, box.h);
+      ctx.fillStyle = acc.bg;
+      ctx.fill();
+      ctx.strokeStyle = isSel ? "#FFFFFF" : acc.border;
+      ctx.lineWidth = isSel ? 2 : 1.5;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(box.x + 14, box.y + 16, 3.2, 0, Math.PI * 2);
+      ctx.fillStyle = acc.dot;
+      ctx.fill();
+      outlinedText(ctx, "herdr \\u00B7 space-" + box.index, box.x + 24, box.y + 16, "#BAE6FD", "700 11px monospace", "left");
+      var rightMeta = entry.number != null ? "#" + entry.number : ((entry.run && entry.run.opKey) || "");
+      if (rightMeta) outlinedText(ctx, rightMeta, box.x + box.w - 12, box.y + 16, "#94A3B8", "500 10px monospace", "right");
+      if (st) {
+        var tasks = taskListForRun(st, entry.run, entry.pipeline);
+        var outerX = box.side === "left" ? box.x + 20 : box.x + box.w - 20;
+        var mTop = box.y + 42;
+        var mBot = box.y + box.h - 32;
+        tasks.forEach(function (task, mIdx) {
+          var frac = tasks.length === 1 ? 0.5 : mIdx / Math.max(1, tasks.length - 1);
+          var mx = outerX;
+          var my = mTop + frac * (mBot - mTop);
+          var closed = task.state === "done" || task.ghState === "closed";
+          var finding = /review|security/.test(String(task.ghType || "") + " " + String(task.title || ""));
+          ctx.beginPath();
+          ctx.moveTo(box.planetX, box.planetY);
+          ctx.lineTo(mx, my);
+          ctx.strokeStyle = closed ? "rgba(52,211,153,0.35)" : (finding ? "rgba(244,63,94,0.5)" : (task.state === "running" ? "rgba(56,189,248,0.65)" : "rgba(148,163,184,0.28)"));
+          ctx.lineWidth = 1.1;
+          ctx.stroke();
+          var mr = finding ? 6.2 : 5.4;
+          var mKey = task.issueNumber != null ? "issue:" + task.issueNumber : "";
+          if (task.issueNumber != null && (selKey === mKey || orbitalHoverKey === mKey)) {
+            ctx.beginPath();
+            ctx.arc(mx, my, mr + 4, 0, Math.PI * 2);
+            ctx.strokeStyle = "#FFFFFF";
+            ctx.lineWidth = 1.3;
+            ctx.stroke();
+          }
+          ctx.beginPath();
+          ctx.arc(mx, my, mr, 0, Math.PI * 2);
+          ctx.fillStyle = closed ? "#34D399" : (finding ? "#FB7185" : (task.state === "running" ? "#38BDF8" : "#64748B"));
+          ctx.fill();
+          if (task.issueNumber != null) {
+            targets.push({ selection: { kind: "issue", issueNumber: task.issueNumber, specKey: entry.key }, x: mx, y: my, r: 11, priority: 6 });
+          }
+        });
+      }
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(box.starX, box.starY);
+      ctx.lineTo(box.planetX, box.planetY);
+      ctx.strokeStyle = entry.status === "done" ? "rgba(52,211,153,0.65)" : (entry.status === "waiting_human" ? "rgba(244,63,94,0.8)" : "rgba(251,191,36,0.72)");
+      ctx.lineWidth = 1.7;
+      ctx.stroke();
+      if (entry.status === "running") {
+        var bt = (now * 0.001 + box.index * 0.13) % 1;
+        ctx.beginPath();
+        ctx.arc(box.starX + (box.planetX - box.starX) * bt, box.starY + (box.planetY - box.starY) * bt, 2.8, 0, Math.PI * 2);
+        ctx.fillStyle = "#FFFFFF";
+        ctx.fill();
+      }
+      ctx.restore();
+      loops.forEach(function (loop) {
+        if (!(loop.loopParentNumber != null && (loop.loopParentNumber === entry.number || loop.key === entry.key))) return;
+        var lp = positions[loop.key];
+        if (!lp) return;
+        var ctrlX = (box.planetX + lp.x) * 0.5;
+        var ctrlY = Math.min(box.planetY, lp.y) - 20;
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(box.planetX, box.planetY);
+        ctx.quadraticCurveTo(ctrlX, ctrlY, lp.x, lp.y);
+        ctx.strokeStyle = loop.status === "done" ? "rgba(52,211,153,0.65)" : "#FB923C";
+        ctx.lineWidth = 1.7;
+        if (loop.status === "done" && ctx.setLineDash) ctx.setLineDash([3, 3]);
+        ctx.stroke();
+        if (ctx.setLineDash) ctx.setLineDash([]);
+        ctx.restore();
+        ctx.beginPath();
+        ctx.arc(lp.x, lp.y, lp.r + 3.5, 0, Math.PI * 2);
+        ctx.strokeStyle = loop.status === "done" ? "#34D399" : "#FB923C";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        var lGrad = ctx.createRadialGradient(lp.x - 3, lp.y - 3, 1, lp.x, lp.y, lp.r);
+        lGrad.addColorStop(0, loop.status === "done" ? "#A7F3D0" : "#FED7AA");
+        lGrad.addColorStop(0.7, loop.status === "done" ? "#059669" : "#EA580C");
+        lGrad.addColorStop(1, "#090F1C");
+        ctx.beginPath();
+        ctx.arc(lp.x, lp.y, lp.r, 0, Math.PI * 2);
+        ctx.fillStyle = lGrad;
+        ctx.fill();
+        outlinedText(ctx, loop.status === "done" ? "ok" : "loop", lp.x, lp.y, "#FFFFFF", "700 8.5px monospace");
+        targets.push({ selection: { kind: "spec", key: loop.key }, x: lp.x, y: lp.y, r: lp.r + 6, priority: 6 });
+      });
+      var totalProg = entry.status === "done" ? 1 : Math.max(0, Math.min(1, entry.progress || 0));
+      var outerR = box.planetR + 7.5;
+      var innerR = box.planetR + 12.5;
+      ctx.beginPath();
+      ctx.arc(box.planetX, box.planetY, outerR, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(30,41,59,0.9)";
+      ctx.lineWidth = 4.8;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(box.planetX, box.planetY, outerR, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * totalProg);
+      ctx.strokeStyle = acc.ring;
+      ctx.lineWidth = 4.8;
+      ctx.lineCap = "round";
+      ctx.stroke();
+      if (entry.status !== "done") {
+        ctx.beginPath();
+        ctx.arc(box.planetX, box.planetY, innerR, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.max(0.05, totalProg));
+        ctx.strokeStyle = "#E0F2FE";
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      }
+      var pGrad = ctx.createRadialGradient(box.planetX - box.planetR * 0.3, box.planetY - box.planetR * 0.3, 2, box.planetX, box.planetY, box.planetR);
+      pGrad.addColorStop(0, entry.color || "#60A5FA");
+      pGrad.addColorStop(0.62, entry.color || "#60A5FA");
+      pGrad.addColorStop(1, "#090F1C");
+      ctx.beginPath();
+      ctx.arc(box.planetX, box.planetY, box.planetR, 0, Math.PI * 2);
+      ctx.fillStyle = pGrad;
+      ctx.fill();
+      outlinedText(ctx, entry.number != null ? "#" + entry.number : ((entry.run && entry.run.opKey) || "#"), box.planetX, box.planetY, "#FFFFFF", "700 11.5px monospace");
+      var orchAgent = st ? findAgentForRun(st, entry.run) : null;
+      var sunSel = orchAgent && orchAgent.paneId ? selectionKey({ kind: "pane", paneId: orchAgent.paneId }) : "";
+      var pulse = entry.status === "done" ? 1 : 1 + Math.sin(now * 0.003) * 0.08;
+      var halo = ctx.createRadialGradient(box.starX, box.starY, box.starR * 0.2, box.starX, box.starY, box.starR * 2.8 * pulse);
+      halo.addColorStop(0, entry.status === "done" ? "rgba(52,211,153,0.45)" : (entry.status === "waiting_human" || entry.status === "failed" ? "rgba(244,63,94,0.45)" : "rgba(251,191,36,0.4)"));
+      halo.addColorStop(0.55, "rgba(15,23,42,0.08)");
+      halo.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(box.starX, box.starY, box.starR * 2.8 * pulse, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.save();
+      ctx.translate(box.starX, box.starY);
+      ctx.rotate(entry.status === "done" ? 0.2 : now * 0.0005);
+      for (var ri = 0; ri < 8; ri += 1) {
+        var ang = (ri * Math.PI * 2) / 8;
+        var isLong = ri % 2 === 0;
+        var len = box.starR * (isLong ? 1.7 : 1.34) * pulse;
+        var spread = isLong ? 0.22 : 0.14;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(ang - spread) * box.starR * 0.65, Math.sin(ang - spread) * box.starR * 0.65);
+        ctx.lineTo(Math.cos(ang) * len, Math.sin(ang) * len);
+        ctx.lineTo(Math.cos(ang + spread) * box.starR * 0.65, Math.sin(ang + spread) * box.starR * 0.65);
+        ctx.closePath();
+        ctx.fillStyle = entry.status === "done" ? "#6EE7B7" : "#FBBF24";
+        ctx.globalAlpha = isLong ? 0.9 : 0.58;
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+      ctx.restore();
+      ctx.beginPath();
+      ctx.arc(box.starX, box.starY, box.starR, 0, Math.PI * 2);
+      ctx.fillStyle = entry.status === "done" ? "#A7F3D0" : "#FDE68A";
+      ctx.fill();
+      if (sunSel && (selKey === sunSel || orbitalHoverKey === sunSel)) {
+        ctx.beginPath();
+        ctx.arc(box.starX, box.starY, box.starR + 8, 0, Math.PI * 2);
+        ctx.strokeStyle = "#FFFFFF";
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([3, 3]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      outlinedText(ctx, "Orch.", box.starX, box.starY + box.starR + 14, "#FDE68A", "600 9.5px monospace");
+      if (orchAgent && orchAgent.paneId) {
+        targets.push({ selection: { kind: "pane", paneId: orchAgent.paneId }, x: box.starX, y: box.starY, r: box.starR + 10, priority: 5 });
+      }
+      var shortTitle = String(entry.title || "").length > 26 ? String(entry.title).slice(0, 26) + "\\u2026" : String(entry.title || "");
+      var stageText = entry.status === "waiting_human" ? "GATE / BLOCKED" : entry.stage;
+      outlinedText(ctx, shortTitle, box.x + box.w * 0.5, box.y + box.h - 28, "#F8FAFC", "600 10.5px sans-serif");
+      outlinedText(ctx, (entry.status === "done" ? "Closed" : Math.round(totalProg * 100) + "%") + " \\u00B7 " + stageText, box.x + box.w * 0.5, box.y + box.h - 13, acc.ring, "600 9.5px monospace");
+      targets.push({ selection: { kind: "spec", key: entry.key }, x: box.planetX, y: box.planetY, r: outerR + 8, priority: 4 });
+    });
+    var horizonR = 30;
+    var sStatus = st ? seniorStatus(st) : "idle";
+    var lens = ctx.createRadialGradient(cx, cy, horizonR * 0.85, cx, cy, horizonR * 3.0);
+    lens.addColorStop(0, sStatus === "waiting_human" ? "rgba(244,63,94,0.44)" : (sStatus === "running" ? "rgba(251,191,36,0.38)" : "rgba(56,189,248,0.24)"));
+    lens.addColorStop(0.5, "rgba(234,88,12,0.12)");
+    lens.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = lens;
+    ctx.beginPath();
+    ctx.arc(cx, cy, horizonR * 3.0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(-0.22);
+    ctx.beginPath();
+    ctx.ellipse(0, 0, horizonR * 2.15, horizonR * 0.62, 0, Math.PI, Math.PI * 2);
+    var backGrad = ctx.createLinearGradient(-horizonR * 2.1, 0, horizonR * 2.1, 0);
+    backGrad.addColorStop(0, "rgba(234,88,12,0.2)");
+    backGrad.addColorStop(0.35, "#F59E0B");
+    backGrad.addColorStop(0.5, "#FEF3C7");
+    backGrad.addColorStop(0.68, "#F97316");
+    backGrad.addColorStop(1, "rgba(234,88,12,0.2)");
+    ctx.strokeStyle = backGrad;
+    ctx.lineWidth = 7;
+    ctx.stroke();
+    ctx.restore();
+    ctx.beginPath();
+    ctx.arc(cx, cy, horizonR, 0, Math.PI * 2);
+    ctx.fillStyle = "#020408";
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(cx, cy, horizonR + 1.5, 0, Math.PI * 2);
+    ctx.strokeStyle = sStatus === "waiting_human" ? "#FDA4AF" : (sStatus === "running" ? "#FDE68A" : "#7DD3FC");
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(-0.22);
+    ctx.beginPath();
+    ctx.ellipse(0, 0, horizonR * 2.2, horizonR * 0.62, 0, 0.05, Math.PI - 0.05);
+    var frontGrad = ctx.createLinearGradient(-horizonR * 2.2, 0, horizonR * 2.2, 0);
+    frontGrad.addColorStop(0, "rgba(234,88,12,0.15)");
+    frontGrad.addColorStop(0.3, "#FB923C");
+    frontGrad.addColorStop(0.5, "#FEF9C3");
+    frontGrad.addColorStop(0.72, "#F59E0B");
+    frontGrad.addColorStop(1, "rgba(234,88,12,0.15)");
+    ctx.strokeStyle = frontGrad;
+    ctx.lineWidth = 6.5;
+    ctx.stroke();
+    ctx.restore();
+    if (sel.kind === "senior" || orbitalHoverKey === "senior") {
+      ctx.beginPath();
+      ctx.arc(cx, cy, horizonR + 17, 0, Math.PI * 2);
+      ctx.strokeStyle = "#FFFFFF";
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([4, 4]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    outlinedText(ctx, "SENIOR", cx, cy, "#FDE68A", "700 10.5px monospace");
+    outlinedText(ctx, sStatus === "waiting_human" ? "Black hole \\u00B7 gate!" : "Black hole", cx, cy + horizonR + 25, sStatus === "waiting_human" ? "#FDA4AF" : "#FDE68A", "600 10.5px sans-serif");
+    targets.push({ selection: { kind: "senior" }, x: cx, y: cy, r: horizonR + 18, priority: 2 });
+    if (!roots.length) {
+      outlinedText(ctx, "No active specs yet \\u2014 run /factory in the software-factory space and each spec opens its own Herdr space", cx, H - 26, "#94A3B8", "500 11px sans-serif");
+    }
+    orbitalHits = targets;
+  }
+  function findOrbitalHit(clientX, clientY) {
+    var canvas = document.getElementById("orbital-canvas");
+    if (!canvas) return null;
+    var rect = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { left: 0, top: 0 };
+    var x = clientX - rect.left;
+    var y = clientY - rect.top;
+    var best = null;
+    for (var i = 0; i < orbitalHits.length; i += 1) {
+      var t = orbitalHits[i];
+      var dx = x - t.x;
+      var dy = y - t.y;
+      if (dx * dx + dy * dy <= t.r * t.r) {
+        if (!best || t.priority > best.priority) best = t;
+      }
+    }
+    return best;
+  }
+  function onCanvasClick(ev) {
+    var hit = findOrbitalHit(ev.clientX, ev.clientY);
+    if (hit) select(hit.selection);
+  }
+  function onCanvasMove(ev) {
+    var hit = findOrbitalHit(ev.clientX, ev.clientY);
+    var canvas = document.getElementById("orbital-canvas");
+    if (!hit) {
+      orbitalHoverKey = "";
+      if (canvas && canvas.style) canvas.style.cursor = "default";
+      return;
+    }
+    orbitalHoverKey = selectionKey(hit.selection);
+    if (canvas && canvas.style) canvas.style.cursor = "pointer";
+    drawOrbital(lastState);
+  }
+  function onInspectorClick(ev) {
+    var el = ev.target;
+    while (el && el !== document.body) {
+      if (el.getAttribute && el.getAttribute("data-issue") != null && el.getAttribute("data-issue") !== "") {
+        selectIssue(Number(el.getAttribute("data-issue")), el.getAttribute("data-spec") || "");
+        return;
+      }
+      if (el.getAttribute && el.getAttribute("data-spec")) {
+        selectSpec(el.getAttribute("data-spec"));
+        return;
+      }
+      if (el.getAttribute && el.getAttribute("data-pane")) {
+        selectPane(el.getAttribute("data-pane"));
+        return;
+      }
+      el = el.parentElement;
+    }
+  }
+  function startOrbitalLoop() {
+    var canvas = (typeof document !== "undefined" && document.getElementById) ? document.getElementById("orbital-canvas") : null;
+    if (typeof document !== "undefined" && document.addEventListener) document.addEventListener("click", onInspectorClick);
+    if (!canvas || !canvas.addEventListener) return;
+    canvas.addEventListener("click", onCanvasClick);
+    canvas.addEventListener("mousemove", onCanvasMove);
+    canvas.addEventListener("mouseleave", function () { orbitalHoverKey = ""; if (canvas.style) canvas.style.cursor = "default"; drawOrbital(lastState); });
+    if (typeof requestAnimationFrame !== "function") return;
+    function tick(ts) {
+      orbitalVisualTime += 0.016;
+      orbitalLastTs = ts || 0;
+      if (lastState) drawOrbital(lastState);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
   function render(state) {
+    state = state || {};
     lastState = state;
-    document.getElementById("updated").textContent = "updated " + timeText(state.generatedAt);
+    orbitalState = state;
+    var updatedEl = document.getElementById("updated");
+    if (updatedEl) updatedEl.textContent = "updated " + timeText(state.generatedAt);
     var opLink = document.getElementById("op-link");
-    if (state.openproject && state.openproject.baseUrl) opLink.href = state.openproject.baseUrl;
+    if (opLink && state.openproject && state.openproject.baseUrl) opLink.href = state.openproject.baseUrl;
     var opUserEl = document.getElementById("op-user");
     if (opUserEl) {
       var opUser = state.openproject && state.openproject.user;
@@ -3872,23 +4319,24 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       opUserEl.textContent = opUserLabel ? "OpenProject user:" + opUserLabel : "";
     }
     var warnings = state.warnings || [];
-    document.getElementById("warnings").innerHTML = warnings.length
+    var warningsEl = document.getElementById("warnings");
+    if (warningsEl) warningsEl.innerHTML = warnings.length
       ? '<div class="card small warn">' + warnings.map(esc).join("<br>") + '</div>'
       : "";
     renderSummary(state);
-    renderRunProjects(state);
-    renderRunAgents(state);
-    renderAgents(state);
-    renderSpecPipeline(state);
+    drawOrbital(state);
+    renderInspector(state);
     renderBoards(state);
     renderProjects(state);
   }
   function setConn(live, text) {
     var dot = document.getElementById("conn-dot");
-    dot.className = "dot" + (live ? " live" : "");
-    document.getElementById("conn-text").textContent = text;
+    if (dot) dot.className = "dot" + (live ? " live" : "");
+    var connText = document.getElementById("conn-text");
+    if (connText) connText.textContent = text;
   }
   function start() {
+    startOrbitalLoop();
     if (typeof EventSource === "function") {
       var es = new EventSource("/events");
       es.onopen = function () { setConn(true, "live"); };
@@ -3937,6 +4385,7 @@ export async function startLiveServer({
   const githubCache = new Map();
   let latest = {
     ok: false,
+    active: false,
     generatedAt: now().toISOString(),
     liveUrl: null,
     pipelineStages: PIPELINE_STAGES,
@@ -3944,7 +4393,7 @@ export async function startLiveServer({
     projects: [],
     runs: [],
     agents: [],
-    warnings: ["Starting the live panel..."],
+    warnings: [],
   };
   let refreshInFlight = null;
 
