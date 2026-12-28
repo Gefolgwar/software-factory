@@ -301,6 +301,35 @@ describe("harness-agnostic skill store & package contract", () => {
     assert.match(readme, /Only one Senior may run/i);
   });
 
+  it("enforces git worktree isolation for parallel specs, auto merge, worktree removal, and Senior Orchestrator tab cleanup", () => {
+    const factory = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
+    const herdrSkill = readFileSync(path.join(rootDir, "skills", "herdr", "SKILL.md"), "utf8");
+    const readme = readFileSync(path.join(rootDir, "README.md"), "utf8");
+    const commands = readFileSync(path.join(rootDir, "src", "commands.mjs"), "utf8");
+
+    // Parallel specs execute in isolated git worktree directories on dedicated branches
+    assert.match(factory, /git worktree/i);
+    assert.match(factory, /\.worktrees\/spec-<N>/);
+    assert.match(factory, /feat\/<slug>/);
+    assert.match(factory, /index\.lock/i);
+
+    // Auto merge into integration / target branch
+    assert.match(factory, /merge(?:d|s)? (?:the (?:completed )?spec branch )?(?:`?feat\/<slug>`? )?into the (?:integration\/target branch|target integration branch|target branch)/i);
+
+    // Temporary worktree cleanup with force removal
+    assert.match(factory, /git worktree remove --force \.worktrees\/spec-<N>/);
+
+    // Senior closes finished Orchestrator tab
+    assert.match(factory, /herdr tab close <orchestrator-tab-id>/);
+    assert.match(herdrSkill, /herdr tab close <tab-id>|herdr tab close <orchestrator-tab-id>/);
+
+    // README and commands references
+    assert.match(readme, /worktree/i);
+    assert.match(readme, /\.worktrees\/spec-<N>/);
+    assert.match(readme, /auto-merge/i);
+    assert.match(commands, /worktree/i);
+  });
+
   it("documents immediate draft spec creation at explore and stage-by-stage GitHub label transitions across the pipeline", () => {
     const skill = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
 
@@ -413,6 +442,7 @@ describe("harness-agnostic skill store & package contract", () => {
     assert.match(skill, /current working directory/i);
     assert.match(skill, /no prompt text|bare `?\/factory`?/i);
   });
+
 
   it("enforces event-driven background herdr waiting without --until idle or arbitrary timeout polling", () => {
     const factorySkill = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
