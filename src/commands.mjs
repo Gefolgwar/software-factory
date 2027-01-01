@@ -8,7 +8,7 @@ export const COMMAND_GROUPS = [
         command: "/factory",
         usage: "/factory [prompt]",
         description:
-          "Two modes by target: when run without a spec issue (/factory [prompt] in any Herdr space), /factory is the Senior coordinator (analyzes prompt and project, discovers open specs via gh issue list, drafts missing specs, plans dependency waves with parallel vs sequential ordering, agrees spec plan and harness/model pool, runs parallel specs in isolated git worktrees with auto-merge and cleanup, and opens a dedicated Herdr tab for each spec Orchestrator, closing it upon spec completion). When targeted at a spec (/factory --resume #<spec-issue> or /factory [prompt] with #<spec-issue>), /factory is that spec's Orchestrator: starts or resumes the full spec lifecycle from explore through grilling, spec-ready, to-tickets, implement, verify, review, docs, and finalize to done. Pauses at grilling questions and at the spec approval & ticket granularity gate.",
+          "Two modes by target: when run without a spec issue (/factory [prompt] in any pane of any Herdr space), that pane becomes a Senior coordinator (multiple Seniors may run concurrently; each owns its own universe and creates an isolated .worktrees/senior-<id> worktree on senior/<id> when more than one Senior is working; analyzes prompt and project, discovers open specs via gh issue list, drafts missing specs, plans dependency waves with parallel vs sequential ordering, agrees spec plan and harness/model pool, runs parallel specs in isolated git worktrees with auto-merge and cleanup, and opens a dedicated Herdr tab for each spec Orchestrator, closing it upon spec completion). When targeted at a spec (/factory --resume #<spec-issue> or /factory [prompt] with #<spec-issue>), /factory is that spec's Orchestrator: starts or resumes the full spec lifecycle from explore through grilling, spec-ready, to-tickets, implement, verify, review, docs, and finalize to done. Pauses at grilling questions and at the spec approval & ticket granularity gate.",
       },
       {
         command: "/factory --auto",
@@ -167,7 +167,7 @@ export const COMMAND_GROUPS = [
       {
         command: "/herdr",
         description:
-          "Official Herdr CLI skill: Senior dispatches spec Orchestrators in dedicated tabs, Orchestrators create one dedicated tab per sub-agent, immediately close completed worker tabs (herdr tab close), and agents wait event-driven.",
+          "Official Herdr CLI skill: multiple Seniors may run concurrently from any Herdr pane, each owning its own universe and isolated Senior worktree when more than one Senior is active; Senior dispatches spec Orchestrators in dedicated tabs, Orchestrators create one dedicated tab per sub-agent, immediately close completed worker tabs (herdr tab close), and agents wait event-driven.",
       },
       {
         command: "/grilling",

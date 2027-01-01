@@ -83,7 +83,7 @@ Inside the target repository:
    gh auth status
    herdr pane list --workspace $env:HERDR_WORKSPACE_ID
    ```
-6. From the target repository root, start Software Factory with `/factory <prompt>` or `Software Factory: <prompt>`. The agent reads `AGENTS.md`, loads the skills by absolute path, and selects Senior coordinator or Spec Orchestrator mode from the request.
+6. From the target repository root, start Software Factory with `/factory <prompt>` or `Software Factory: <prompt>` in any pane of any Herdr space. That pane becomes a Senior coordinator; multiple Seniors may run concurrently, each in its own universe, and every Senior after the first creates its own `.worktrees/senior-<id>` worktree on `senior/<id>`. The agent reads `AGENTS.md`, loads the skills by absolute path, and selects Senior coordinator or Spec Orchestrator mode from the request.
 
 Software Factory setup never modifies harness settings, providers, models, permissions, plugins, or API keys.
 

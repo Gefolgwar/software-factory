@@ -1259,7 +1259,7 @@ async function resolveProjectGithubRepo({ project, runs, agents, exec, env }) {
 }
 
 async function readGithubRepoSnapshot({ repo, issueNumbers = [], exec, env, cache }) {
-  if (!repo || !repo.includes("/")) return { stats: null, openIssues: [], issuesByNumber: new Map() };
+  if (!repo || !repo.includes("/")) return { stats: null, openIssues: [], closedLoopSpecs: [], issuesByNumber: new Map() };
   const uniqueExtras = [...new Set(
     (issueNumbers || [])
       .map((n) => Number(n))
@@ -1273,26 +1273,32 @@ async function readGithubRepoSnapshot({ repo, issueNumbers = [], exec, env, cach
   }
 
   const [owner, name] = repo.split("/", 2);
-  const issueFields =
+  const issueBaseFields =
     "number title state url body labels(first: 20) { nodes { name } } parent { number title state url } blockedBy(first: 20) { nodes { number state } }";
+  const subIssueFields =
+    "number title state url labels(first: 20) { nodes { name } } parent { number title state url }";
+  const issueFields = issueBaseFields;
+  const loopSpecFields = `${issueBaseFields} subIssues(first: 20) { nodes { ${subIssueFields} } }`;
+  const openSpecFields = `${issueBaseFields} subIssues(first: 30) { nodes { ${subIssueFields} } }`;
   const extraAliases = uniqueExtras
     .slice(0, 60)
     .map((num) => `i${num}: issue(number: ${num}) { ${issueFields} }`)
     .join(" ");
-  const query = `query { repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { nameWithOwner url openIssues: issues(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) { totalCount nodes { ${issueFields} } } closedIssues: issues(states: CLOSED) { totalCount } openPrs: pullRequests(states: OPEN) { totalCount } mergedPrs: pullRequests(states: MERGED) { totalCount } ${extraAliases} } }`;
+  const query = `query { repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { nameWithOwner url openIssues: issues(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) { totalCount nodes { ${issueFields} } } openSpecs: issues(states: OPEN, labels: ["spec"], first: 10, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { ${openSpecFields} } } openLoopSpecs: issues(states: OPEN, labels: ["loop-spec"], first: 20, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { ${loopSpecFields} } } closedIssues: issues(states: CLOSED) { totalCount } closedLoopSpecs: issues(states: CLOSED, labels: ["loop-spec"], first: 20, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { ${loopSpecFields} } } openPrs: pullRequests(states: OPEN) { totalCount } mergedPrs: pullRequests(states: MERGED) { totalCount } ${extraAliases} } }`;
 
-  const normalizeIssueNode = (node) => {
+  const normalizeIssueNode = (node, parentFallback = null) => {
     if (!node || node.number == null) return null;
     const labels = (node.labels?.nodes || []).map((l) => l?.name).filter(Boolean);
     const openBlockers = (node.blockedBy?.nodes || [])
       .filter((b) => String(b?.state || "").toUpperCase() !== "CLOSED")
       .map((b) => Number(b.number));
-    const parent = node.parent && node.parent.number != null
+    const parentSource = node.parent?.number != null ? node.parent : parentFallback;
+    const parent = parentSource && parentSource.number != null
       ? {
-          number: Number(node.parent.number),
-          title: node.parent.title || "",
-          state: String(node.parent.state || "OPEN").toLowerCase(),
-          url: node.parent.url || null,
+          number: Number(parentSource.number),
+          title: parentSource.title || "",
+          state: String(parentSource.state || "OPEN").toLowerCase(),
+          url: parentSource.url || null,
         }
       : null;
     const rawState = String(node.state || "OPEN").toLowerCase();
@@ -1321,7 +1327,7 @@ async function readGithubRepoSnapshot({ repo, issueNumbers = [], exec, env, cach
     };
   };
 
-  let value = { stats: null, openIssues: [], hasOpenIssueNodes: false, issuesByNumber: new Map() };
+  let value = { stats: null, openIssues: [], closedLoopSpecs: [], hasOpenIssueNodes: false, issuesByNumber: new Map() };
   try {
     const res = await exec("gh", ["api", "graphql", "-f", `query=${query}`], { env });
     if (res.exitCode === 0) {
@@ -1338,12 +1344,53 @@ async function readGithubRepoSnapshot({ repo, issueNumbers = [], exec, env, cach
         };
         const issuesByNumber = new Map();
         const openIssues = [];
+        const closedLoopSpecs = [];
         const hasOpenIssueNodes = Array.isArray(repoData.openIssues?.nodes);
+        const addSubIssues = (nodes, parentNode) => {
+          const parentFallback = parentNode
+            ? {
+                number: parentNode.number,
+                title: parentNode.title,
+                state: parentNode.rawState === "closed" ? "CLOSED" : "OPEN",
+                url: parentNode.url,
+              }
+            : null;
+          for (const node of nodes ?? []) {
+            const item = normalizeIssueNode(node, parentFallback);
+            if (item && !issuesByNumber.has(item.number)) {
+              issuesByNumber.set(item.number, item);
+            }
+          }
+        };
         for (const node of repoData.openIssues?.nodes ?? []) {
           const item = normalizeIssueNode(node);
           if (!item) continue;
           issuesByNumber.set(item.number, item);
           openIssues.push(item);
+        }
+        for (const node of repoData.openSpecs?.nodes ?? []) {
+          const item = normalizeIssueNode(node);
+          if (item && !issuesByNumber.has(item.number)) {
+            issuesByNumber.set(item.number, item);
+          }
+          if (item) addSubIssues(node?.subIssues?.nodes, item);
+        }
+        for (const node of repoData.openLoopSpecs?.nodes ?? []) {
+          const item = normalizeIssueNode(node);
+          if (item && !issuesByNumber.has(item.number)) {
+            issuesByNumber.set(item.number, item);
+            openIssues.push(item);
+          }
+          if (item) addSubIssues(node?.subIssues?.nodes, item);
+        }
+        for (const node of repoData.closedLoopSpecs?.nodes ?? []) {
+          const item = normalizeIssueNode(node);
+          if (!item) continue;
+          if (!issuesByNumber.has(item.number)) {
+            issuesByNumber.set(item.number, item);
+          }
+          closedLoopSpecs.push(item);
+          addSubIssues(node?.subIssues?.nodes, item);
         }
         for (const num of uniqueExtras) {
           const item = normalizeIssueNode(repoData[`i${num}`]);
@@ -1351,7 +1398,7 @@ async function readGithubRepoSnapshot({ repo, issueNumbers = [], exec, env, cach
             issuesByNumber.set(item.number, item);
           }
         }
-        value = { stats, openIssues, hasOpenIssueNodes, issuesByNumber };
+        value = { stats, openIssues, closedLoopSpecs, hasOpenIssueNodes, issuesByNumber };
       }
     }
   } catch {
@@ -1853,6 +1900,19 @@ export function resolveSpecPipeline({ spec, project = null, children = [], run =
       securityClosed: closedSecFindings.length,
     },
     activeFindings,
+    children: normalizedChildren.map((child) => ({
+      number: child.number ?? null,
+      title: child.title ?? "",
+      url: child.url ?? null,
+      opKey: child.opKey ?? null,
+      opUrl: child.opUrl ?? null,
+      kind: child.kind,
+      isOpen: Boolean(child.isOpen),
+      inProgress: Boolean(child.inProgress),
+      readyForHuman: Boolean(child.readyForHuman),
+      ghType: child.ghType ?? null,
+      labels: Array.isArray(child.labels) ? child.labels : [],
+    })),
     stages,
   };
 }
@@ -2027,7 +2087,41 @@ function collectProjectSpecPipelines({
           readyForHuman: issue.readyForHuman,
           closed: false,
           isLoopSpec: hasLoopSpecLabel,
-          loopParentNumber: issue.parent ?? null,
+          loopParentNumber: issue.parent?.number ?? null,
+        },
+        children,
+        run: matchingRun,
+      })
+    );
+  }
+
+  for (const issue of ghSnapshot?.closedLoopSpecs ?? []) {
+    if (issue?.number == null || seenGh.has(issue.number)) continue;
+    const normalizedLabels = (issue.labels || []).map((l) => String(l).trim().toLowerCase());
+    if (!normalizedLabels.includes("loop-spec")) continue;
+    const linkedWp = enrichedOpByGhNumber.get(issue.number) || null;
+    const opKey = linkedWp?.key ?? null;
+    const matchingRun =
+      runBySpecNumber.get(issue.number) || (opKey ? runByOpKey.get(opKey) : null) || null;
+    seenGh.add(issue.number);
+    if (opKey) seenOp.add(opKey);
+    const children = collectChildrenForSpec(issue.number, opKey);
+    results.push(
+      resolveSpecPipeline({
+        project,
+        spec: {
+          number: issue.number,
+          title: issue.title,
+          url: issue.url,
+          opKey,
+          opUrl: linkedWp?.url ?? (opKey ? opUrlForKey(opKey) : null),
+          labels: issue.labels ?? [],
+          ghType: issue.type,
+          ghState: issue.state || "closed",
+          readyForHuman: false,
+          closed: true,
+          isLoopSpec: true,
+          loopParentNumber: issue.parent?.number ?? null,
         },
         children,
         run: matchingRun,
@@ -2217,6 +2311,54 @@ export async function buildLiveState({
   for (const run of runs) {
     run.orchestrator = enrichAgent(run.orchestrator);
   }
+
+  const orchestratorBySpec = new Map();
+  const agentByPaneId = new Map(agents.map((agent) => [agent.paneId, agent]));
+  const registerSpecOrchestrator = (specNumber, agent) => {
+    const num = Number(specNumber);
+    if (!Number.isInteger(num) || num <= 0 || !agent) return;
+    if (!orchestratorBySpec.has(num)) orchestratorBySpec.set(num, agent);
+  };
+  for (const agent of agents) {
+    const tabMatch = String(agent.tabLabel ?? "").match(/^orchestrator-spec-(\d+)\b/i);
+    if (tabMatch) registerSpecOrchestrator(tabMatch[1], agent);
+    if (agent.orchestratingRunId) {
+      const run = runs.find((candidate) => candidate.runId === agent.orchestratingRunId);
+      if (run?.spec?.number != null) registerSpecOrchestrator(run.spec.number, agent);
+    }
+  }
+  for (const run of runs) {
+    if (run.spec?.number == null) continue;
+    if (TERMINAL_STATES.has(run.state) && run.state !== "waiting_human") continue;
+    const paneId = run.orchestrator?.paneId;
+    if (paneId && agentByPaneId.has(paneId)) {
+      registerSpecOrchestrator(run.spec.number, agentByPaneId.get(paneId));
+    }
+  }
+  for (const agent of orchestratorBySpec.values()) {
+    agent.role = "orchestrator";
+  }
+  const attachOrchestrator = (entry) => {
+    const num = entry?.spec?.number != null ? Number(entry.spec.number) : null;
+    const agent = num != null ? orchestratorBySpec.get(num) || null : null;
+    return {
+      ...entry,
+      orchestrator: agent
+        ? {
+            paneId: agent.paneId,
+            tabId: agent.tabId ?? null,
+            tabLabel: agent.tabLabel ?? null,
+            workspaceId: agent.workspaceId ?? null,
+            workspaceLabel: agent.workspaceLabel ?? null,
+            cwd: agent.cwd ?? null,
+            harness: agent.harness ?? null,
+            model: agent.model ?? null,
+            status: agent.status ?? null,
+            role: agent.role ?? "orchestrator",
+          }
+        : null,
+    };
+  };
 
   const specByOpKey = new Map();
   const specByProject = new Map();
@@ -2584,9 +2726,13 @@ export async function buildLiveState({
   }
 
   const livePaneIds = new Set(agents.map((agent) => agent.paneId).filter(Boolean));
-  const isFactoryWorkspace = (agent) =>
-    String(agent.workspaceLabel ?? "").trim().toLowerCase() === "software-factory";
-  const hasFactorySession = agents.some((agent) => agent.factorySkillUsed && isFactoryWorkspace(agent));
+  const isSpecOrchestratorAgent = (agent) =>
+    Boolean(agent?.orchestratingRunId) ||
+    /^orchestrator-spec-\d+\b/i.test(String(agent?.tabLabel ?? "")) ||
+    Boolean(agent?.assignment?.task);
+  const isSeniorAgent = (agent) =>
+    Boolean(agent?.factorySkillUsed) && !isSpecOrchestratorAgent(agent);
+  const hasFactorySession = agents.some(isSeniorAgent);
   const runIsClosed = (run) =>
     String(run.spec?.ghState ?? "").toLowerCase() === "closed" ||
     Boolean(run.opKey && closedOpKeys.has(run.opKey));
@@ -2602,16 +2748,6 @@ export async function buildLiveState({
       runHasLiveAnchor(run)
   );
   const active = hasFactorySession || hasActiveRun;
-  const runningSeniorAgents = agents.filter(
-    (agent) => agent.factorySkillUsed && isFactoryWorkspace(agent) && agent.status === "working"
-  );
-  if (runningSeniorAgents.length > 1) {
-    warnings.push(
-      `Factory cannot have more than one Senior: multiple running Senior agents detected in the software-factory space (${runningSeniorAgents
-        .map((agent) => agent.paneId || agent.tabLabel || "unknown")
-        .join(", ")}).`
-    );
-  }
 
   const specPipelines = [];
   const seenPipelineSpecs = new Set();
@@ -2622,7 +2758,7 @@ export async function buildLiveState({
       const key = pipelineKey(project.identifier, entry.spec?.number, entry.spec?.opKey);
       if (seenPipelineSpecs.has(key)) continue;
       seenPipelineSpecs.add(key);
-      specPipelines.push(entry);
+      specPipelines.push(attachOrchestrator(entry));
     }
   }
   for (const run of runs) {
@@ -2653,23 +2789,25 @@ export async function buildLiveState({
       };
     });
     specPipelines.push(
-      resolveSpecPipeline({
-        project: run.project ? { id: null, identifier: run.project, name: run.project, url: null } : null,
-        spec: {
-          number: specNumber,
-          title: specGh?.title || run.spec.title,
-          url: specGh?.url ?? run.spec.url ?? null,
-          opKey: run.opKey ?? null,
-          opUrl: run.opUrl ?? null,
-          labels: specGh?.labels ?? [],
-          ghType: run.spec.ghType,
-          ghState: run.spec.ghState,
-          readyForHuman: run.spec.readyForHuman,
-          closed: false,
-        },
-        children,
-        run,
-      })
+      attachOrchestrator(
+        resolveSpecPipeline({
+          project: run.project ? { id: null, identifier: run.project, name: run.project, url: null } : null,
+          spec: {
+            number: specNumber,
+            title: specGh?.title || run.spec.title,
+            url: specGh?.url ?? run.spec.url ?? null,
+            opKey: run.opKey ?? null,
+            opUrl: run.opUrl ?? null,
+            labels: specGh?.labels ?? [],
+            ghType: run.spec.ghType,
+            ghState: run.spec.ghState,
+            readyForHuman: run.spec.readyForHuman,
+            closed: false,
+          },
+          children,
+          run,
+        })
+      )
     );
   }
   specPipelines.sort((a, b) => {
@@ -2848,7 +2986,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     <div class="fleet" id="fleet">
       <div class="fleet-left">
         <div class="fleet-canvas"><canvas id="orbital-canvas" data-testid="orbital-factory-canvas"></canvas></div>
-        <div class="fleet-legend"><span><b>SENIOR</b> · software-factory space</span><span><b>Sun</b> · per-spec Orchestrator</span><span><b>Planet</b> · spec (click to inspect)</span><span><b>Moons</b> · tickets (click to inspect)</span><span><b>Mini-planet</b> · loop-spec</span></div>
+        <div class="fleet-legend"><span><b>SENIOR</b> · black hole per Senior tab (any Herdr space)</span><span><b>Universe</b> · one black hole and its specs</span><span><b>Sun</b> · per-spec Orchestrator</span><span><b>Planet</b> · spec (click to inspect)</span><span><b>Moons</b> · tickets (click to inspect)</span><span><b>Mini-planet</b> · loop-spec</span><span><b>Scroll</b> · zoom · double-click to fit all</span></div>
       </div>
       <aside id="inspector"><div class="insp-hint">Loading...</div></aside>
     </div>
@@ -2943,21 +3081,27 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     });
     return order.map(function (key) { return latest[key]; }).filter(function (run) { return !isHistoricalRun(run); });
   }
-  function isSoftwareFactoryWorkspace(agent) {
-    return Boolean(agent) && String(agent.workspaceLabel || "").trim().toLowerCase() === "software-factory";
-  }
-  function softwareFactoryAgents(state) {
-    return (state.agents || []).filter(isSoftwareFactoryWorkspace);
-  }
-  function seniorAgents(state) {
-    return softwareFactoryAgents(state).filter(function (agent) { return Boolean(agent.factorySkillUsed); });
+  function isOrchestratorAgent(agent) {
+    if (!agent) return false;
+    if (agent.orchestratingRunId) return true;
+    if (agent.role === "orchestrator" && Boolean(agent.assignment && !agent.assignment.task)) return true;
+    if (/^orchestrator-spec-\d+/i.test(String(agent.tabLabel || ""))) return true;
+    return Boolean(agent.assignment && agent.assignment.task);
   }
   function isSeniorAgent(agent) {
-    return Boolean(agent && agent.factorySkillUsed && isSoftwareFactoryWorkspace(agent));
+    return Boolean(agent && agent.factorySkillUsed && !isOrchestratorAgent(agent));
+  }
+  function seniorAgents(state) {
+    return (state.agents || []).filter(isSeniorAgent);
+  }
+  function candidateSeniorAgents(state) {
+    return (state.agents || []).filter(function (agent) {
+      return Boolean(agent) && !isOrchestratorAgent(agent);
+    });
   }
   function relevantAgents(state) {
     return (state.agents || []).filter(function (agent) {
-      if (isSoftwareFactoryWorkspace(agent) || agent.orchestratingRunId) return true;
+      if (agent.factorySkillUsed || agent.orchestratingRunId) return true;
       return Boolean(agent.assignment && agent.assignment.active);
     });
   }
@@ -3368,6 +3512,12 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     if (p && p.spec && p.spec.title) return p.spec.title;
     return (run.spec && run.spec.title) || "";
   }
+  function specUrlOf(entry) {
+    if (!entry) return null;
+    var p = entry.pipeline;
+    var run = entry.run;
+    return (p && p.spec && p.spec.url) || (run && run.spec && run.spec.url) || entry.url || null;
+  }
   function specStageOf(state, run) {
     var p = pipelineForRun(state, run);
     if (p && p.currentStage) return p.currentStage === "spec" ? "spec-ready" : p.currentStage;
@@ -3412,7 +3562,27 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     if (run && run.spec && Number.isInteger(run.spec.loopDepth)) return run.spec.loopDepth;
     return isLoopPipeline(p) ? 1 : 0;
   }
-  function rootRuns(state) {
+  function hasOrchestratorAnchor(entry) {
+    return Boolean(entry && entry.orchestrator && (entry.orchestrator.paneId || entry.orchestrator.tabId));
+  }
+  function orchestratorAnchorForRun(state, run, pipeline) {
+    if (pipeline && pipeline.orchestrator) return pipeline.orchestrator;
+    var agents = (state && state.agents) || [];
+    var paneId = run && run.orchestrator && run.orchestrator.paneId;
+    if (paneId) {
+      for (var i = 0; i < agents.length; i += 1) {
+        if (agents[i].paneId === paneId) return agents[i];
+      }
+      return null;
+    }
+    if (run && run.runId) {
+      for (var j = 0; j < agents.length; j += 1) {
+        if (agents[j].orchestratingRunId === run.runId) return agents[j];
+      }
+    }
+    return null;
+  }
+  function allSpecEntries(state) {
     var runs = visibleRuns(state.runs);
     var loops = {};
     (state.specPipelines || []).forEach(function (p) {
@@ -3429,6 +3599,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       return {
         run: run,
         pipeline: p,
+        orchestrator: orchestratorAnchorForRun(state, run, p),
         number: num,
         title: specTitleOf(state, run),
         stage: specStageOf(state, run),
@@ -3455,27 +3626,35 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     });
     return fromRuns.concat(fromPipelines);
   }
+  function rootRuns(state) {
+    return allSpecEntries(state).filter(function (e) {
+      return e.number != null && hasOrchestratorAnchor(e);
+    });
+  }
   function specEntryFromPipeline(p, run) {
     var num = p.spec && p.spec.number != null ? p.spec.number : null;
     var stages = p.stages || [];
     var doneCount = stages.filter(function (s) { return s.status === "done"; }).length;
     var stage = p.currentStage === "spec" ? "spec-ready" : (p.currentStage || "");
-    var status = p.blocked || (p.spec && p.spec.readyForHuman)
+    var closedSpec = Boolean(p.spec && (p.spec.closed || String(p.spec.ghState || "").toLowerCase() === "closed")) || p.currentStage === "done";
+    var isDone = closedSpec && !p.blocked;
+    var status = (!isDone && (p.blocked || (p.spec && p.spec.readyForHuman)))
       ? "waiting_human"
-      : (p.currentStage === "done" ? "done" : "running");
+      : (isDone ? "done" : "running");
     return {
       run: run,
       pipeline: p,
+      orchestrator: (p && p.orchestrator) || (run && run.orchestrator) || null,
       number: num,
       title: (p.spec && p.spec.title) || "",
       stage: stage,
       status: status,
-      progress: stages.length ? doneCount / stages.length : 0,
+      progress: isDone ? 1 : (stages.length ? doneCount / stages.length : 0),
       isLoop: isLoopPipeline(p),
       loopDepth: loopDepthOf(p, run),
       loopParentNumber: loopParentOf(p),
       key: specKeyOf(p) || (num != null ? "gh:" + num : ""),
-      color: isLoopPipeline(p) ? "#FB923C" : "#60A5FA",
+      color: isLoopPipeline(p) ? (status === "done" ? "#34D399" : "#FB923C") : "#60A5FA",
     };
   }
   function loopRuns(state) {
@@ -3556,6 +3735,35 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
         });
       }
     }
+    if (p && Array.isArray(p.children)) {
+      p.children.forEach(function (child) {
+        if (!child || child.kind === "loop-spec") return;
+        var key = child.opKey || (child.number != null ? "gh:" + child.number : null);
+        if (!key || map[key]) return;
+        var duplicate = false;
+        Object.keys(map).forEach(function (k) {
+          var existing = map[k];
+          if (existing.opKey && child.opKey && existing.opKey === child.opKey) duplicate = true;
+          if (existing.issueNumber != null && child.number != null && Number(existing.issueNumber) === Number(child.number)) duplicate = true;
+        });
+        if (duplicate) return;
+        add({
+          issueNumber: child.number != null ? child.number : null,
+          title: child.title || "",
+          url: child.url || null,
+          opKey: child.opKey || null,
+          opUrl: child.opUrl || null,
+          ghType: child.ghType || (child.kind === "task" ? "task" : child.kind || null),
+          ghState: !child.isOpen ? "closed" : (child.readyForHuman ? "blocked" : (child.inProgress ? "in-progress" : "open")),
+          readyForHuman: Boolean(child.readyForHuman),
+          state: !child.isOpen ? "done" : (child.inProgress ? "running" : (child.readyForHuman ? "waiting_human" : null)),
+          stage: null,
+          agent: null,
+          blockedBy: [],
+          updatedAt: null,
+        });
+      });
+    }
     var p2 = pipelineForRun(state, run);
     if (p2 && p2.counts) {
       var total = Number(p2.counts.implTotal) || 0;
@@ -3595,18 +3803,24 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     }
     return null;
   }
-  function seniorAgent(state) {
+  function seniorAgent(state, paneId) {
     var candidates = seniorAgents(state);
-    for (var i = 0; i < candidates.length; i += 1) {
-      if (candidates[i].status === "working") return candidates[i];
+    if (paneId) {
+      for (var i = 0; i < candidates.length; i += 1) {
+        if (candidates[i].paneId === paneId) return candidates[i];
+      }
+      return null;
+    }
+    for (var j = 0; j < candidates.length; j += 1) {
+      if (candidates[j].status === "working") return candidates[j];
     }
     return candidates[0] || null;
   }
-  function seniorStatus(state) {
+  function seniorStatus(state, sAgent) {
     var runs = visibleRuns(state.runs);
     var gate = runs.some(function (r) { return r.state === "waiting_human"; });
     if (gate) return "waiting_human";
-    var sAgent = seniorAgent(state);
+    if (!sAgent) sAgent = seniorAgent(state);
     if (sAgent) {
       if (sAgent.status === "working") return "running";
       if (runs.some(function (r) { return r.state === "running" || r.state === "waiting_agent" || r.state === "retrying"; })) return "running";
@@ -3617,9 +3831,60 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     if (runs.length && runs.every(function (r) { return r.state === "done"; })) return "done";
     return runs.length ? "running" : "idle";
   }
+  function normalizeCwd(value) {
+    return String(value || "").replace(/\\\\/g, "/").replace(/\\/+$/, "").toLowerCase();
+  }
+  function seniorUniverses(state) {
+    var seniors = seniorAgents(state);
+    var entries = rootRuns(state);
+    var universes = seniors.map(function (senior) {
+      return { senior: senior, entries: [] };
+    });
+    if (!universes.length) universes.push({ senior: null, entries: [] });
+    function entrySenior(entry) {
+      if (!seniors.length) return null;
+      var orch = entry.orchestrator || (entry.run && entry.run.orchestrator) || null;
+      var wsId = orch && orch.workspaceId;
+      var cwd = normalizeCwd(orch && orch.cwd);
+      function longest(list) {
+        var sorted = list.slice().sort(function (a, b) {
+          return normalizeCwd(b.cwd).length - normalizeCwd(a.cwd).length;
+        });
+        return sorted[0];
+      }
+      function cwdMatches(list) {
+        return list.filter(function (senior) {
+          var sc = normalizeCwd(senior.cwd);
+          return Boolean(sc && cwd && (cwd === sc || cwd.indexOf(sc + "/") === 0));
+        });
+      }
+      if (wsId) {
+        var sameWs = seniors.filter(function (senior) { return senior.workspaceId === wsId; });
+        if (sameWs.length === 1) return sameWs[0];
+        if (sameWs.length > 1) {
+          var wsMatches = cwdMatches(sameWs);
+          return wsMatches.length ? longest(wsMatches) : sameWs[0];
+        }
+      }
+      var allMatches = cwdMatches(seniors);
+      if (allMatches.length) return longest(allMatches);
+      return seniors[0];
+    }
+    entries.forEach(function (entry) {
+      var target = entrySenior(entry);
+      for (var i = 0; i < universes.length; i += 1) {
+        if (universes[i].senior === target) {
+          universes[i].entries.push(entry);
+          return;
+        }
+      }
+      universes[0].entries.push(entry);
+    });
+    return universes;
+  }
   function selectionKey(sel) {
     if (!sel) return "";
-    if (sel.kind === "senior") return "senior";
+    if (sel.kind === "senior") return "senior:" + (sel.paneId || "");
     if (sel.kind === "spec") return "spec:" + sel.key;
     if (sel.kind === "issue") return "issue:" + sel.issueNumber;
     if (sel.kind === "pane") return "pane:" + sel.paneId;
@@ -3630,13 +3895,13 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     renderInspector(lastState);
     drawOrbital(lastState);
   }
-  function selectSenior() { select({ kind: "senior" }); }
+  function selectSenior(paneId) { select({ kind: "senior", paneId: paneId || null }); }
   function selectSpec(key) { select({ kind: "spec", key: key }); }
   function selectIssue(number, specKey) { select({ kind: "issue", issueNumber: number, specKey: specKey }); }
   function selectPane(paneId) { select({ kind: "pane", paneId: paneId }); }
   function findSpecEntry(state, key) {
     if (!state) return null;
-    var roots = rootRuns(state);
+    var roots = allSpecEntries(state);
     for (var i = 0; i < roots.length; i += 1) {
       if (roots[i].key === key) return roots[i];
     }
@@ -3653,7 +3918,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   }
   function findTaskInState(state, issueNumber) {
     if (!state || issueNumber == null) return null;
-    var work = rootRuns(state).concat(loopRuns(state));
+    var work = allSpecEntries(state).concat(loopRuns(state));
     for (var i = 0; i < work.length; i += 1) {
       var tasks = taskListForRun(state, work[i].run, work[i].pipeline);
       for (var j = 0; j < tasks.length; j += 1) {
@@ -3701,7 +3966,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
         html = renderPaneInspector(state, agent);
       }
     } else {
-      html = renderSeniorInspector(state);
+      html = renderSeniorInspector(state, sel);
     }
     el.innerHTML = html;
   }
@@ -3714,46 +3979,71 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     return '<div class="insp-candidate" data-pane="' + esc(agent.paneId || "") + '">' +
       '<span class="badge ' + (active ? 'b-spec-feat' : 'b-neutral') + '">' + (active ? 'active Senior' : 'potential Senior') + '</span>' +
       '<span class="agent">' + agentPaneHtml(agent) + '</span>' +
+      (agent.workspaceLabel ? '<span class="agent muted">' + esc(agent.workspaceLabel) + '</span>' : '') +
       (agent.harness ? '<span class="agent muted">' + esc(agent.harness) + '</span>' : '') +
       '<span class="agent">' + modelHtml + '</span>' +
       agentStateBadge(agent) +
       '</div>' + pauseNotice(agent);
   }
-  function renderSeniorInspector(state) {
-    var sAgent = seniorAgent(state);
-    var status = seniorStatus(state);
-    var roots = rootRuns(state);
-    var gate = visibleRuns(state.runs).filter(function (r) { return r.state === "waiting_human"; }).length;
-    var candidates = softwareFactoryAgents(state);
-    var multiSenior = seniorAgents(state).length > 1;
-    var runningNote = sAgent
-      ? (sAgent.status === "working"
-        ? "Senior is running in the software-factory space."
-        : "Senior is present in the software-factory space but is not running.")
-      : "No Senior is running in the software-factory space. Start /factory in one of the candidate agents below.";
-    var candidateHtml = candidates.length
-      ? candidates.map(seniorCandidateHtml).join("")
-      : '<div class="insp-hint">No agents in the software-factory space.</div>';
-    var lines =
-      '<div class="small muted" style="margin-top:8px">' + esc(runningNote) + '</div>' +
-      (sAgent ? '<div class="insp-label">Senior agent</div>' + agentLineHtml(sAgent) : '') +
-      (multiSenior ? '<div class="small warn" style="margin-top:6px">Factory cannot have more than one Senior in the software-factory space.</div>' : '') +
-      '<dl class="insp-kv">' +
-      '<dt>Role</dt><dd>Senior · <span class="mono">software-factory</span> space</dd>' +
-      '<dt>Status</dt><dd>' + esc(status) + '</dd>' +
-      '<dt>Model</dt><dd>' + (sAgent && sAgent.model ? esc(sAgent.model) : '<span class="muted">-</span>') + '</dd>' +
-      '<dt>Specs</dt><dd>' + roots.length + ' orchestrator space(s)</dd>' +
-      '<dt>Gates</dt><dd>' + gate + ' waiting for human</dd>' +
-      '</dl>' +
-      '<div class="insp-label" style="margin-top:10px">Agents in software-factory space</div>' +
-      '<div class="small muted">Agents that can potentially act as Senior:</div>' +
-      '<div class="insp-candidates">' + candidateHtml + '</div>' +
-      '<p class="small muted" style="margin:6px 0 0">Senior analyzes the project, agrees the spec graph and the harness/model pool with you, then opens a Herdr space per spec and hands each spec to its own Orchestrator.</p>';
-    return '<div class="insp-card insp-senior"><div class="insp-head"><span class="insp-id">SENIOR · software-factory</span>' +
+  function seniorCardHtml(state, senior, universe, gate) {
+    var status = seniorStatus(state, senior);
+    var roots = universe ? universe.entries : [];
+    var workspace = senior.workspaceLabel || senior.workspaceId || "Herdr";
+    var runningNote = senior.status === "working"
+      ? "Senior is running in " + workspace + "."
+      : "Senior is present in " + workspace + " but is not running.";
+    return '<div class="insp-card insp-senior" data-senior-pane="' + esc(senior.paneId || "") + '">' +
+      '<div class="insp-head"><span class="insp-id">SENIOR · ' + esc(senior.paneId || "pane") + '</span>' +
       '<span class="insp-status">' + esc(status) + '</span></div>' +
       '<div class="insp-title">Black hole - /factory Senior mode</div>' +
-      '<div style="margin-top:8px">' + lines + '</div></div>' +
-      '<div class="small muted">Select a planet (spec), a moon (ticket), a sun (Orchestrator) or the black hole to inspect it here.</div>';
+      '<div class="small muted" style="margin-top:8px">' + esc(runningNote) + '</div>' +
+      '<div class="insp-label">Senior agent</div>' + agentLineHtml(senior) +
+      '<dl class="insp-kv">' +
+      '<dt>Role</dt><dd>Senior · <span class="mono">' + esc(workspace) + '</span> space</dd>' +
+      '<dt>Status</dt><dd>' + esc(status) + '</dd>' +
+      '<dt>Model</dt><dd>' + (senior.model ? esc(senior.model) : '<span class="muted">-</span>') + '</dd>' +
+      '<dt>Specs</dt><dd>' + roots.length + ' in its universe</dd>' +
+      '<dt>Gates</dt><dd>' + gate + ' waiting for human</dd>' +
+      '</dl>' +
+      '</div>';
+  }
+  function renderSeniorInspector(state, sel) {
+    var seniors = seniorAgents(state);
+    var universes = seniorUniverses(state);
+    var selectedPane = sel && sel.kind === "senior" ? sel.paneId : null;
+    var shown = selectedPane ? seniors.filter(function (s) { return s.paneId === selectedPane; }) : seniors;
+    if (selectedPane && !shown.length) shown = [];
+    var gate = visibleRuns(state.runs).filter(function (r) { return r.state === "waiting_human"; }).length;
+    var candidates = candidateSeniorAgents(state);
+    var cards = "";
+    if (shown.length) {
+      cards = shown.map(function (senior) {
+        var universe = null;
+        for (var i = 0; i < universes.length; i += 1) {
+          if (universes[i].senior && universes[i].senior.paneId === senior.paneId) { universe = universes[i]; break; }
+        }
+        return seniorCardHtml(state, senior, universe, gate);
+      }).join("");
+    } else if (!seniors.length) {
+      var roots = rootRuns(state).length;
+      cards = '<div class="insp-card insp-senior"><div class="insp-head"><span class="insp-id">SENIOR</span>' +
+        '<span class="insp-status">idle</span></div>' +
+        '<div class="insp-title">Black hole - /factory Senior mode</div>' +
+        '<div class="small muted" style="margin-top:8px">No Senior is running. Write /factory in any pane of any Herdr space to turn that pane into a Senior.</div>' +
+        '<dl class="insp-kv"><dt>Role</dt><dd>Senior · any Herdr pane</dd><dt>Specs</dt><dd>' + roots + ' in its universe</dd></dl></div>';
+    }
+    var candidateHtml = candidates.length
+      ? candidates.map(seniorCandidateHtml).join("")
+      : '<div class="insp-hint">No agents in any Herdr space.</div>';
+    var header = seniors.length
+      ? '<div class="small muted" style="margin-bottom:8px">' + seniors.length + ' active Senior(s) across Herdr spaces — one black hole per Senior tab.</div>'
+      : '';
+    return cards + header +
+      '<div class="insp-label" style="margin-top:10px">Agents in any Herdr space</div>' +
+      '<div class="small muted">Agents that can potentially act as Senior:</div>' +
+      '<div class="insp-candidates">' + candidateHtml + '</div>' +
+      '<p class="small muted" style="margin:6px 0 0">Senior analyzes the project, agrees the spec graph and the harness/model pool with you, then opens a Herdr space per spec and hands each spec to its own Orchestrator. Each concurrent Senior owns its own universe and isolated worktree.</p>' +
+      '<div class="small muted">Select a planet (spec), a moon (ticket), a sun (Orchestrator) or a black hole to inspect it here.</div>';
   }
   function renderSpecInspector(state, entry, sel) {
     var run = entry.run;
@@ -3793,7 +4083,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
         return '<div class="stage-cell ' + cls + '" data-stage="' + esc(id) + '" data-status="' + esc(stStatus) + '"><span>' + esc(PIPELINE_SHORT[id] || id) + '</span><span class="stage-ic">' + ic + '</span></div>';
       }).join("");
     }
-    var orch = findAgentForRun(state, run);
+    var orch = findAgentForRun(state, run) || (entry.orchestrator ? (findAgentByPane(state, entry.orchestrator.paneId) || entry.orchestrator) : null);
     var tasks = taskListForRun(state, run, p);
     var tasksHtml = tasks.length
       ? tasks.map(function (t) {
@@ -3817,7 +4107,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       '<div class="insp-head"><span class="insp-id">' + esc(headId) + '</span><span class="row">' +
       (specOpKey ? opBadge(specOpKey, specOpUrl) : '') +
       '<span class="insp-status">' + esc(statusText) + '</span></span></div>' +
-      '<div class="insp-title">' + esc(title) + '</div>' +
+      '<div class="insp-title">' + issueLink(specNum, title, specUrlOf(entry)) + '</div>' +
       '<div class="insp-meta">' + meta + '</div>' +
       ((run && run.detail) ? '<div class="small" style="margin-top:6px">' + esc(run.detail) + '</div>' : '') +
       '<div class="insp-label" style="margin-top:10px">Conveyor stages</div>' +
@@ -3835,7 +4125,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     var blockedBy = Array.isArray(task.blockedBy) ? task.blockedBy.join(", ") : (task.blockedBy ? String(task.blockedBy) : "");
     var kv =
       '<dl class="insp-kv">' +
-      '<dt>Spec</dt><dd>' + (specEntry.number != null ? "#" + specEntry.number + " " : "") + esc(specEntry.title || "") + '</dd>' +
+      '<dt>Spec</dt><dd>' + (specEntry.number != null ? issueLink(specEntry.number, specEntry.title || "", specUrlOf(specEntry)) : esc(specEntry.title || "")) + '</dd>' +
       '<dt>State</dt><dd>' + (st ? stateBadge(st) : '<span class="muted">-</span>') + (task.readyForHuman ? ' ' + ghStateBadge(task.ghState, true) : (task.ghState ? ' ' + ghStateBadge(task.ghState, false) : '')) + '</dd>' +
       '<dt>Stage</dt><dd>' + (stage ? stageBadge(stage) : '<span class="muted">-</span>') + '</dd>' +
       (task.opKey ? '<dt>OpenProject</dt><dd>' + opBadge(task.opKey, task.opUrl) + '</dd>' : '') +
@@ -3845,7 +4135,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       '</dl>';
     return '<div class="insp-card insp-spec"><div class="insp-head"><span class="insp-id">Ticket ' + esc(num) + '</span>' +
       (st ? stateBadge(st) : '') + '</div>' +
-      '<div class="insp-title">' + esc(issueLink(task.issueNumber, title, task.url)) + '</div>' +
+      '<div class="insp-title">' + issueLink(task.issueNumber, title, task.url) + '</div>' +
       '<div style="margin-top:8px">' + kv + '</div></div>' +
       (agent ? '<div class="insp-card insp-agent"><div class="insp-label">Assigned agent (own tab)</div>' + agentLineHtml(agent) + pauseNotice(agent) + '</div>' : '<div class="insp-hint">No agent attached in live state.</div>') +
       '<button type="button" class="board-filter" data-spec="' + esc(specEntry.key) + '">Back to spec #' + esc(specEntry.number != null ? specEntry.number : "") + '</button>';
@@ -3882,6 +4172,10 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
   var orbitalVisualTime = 0;
   var orbitalLastTs = 0;
   var orbitalState = null;
+  var orbitalZoom = 1;
+  var orbitalFocusX = 0;
+  var orbitalFocusY = 0;
+  var orbitalCam = { scale: 1, tx: 0, ty: 0, fit: 1, sceneCenterX: 0, sceneCenterY: 0 };
   function orbitalRun() {
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(orbitalRun);
   }
@@ -3903,9 +4197,9 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     var now = orbitalLastTs;
     ctx.clearRect(0, 0, W, H);
-    var cx = W * 0.5;
-    var cy = H * 0.5;
-    var bg = ctx.createRadialGradient(cx, cy, Math.min(W, H) * 0.05, cx, cy, Math.max(W, H) * 0.8);
+    var bgX = W * 0.5;
+    var bgY = H * 0.5;
+    var bg = ctx.createRadialGradient(bgX, bgY, Math.min(W, H) * 0.05, bgX, bgY, Math.max(W, H) * 0.8);
     bg.addColorStop(0, "#0F182D");
     bg.addColorStop(0.55, "#070C18");
     bg.addColorStop(1, "#03060D");
@@ -3921,14 +4215,16 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       ctx.fill();
     }
     var st = orbitalState;
-    var roots = st ? rootRuns(st) : [];
     var loops = st ? loopRuns(st) : [];
     var sel = selection || { kind: "senior" };
     var selKey = selectionKey(sel);
     var padX = 14;
     var padY = 16;
-    var centerGap = Math.max(144, Math.min(220, W * 0.22));
-    var boxW = Math.max(220, Math.min(340, (W - padX * 2 - centerGap) * 0.5));
+    var WORLD_BOX_W = 340;
+    var WORLD_PLANET_R = 25;
+    var WORLD_STAR_R = 11.5;
+    var CENTER_HALF_GAP = 132;
+    var BOX_GAP = 18;
     var positions = {};
     var targets = [];
     var boxes = [];
@@ -3938,43 +4234,193 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       if (status === "paused_for_loop") return { border: "rgba(251,146,60,0.78)", bg: "rgba(30,18,12,0.76)", dot: "#FB923C", ring: "#FB923C" };
       return { border: "rgba(56,189,248,0.68)", bg: "rgba(10,22,42,0.76)", dot: "#38BDF8", ring: "#38BDF8" };
     }
-    roots.forEach(function (entry, idx) {
-      var side = idx % 2 === 0 ? "left" : "right";
-      var row = Math.floor(idx / 2);
-      var rowsInCol = side === "left" ? Math.max(1, Math.ceil(roots.length / 2)) : Math.max(1, Math.floor(roots.length / 2));
-      var availH = H - padY * 2;
-      var rowGap = 14;
-      var maxBoxH = Math.min(245, Math.max(150, (availH - rowGap * (rowsInCol - 1)) / rowsInCol));
-      var totalColH = rowsInCol * maxBoxH + Math.max(0, rowsInCol - 1) * rowGap;
-      var startY = (H - totalColH) * 0.5;
-      var x = side === "left" ? padX : W - padX - boxW;
-      var y = startY + row * (maxBoxH + rowGap);
-      var planetR = Math.min(25, Math.max(18, maxBoxH * 0.125));
-      var starR = 11.5;
-      var planetX = side === "left" ? x + boxW * 0.44 : x + boxW * 0.56;
-      var planetY = y + maxBoxH * 0.49;
-      var starX = side === "left" ? x + boxW * 0.8 : x + boxW * 0.2;
-      var starY = y + maxBoxH * 0.62;
-      var box = { x: x, y: y, w: boxW, h: maxBoxH, side: side, entry: entry, planetX: planetX, planetY: planetY, planetR: planetR, starX: starX, starY: starY, starR: starR, index: idx + 1 };
-      boxes.push(box);
-      positions[entry.key] = { x: planetX, y: planetY, r: planetR };
+    var loopsByParent = {};
+    loops.forEach(function (loop) {
+      if (loop.loopParentNumber == null) return;
+      var parentNum = Number(loop.loopParentNumber);
+      if (!loopsByParent[parentNum]) loopsByParent[parentNum] = [];
+      loopsByParent[parentNum].push(loop);
     });
-    loops.forEach(function (entry) {
-      var parentKey = entry.loopParentNumber != null ? "gh:" + entry.loopParentNumber : null;
-      var parentBox = null;
-      boxes.forEach(function (b) { if (b.entry.key === parentKey || b.entry.number === entry.loopParentNumber) parentBox = b; });
-      if (!parentBox) return;
-      var siblings = loops.filter(function (l) { return l.loopParentNumber === (parentBox.entry.number != null ? parentBox.entry.number : entry.loopParentNumber); });
-      var lIdx = siblings.indexOf(entry);
-      if (lIdx < 0) lIdx = 0;
-      var lx = parentBox.side === "left" ? parentBox.planetX + parentBox.w * 0.23 : parentBox.planetX - parentBox.w * 0.23;
-      var ly = parentBox.y + 52 + lIdx * 34;
-      positions[entry.key] = { x: lx, y: ly, r: 12 };
+    var universes = st ? seniorUniverses(st) : [{ senior: null, entries: [] }];
+    var layouts = [];
+    function buildRootItems(entries) {
+      return entries.map(function (entry, idx) {
+        var side = idx % 2 === 0 ? "left" : "right";
+        var taskList = st ? taskListForRun(st, entry.run, entry.pipeline) : [];
+        var parentLoops = entry.number != null ? (loopsByParent[Number(entry.number)] || []) : [];
+        var maxLoopTasks = 0;
+        parentLoops.forEach(function (loop) {
+          var loopTasks = st
+            ? taskListForRun(st, loop.run, loop.pipeline).filter(function (task) { return task && task.ghType !== "loop-spec"; })
+            : [];
+          maxLoopTasks = Math.max(maxLoopTasks, loopTasks.length);
+        });
+        var mainMoonNeed = taskList.length > 0 ? 40 + (taskList.length - 1) * 20 : 0;
+        var loopNeed = parentLoops.length > 0 ? 60 + (parentLoops.length - 1) * 56 : 0;
+        var loopMoonNeed = maxLoopTasks > 0 ? 34 + (maxLoopTasks - 1) * 12 : 0;
+        var contentH = Math.max(150, mainMoonNeed, loopNeed, loopMoonNeed);
+        return { entry: entry, idx: idx, side: side, tasks: taskList, loops: parentLoops, contentH: contentH, boxH: 30 + contentH + 50 };
+      });
+    }
+    function layoutUniverse(uni, uIdx) {
+      var rootItems = buildRootItems(uni.entries || []);
+      var uBoxes = [];
+      function layoutColumn(items, side) {
+        var totalH = 0;
+        items.forEach(function (item, i) { totalH += item.boxH + (i ? BOX_GAP : 0); });
+        var y = -totalH * 0.5;
+        items.forEach(function (item) {
+          var x = side === "left" ? -CENTER_HALF_GAP - WORLD_BOX_W : CENTER_HALF_GAP;
+          var planetY = y + 30 + item.contentH * 0.5;
+          var box = {
+            x: x,
+            y: y,
+            w: WORLD_BOX_W,
+            h: item.boxH,
+            side: side,
+            entry: item.entry,
+            universe: uni,
+            universeX: 0,
+            universeY: 0,
+            planetX: side === "left" ? x + 162 : x + WORLD_BOX_W - 162,
+            planetY: planetY,
+            planetR: WORLD_PLANET_R,
+            starX: side === "left" ? x + 292 : x + WORLD_BOX_W - 292,
+            starY: planetY + Math.min(44, item.contentH * 0.16),
+            starR: WORLD_STAR_R,
+            contentTop: y + 30,
+            contentBottom: y + 30 + item.contentH,
+            tasks: item.tasks,
+            loops: item.loops,
+            index: item.idx + 1,
+          };
+          uBoxes.push(box);
+          y += item.boxH + BOX_GAP;
+        });
+      }
+      layoutColumn(rootItems.filter(function (item) { return item.side === "left"; }), "left");
+      layoutColumn(rootItems.filter(function (item) { return item.side === "right"; }), "right");
+      uBoxes.forEach(function (box) {
+        var parentLoops = box.loops || [];
+        var siblingCount = parentLoops.length;
+        if (!siblingCount) return;
+        var topY = box.contentTop;
+        var bottomY = box.contentBottom;
+        var centerY = (topY + bottomY) * 0.5;
+        var gapY = siblingCount > 1 ? Math.min(64, (box.contentBottom - box.contentTop - 44) / (siblingCount - 1)) : 0;
+        var startY = centerY - (gapY * (siblingCount - 1)) * 0.5;
+        var awayDir = box.starX > box.planetX ? -1 : 1;
+        var lx = box.planetX + awayDir * 104;
+        parentLoops.forEach(function (loop, lIdx) {
+          positions[loop.key] = { x: lx, y: startY + gapY * lIdx, r: 12, gapY: gapY || 56, moonDir: awayDir };
+        });
+      });
+      var localBounds = { minX: -92, maxX: 92, minY: -92, maxY: 76 };
+      uBoxes.forEach(function (box) {
+        localBounds.minX = Math.min(localBounds.minX, box.x);
+        localBounds.maxX = Math.max(localBounds.maxX, box.x + box.w);
+        localBounds.minY = Math.min(localBounds.minY, box.y);
+        localBounds.maxY = Math.max(localBounds.maxY, box.y + box.h);
+      });
+      return { universe: uni, index: uIdx, boxes: uBoxes, bounds: localBounds, dx: 0, dy: 0, cx: 0, cy: 0 };
+    }
+    universes.forEach(function (uni, uIdx) { layouts.push(layoutUniverse(uni, uIdx)); });
+    if (layouts.length > 1) {
+      var gridCols = Math.ceil(Math.sqrt(layouts.length));
+      var gridRows = Math.ceil(layouts.length / gridCols);
+      var maxW = 0;
+      var maxH = 0;
+      layouts.forEach(function (layout) {
+        maxW = Math.max(maxW, layout.bounds.maxX - layout.bounds.minX);
+        maxH = Math.max(maxH, layout.bounds.maxY - layout.bounds.minY);
+      });
+      var cellW = maxW + 120;
+      var cellH = maxH + 120;
+      layouts.forEach(function (layout, i) {
+        var col = i % gridCols;
+        var row = Math.floor(i / gridCols);
+        var cellX = (col - (gridCols - 1) * 0.5) * cellW;
+        var cellY = (row - (gridRows - 1) * 0.5) * cellH;
+        var localCx = (layout.bounds.minX + layout.bounds.maxX) * 0.5;
+        var localCy = (layout.bounds.minY + layout.bounds.maxY) * 0.5;
+        layout.dx = cellX - localCx;
+        layout.dy = cellY - localCy;
+        layout.cx = layout.dx;
+        layout.cy = layout.dy;
+      });
+    }
+    layouts.forEach(function (layout) {
+      layout.boxes.forEach(function (box) {
+        box.x += layout.dx;
+        box.y += layout.dy;
+        box.planetX += layout.dx;
+        box.planetY += layout.dy;
+        box.starX += layout.dx;
+        box.starY += layout.dy;
+        box.contentTop += layout.dy;
+        box.contentBottom += layout.dy;
+        box.universeX = layout.cx;
+        box.universeY = layout.cy;
+        boxes.push(box);
+        positions[box.entry.key] = { x: box.planetX, y: box.planetY, r: box.planetR };
+        (box.loops || []).forEach(function (loop) {
+          var lp = positions[loop.key];
+          if (lp) {
+            lp.x += layout.dx;
+            lp.y += layout.dy;
+          }
+        });
+      });
     });
+    var bounds = { minX: -92, maxX: 92, minY: -92, maxY: 76 };
     boxes.forEach(function (box) {
+      bounds.minX = Math.min(bounds.minX, box.x);
+      bounds.maxX = Math.max(bounds.maxX, box.x + box.w);
+      bounds.minY = Math.min(bounds.minY, box.y);
+      bounds.maxY = Math.max(bounds.maxY, box.y + box.h);
+    });
+    layouts.forEach(function (layout) {
+      if (!layout.universe.senior) return;
+      bounds.minX = Math.min(bounds.minX, layout.cx - 92);
+      bounds.maxX = Math.max(bounds.maxX, layout.cx + 92);
+      bounds.minY = Math.min(bounds.minY, layout.cy - 92);
+      bounds.maxY = Math.max(bounds.maxY, layout.cy + 76);
+    });
+    var sceneW = Math.max(1, bounds.maxX - bounds.minX);
+    var sceneH = Math.max(1, bounds.maxY - bounds.minY);
+    var sceneCenterX = (bounds.minX + bounds.maxX) * 0.5;
+    var sceneCenterY = (bounds.minY + bounds.maxY) * 0.5;
+    var fitScale = Math.min(1, (W - padX * 2) / sceneW, (H - padY * 2) / sceneH);
+    if (!isFinite(fitScale) || fitScale <= 0) fitScale = 1;
+    if (!isFinite(orbitalZoom) || orbitalZoom < 1) orbitalZoom = 1;
+    if (orbitalZoom <= 1.0001) {
+      orbitalZoom = 1;
+      orbitalFocusX = sceneCenterX;
+      orbitalFocusY = sceneCenterY;
+    } else if (!isFinite(orbitalFocusX) || !isFinite(orbitalFocusY)) {
+      orbitalFocusX = sceneCenterX;
+      orbitalFocusY = sceneCenterY;
+    }
+    var camScale = fitScale * orbitalZoom;
+    var camTx = W * 0.5 - orbitalFocusX * camScale;
+    var camTy = H * 0.5 - orbitalFocusY * camScale;
+    orbitalCam = {
+      scale: camScale,
+      tx: camTx,
+      ty: camTy,
+      fit: fitScale,
+      sceneCenterX: sceneCenterX,
+      sceneCenterY: sceneCenterY,
+    };
+    ctx.save();
+    ctx.translate(camTx, camTy);
+    ctx.scale(camScale, camScale);
+    boxes.forEach(function (box) {
+      var ux = box.universeX || 0;
+      var uy = box.universeY || 0;
       ctx.save();
       ctx.beginPath();
-      ctx.moveTo(cx, cy);
+      ctx.moveTo(ux, uy);
       ctx.lineTo(box.starX, box.starY);
       ctx.strokeStyle = box.entry.status === "done" ? "rgba(52,211,153,0.35)" : (box.entry.status === "waiting_human" || box.entry.status === "failed" ? "rgba(244,63,94,0.55)" : "rgba(251,191,36,0.38)");
       ctx.lineWidth = 1.4;
@@ -3982,7 +4428,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       if (box.entry.status === "running") {
         var t = ((now * 0.0005 + box.index * 0.27) % 1);
         ctx.beginPath();
-        ctx.arc(cx + (box.starX - cx) * t, cy + (box.starY - cy) * t, 2.6, 0, Math.PI * 2);
+        ctx.arc(ux + (box.starX - ux) * t, uy + (box.starY - uy) * t, 2.6, 0, Math.PI * 2);
         ctx.fillStyle = "#FDE68A";
         ctx.fill();
       }
@@ -4008,9 +4454,10 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       if (rightMeta) outlinedText(ctx, rightMeta, box.x + box.w - 12, box.y + 16, "#94A3B8", "500 10px monospace", "right");
       if (st) {
         var tasks = taskListForRun(st, entry.run, entry.pipeline);
-        var outerX = box.side === "left" ? box.x + 20 : box.x + box.w - 20;
-        var mTop = box.y + 42;
-        var mBot = box.y + box.h - 32;
+        var moonDir = box.starX > box.planetX ? -1 : 1;
+        var outerX = box.planetX + moonDir * 52;
+        var mTop = box.contentTop + 14;
+        var mBot = box.contentBottom - 14;
         tasks.forEach(function (task, mIdx) {
           var frac = tasks.length === 1 ? 0.5 : mIdx / Math.max(1, tasks.length - 1);
           var mx = outerX;
@@ -4057,7 +4504,7 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       }
       ctx.restore();
       loops.forEach(function (loop) {
-        if (!(loop.loopParentNumber != null && (loop.loopParentNumber === entry.number || loop.key === entry.key))) return;
+        if (!(loop.loopParentNumber != null && (Number(loop.loopParentNumber) === Number(entry.number) || loop.key === entry.key))) return;
         var lp = positions[loop.key];
         if (!lp) return;
         var ctrlX = (box.planetX + lp.x) * 0.5;
@@ -4087,6 +4534,46 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
         ctx.fill();
         outlinedText(ctx, loop.status === "done" ? "ok" : "loop", lp.x, lp.y, "#FFFFFF", "700 8.5px monospace");
         targets.push({ selection: { kind: "spec", key: loop.key }, x: lp.x, y: lp.y, r: lp.r + 6, priority: 6 });
+        if (st) {
+          var loopTasks = taskListForRun(st, loop.run, loop.pipeline).filter(function (task) {
+            return task && task.ghType !== "loop-spec";
+          });
+          if (loopTasks.length) {
+            var moonDir = lp.moonDir || (box.side === "left" ? -1 : 1);
+            var moonX = lp.x + moonDir * 25;
+            var maxHalfSpan = Math.min(18, Math.max(6, ((lp.gapY || 32) - 10) / 2));
+            var moonSpan = loopTasks.length > 1 ? Math.min(maxHalfSpan * 2, (loopTasks.length - 1) * 9) : 0;
+            var moonTop = lp.y - moonSpan * 0.5;
+            loopTasks.forEach(function (task, mi) {
+              var frac = loopTasks.length === 1 ? 0.5 : mi / Math.max(1, loopTasks.length - 1);
+              var my = moonTop + frac * moonSpan;
+              var mClosed = task.state === "done" || task.state === "closed" || task.ghState === "closed";
+              var mFinding = /review|security/.test(String(task.ghType || "") + " " + String(task.title || ""));
+              ctx.beginPath();
+              ctx.moveTo(lp.x, lp.y);
+              ctx.lineTo(moonX, my);
+              ctx.strokeStyle = mClosed ? "rgba(52,211,153,0.42)" : (mFinding ? "rgba(244,63,94,0.5)" : (task.state === "running" ? "rgba(56,189,248,0.6)" : "rgba(148,163,184,0.26)"));
+              ctx.lineWidth = 0.9;
+              ctx.stroke();
+              var mr = mFinding ? 3.9 : 3.3;
+              var mKey = task.issueNumber != null ? "issue:" + task.issueNumber : "";
+              if (task.issueNumber != null && (selKey === mKey || orbitalHoverKey === mKey)) {
+                ctx.beginPath();
+                ctx.arc(moonX, my, mr + 3, 0, Math.PI * 2);
+                ctx.strokeStyle = "#FFFFFF";
+                ctx.lineWidth = 1.1;
+                ctx.stroke();
+              }
+              ctx.beginPath();
+              ctx.arc(moonX, my, mr, 0, Math.PI * 2);
+              ctx.fillStyle = mClosed ? "#34D399" : (mFinding ? "#FB7185" : (task.state === "running" ? "#38BDF8" : "#64748B"));
+              ctx.fill();
+              if (task.issueNumber != null) {
+                targets.push({ selection: { kind: "issue", issueNumber: task.issueNumber, specKey: loop.key }, x: moonX, y: my, r: 9, priority: 7 });
+              }
+            });
+          }
+        }
       });
       var totalProg = entry.status === "done" ? 1 : Math.max(0, Math.min(1, entry.progress || 0));
       var outerR = box.planetR + 7.5;
@@ -4118,7 +4605,9 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       ctx.fillStyle = pGrad;
       ctx.fill();
       outlinedText(ctx, entry.number != null ? "#" + entry.number : ((entry.run && entry.run.opKey) || "#"), box.planetX, box.planetY, "#FFFFFF", "700 11.5px monospace");
-      var orchAgent = st ? findAgentForRun(st, entry.run) : null;
+      var orchAgent = st
+        ? (findAgentForRun(st, entry.run) || (entry.orchestrator ? (findAgentByPane(st, entry.orchestrator.paneId) || entry.orchestrator) : null))
+        : null;
       var sunSel = orchAgent && orchAgent.paneId ? selectionKey({ kind: "pane", paneId: orchAgent.paneId }) : "";
       var pulse = entry.status === "done" ? 1 : 1 + Math.sin(now * 0.003) * 0.08;
       var halo = ctx.createRadialGradient(box.starX, box.starY, box.starR * 0.2, box.starX, box.starY, box.starR * 2.8 * pulse);
@@ -4171,78 +4660,96 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       outlinedText(ctx, (entry.status === "done" ? "Closed" : Math.round(totalProg * 100) + "%") + " \\u00B7 " + stageText, box.x + box.w * 0.5, box.y + box.h - 13, acc.ring, "600 9.5px monospace");
       targets.push({ selection: { kind: "spec", key: entry.key }, x: box.planetX, y: box.planetY, r: outerR + 8, priority: 4 });
     });
-    var horizonR = 30;
-    var sStatus = st ? seniorStatus(st) : "idle";
-    var lens = ctx.createRadialGradient(cx, cy, horizonR * 0.85, cx, cy, horizonR * 3.0);
-    lens.addColorStop(0, sStatus === "waiting_human" ? "rgba(244,63,94,0.44)" : (sStatus === "running" ? "rgba(251,191,36,0.38)" : "rgba(56,189,248,0.24)"));
-    lens.addColorStop(0.5, "rgba(234,88,12,0.12)");
-    lens.addColorStop(1, "rgba(0,0,0,0)");
-    ctx.fillStyle = lens;
-    ctx.beginPath();
-    ctx.arc(cx, cy, horizonR * 3.0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.rotate(-0.22);
-    ctx.beginPath();
-    ctx.ellipse(0, 0, horizonR * 2.15, horizonR * 0.62, 0, Math.PI, Math.PI * 2);
-    var backGrad = ctx.createLinearGradient(-horizonR * 2.1, 0, horizonR * 2.1, 0);
-    backGrad.addColorStop(0, "rgba(234,88,12,0.2)");
-    backGrad.addColorStop(0.35, "#F59E0B");
-    backGrad.addColorStop(0.5, "#FEF3C7");
-    backGrad.addColorStop(0.68, "#F97316");
-    backGrad.addColorStop(1, "rgba(234,88,12,0.2)");
-    ctx.strokeStyle = backGrad;
-    ctx.lineWidth = 7;
-    ctx.stroke();
-    ctx.restore();
-    ctx.beginPath();
-    ctx.arc(cx, cy, horizonR, 0, Math.PI * 2);
-    ctx.fillStyle = "#020408";
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(cx, cy, horizonR + 1.5, 0, Math.PI * 2);
-    ctx.strokeStyle = sStatus === "waiting_human" ? "#FDA4AF" : (sStatus === "running" ? "#FDE68A" : "#7DD3FC");
-    ctx.lineWidth = 2.4;
-    ctx.stroke();
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.rotate(-0.22);
-    ctx.beginPath();
-    ctx.ellipse(0, 0, horizonR * 2.2, horizonR * 0.62, 0, 0.05, Math.PI - 0.05);
-    var frontGrad = ctx.createLinearGradient(-horizonR * 2.2, 0, horizonR * 2.2, 0);
-    frontGrad.addColorStop(0, "rgba(234,88,12,0.15)");
-    frontGrad.addColorStop(0.3, "#FB923C");
-    frontGrad.addColorStop(0.5, "#FEF9C3");
-    frontGrad.addColorStop(0.72, "#F59E0B");
-    frontGrad.addColorStop(1, "rgba(234,88,12,0.15)");
-    ctx.strokeStyle = frontGrad;
-    ctx.lineWidth = 6.5;
-    ctx.stroke();
-    ctx.restore();
-    if (sel.kind === "senior" || orbitalHoverKey === "senior") {
+    function drawBlackHole(senior, bx, by) {
+      var horizonR = 30;
+      var sStatus = st ? seniorStatus(st, senior) : "idle";
+      var sKey = selectionKey({ kind: "senior", paneId: senior ? senior.paneId : "" });
+      var lens = ctx.createRadialGradient(bx, by, horizonR * 0.85, bx, by, horizonR * 3.0);
+      lens.addColorStop(0, sStatus === "waiting_human" ? "rgba(244,63,94,0.44)" : (sStatus === "running" ? "rgba(251,191,36,0.38)" : "rgba(56,189,248,0.24)"));
+      lens.addColorStop(0.5, "rgba(234,88,12,0.12)");
+      lens.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.fillStyle = lens;
       ctx.beginPath();
-      ctx.arc(cx, cy, horizonR + 17, 0, Math.PI * 2);
-      ctx.strokeStyle = "#FFFFFF";
-      ctx.lineWidth = 1.6;
-      ctx.setLineDash([4, 4]);
+      ctx.arc(bx, by, horizonR * 3.0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.save();
+      ctx.translate(bx, by);
+      ctx.rotate(-0.22);
+      ctx.beginPath();
+      ctx.ellipse(0, 0, horizonR * 2.15, horizonR * 0.62, 0, Math.PI, Math.PI * 2);
+      var backGrad = ctx.createLinearGradient(-horizonR * 2.1, 0, horizonR * 2.1, 0);
+      backGrad.addColorStop(0, "rgba(234,88,12,0.2)");
+      backGrad.addColorStop(0.35, "#F59E0B");
+      backGrad.addColorStop(0.5, "#FEF3C7");
+      backGrad.addColorStop(0.68, "#F97316");
+      backGrad.addColorStop(1, "rgba(234,88,12,0.2)");
+      ctx.strokeStyle = backGrad;
+      ctx.lineWidth = 7;
       ctx.stroke();
-      ctx.setLineDash([]);
+      ctx.restore();
+      ctx.beginPath();
+      ctx.arc(bx, by, horizonR, 0, Math.PI * 2);
+      ctx.fillStyle = "#020408";
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(bx, by, horizonR + 1.5, 0, Math.PI * 2);
+      ctx.strokeStyle = sStatus === "waiting_human" ? "#FDA4AF" : (sStatus === "running" ? "#FDE68A" : "#7DD3FC");
+      ctx.lineWidth = 2.4;
+      ctx.stroke();
+      ctx.save();
+      ctx.translate(bx, by);
+      ctx.rotate(-0.22);
+      ctx.beginPath();
+      ctx.ellipse(0, 0, horizonR * 2.2, horizonR * 0.62, 0, 0.05, Math.PI - 0.05);
+      var frontGrad = ctx.createLinearGradient(-horizonR * 2.2, 0, horizonR * 2.2, 0);
+      frontGrad.addColorStop(0, "rgba(234,88,12,0.15)");
+      frontGrad.addColorStop(0.3, "#FB923C");
+      frontGrad.addColorStop(0.5, "#FEF9C3");
+      frontGrad.addColorStop(0.72, "#F59E0B");
+      frontGrad.addColorStop(1, "rgba(234,88,12,0.15)");
+      ctx.strokeStyle = frontGrad;
+      ctx.lineWidth = 6.5;
+      ctx.stroke();
+      ctx.restore();
+      if (selKey === sKey || orbitalHoverKey === sKey) {
+        ctx.beginPath();
+        ctx.arc(bx, by, horizonR + 17, 0, Math.PI * 2);
+        ctx.strokeStyle = "#FFFFFF";
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([4, 4]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      outlinedText(ctx, "SENIOR", bx, by, "#FDE68A", "700 10.5px monospace");
+      var label = !senior
+        ? "No Senior"
+        : (sStatus === "waiting_human" ? "Black hole \\u00B7 gate!" : "Black hole");
+      outlinedText(ctx, label, bx, by + horizonR + 25, sStatus === "waiting_human" ? "#FDA4AF" : "#FDE68A", "600 10.5px sans-serif");
+      targets.push({ selection: { kind: "senior", paneId: senior ? senior.paneId || null : null }, x: bx, y: by, r: horizonR + 18, priority: 2 });
     }
-    outlinedText(ctx, "SENIOR", cx, cy, "#FDE68A", "700 10.5px monospace");
-    outlinedText(ctx, sStatus === "waiting_human" ? "Black hole \\u00B7 gate!" : "Black hole", cx, cy + horizonR + 25, sStatus === "waiting_human" ? "#FDA4AF" : "#FDE68A", "600 10.5px sans-serif");
-    targets.push({ selection: { kind: "senior" }, x: cx, y: cy, r: horizonR + 18, priority: 2 });
-    if (!roots.length) {
-      outlinedText(ctx, "No active specs yet \\u2014 run /factory in the software-factory space and each spec opens its own Herdr space", cx, H - 26, "#94A3B8", "500 11px sans-serif");
-    }
+    layouts.forEach(function (layout) {
+      drawBlackHole(layout.universe.senior, layout.cx, layout.cy);
+    });
     orbitalHits = targets;
+    ctx.restore();
+    if (!boxes.length) {
+      outlinedText(ctx, "No active specs yet \\u2014 run /factory in any Herdr pane and each spec opens its own Herdr space", W * 0.5, H - 26, "#94A3B8", "500 11px sans-serif");
+    }
+    if (orbitalZoom > 1.0001) {
+      outlinedText(ctx, "scroll: zoom \\u00B7 double-click: fit", W - 14, H - 14, "#94A3B8", "500 9.5px monospace", "right");
+    }
   }
   function findOrbitalHit(clientX, clientY) {
     var canvas = document.getElementById("orbital-canvas");
     if (!canvas) return null;
-    var rect = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { left: 0, top: 0 };
-    var x = clientX - rect.left;
-    var y = clientY - rect.top;
+    var rect = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { left: 0, top: 0, width: canvas.clientWidth || 1, height: canvas.clientHeight || 1 };
+    var cssW = canvas.clientWidth || rect.width || 1;
+    var cssH = canvas.clientHeight || rect.height || 1;
+    var sx = (clientX - rect.left) * (rect.width ? cssW / rect.width : 1);
+    var sy = (clientY - rect.top) * (rect.height ? cssH / rect.height : 1);
+    var camScale = orbitalCam && orbitalCam.scale ? orbitalCam.scale : 1;
+    var x = (sx - (orbitalCam ? orbitalCam.tx : 0)) / camScale;
+    var y = (sy - (orbitalCam ? orbitalCam.ty : 0)) / camScale;
     var best = null;
     for (var i = 0; i < orbitalHits.length; i += 1) {
       var t = orbitalHits[i];
@@ -4253,6 +4760,43 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
       }
     }
     return best;
+  }
+  function onCanvasWheel(ev) {
+    if (ev && ev.preventDefault) ev.preventDefault();
+    var canvas = document.getElementById("orbital-canvas");
+    if (!canvas || !orbitalCam || !orbitalCam.scale) return;
+    var rect = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { left: 0, top: 0, width: canvas.clientWidth || 1, height: canvas.clientHeight || 1 };
+    var cssW = canvas.clientWidth || rect.width || 1;
+    var cssH = canvas.clientHeight || rect.height || 1;
+    var sx = (ev.clientX - rect.left) * (rect.width ? cssW / rect.width : 1);
+    var sy = (ev.clientY - rect.top) * (rect.height ? cssH / rect.height : 1);
+    var delta = Number(ev.deltaY || 0);
+    if (!delta) return;
+    var nextZoom = orbitalZoom * Math.exp(-delta * 0.0015);
+    nextZoom = Math.max(1, Math.min(8, nextZoom));
+    if (Math.abs(nextZoom - orbitalZoom) < 0.0001) return;
+    var oldScale = orbitalCam.scale;
+    var worldX = (sx - orbitalCam.tx) / oldScale;
+    var worldY = (sy - orbitalCam.ty) / oldScale;
+    orbitalZoom = nextZoom;
+    if (orbitalZoom <= 1.0001) {
+      orbitalZoom = 1;
+      orbitalFocusX = orbitalCam.sceneCenterX;
+      orbitalFocusY = orbitalCam.sceneCenterY;
+    } else {
+      var newScale = orbitalCam.fit * orbitalZoom;
+      orbitalFocusX = worldX - (sx - cssW * 0.5) / newScale;
+      orbitalFocusY = worldY - (sy - cssH * 0.5) / newScale;
+    }
+    drawOrbital(lastState);
+  }
+  function resetOrbitalZoom() {
+    orbitalZoom = 1;
+    if (orbitalCam) {
+      orbitalFocusX = orbitalCam.sceneCenterX || 0;
+      orbitalFocusY = orbitalCam.sceneCenterY || 0;
+    }
+    drawOrbital(lastState);
   }
   function onCanvasClick(ev) {
     var hit = findOrbitalHit(ev.clientX, ev.clientY);
@@ -4294,6 +4838,8 @@ export function renderDashboardHtml({ refreshIntervalMs = 1500 } = {}) {
     if (!canvas || !canvas.addEventListener) return;
     canvas.addEventListener("click", onCanvasClick);
     canvas.addEventListener("mousemove", onCanvasMove);
+    canvas.addEventListener("wheel", onCanvasWheel, { passive: false });
+    canvas.addEventListener("dblclick", function (ev) { if (ev && ev.preventDefault) ev.preventDefault(); resetOrbitalZoom(); });
     canvas.addEventListener("mouseleave", function () { orbitalHoverKey = ""; if (canvas.style) canvas.style.cursor = "default"; drawOrbital(lastState); });
     if (typeof requestAnimationFrame !== "function") return;
     function tick(ts) {

@@ -78,3 +78,9 @@ For multi-step tasks, state a brief plan before executing.
 - Internal reasoning and temporary files may use any language, but anything that leaves the machine through GitHub or OpenProject must be English.
 
 ---
+
+### This Project
+
+**Read `graphify-out/GRAPH_REPORT.md` first** before doing anything else.
+
+---

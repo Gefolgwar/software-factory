@@ -281,24 +281,41 @@ describe("harness-agnostic skill store & package contract", () => {
     assert.match(factory, /os\.tmpdir\(\)/);
     assert.match(factory, /English/);
     assert.match(factory, /## Spec Orchestrator Mode/);
-    assert.doesNotMatch(factory, /\/senior\b/i);
-    assert.doesNotMatch(herdrSkill, /\/senior\b/i);
-    assert.doesNotMatch(readFileSync(path.join(rootDir, "README.md"), "utf8"), /\/senior\b/i);
-    assert.doesNotMatch(readFileSync(path.join(rootDir, "docs", "INSTALL.md"), "utf8"), /\/senior\b|skills[\\/]senior|skills`?\/senior/i);
+    assert.doesNotMatch(factory, /\/senior(?![-\w])/i);
+    assert.doesNotMatch(herdrSkill, /\/senior(?![-\w])/i);
+    assert.doesNotMatch(readFileSync(path.join(rootDir, "README.md"), "utf8"), /\/senior(?![-\w])/i);
+    assert.doesNotMatch(readFileSync(path.join(rootDir, "docs", "INSTALL.md"), "utf8"), /\/senior(?![-\w])|skills[\\/]senior|skills`?\/senior/i);
     assert.equal(existsSync(path.join(rootDir, "skills", "senior")), false, "Senior is /factory Senior mode, not a separate /senior skill");
     assert.match(grilling, /own Herdr tab/i);
     assert.doesNotMatch(grilling, /neighboring Herdr pane/i);
   });
 
-  it("enforces a single Senior across Herdr spaces with a clear refusal message", () => {
+  it("allows multiple concurrent Seniors from any Herdr pane, each with its own universe and isolated worktree", () => {
     const factory = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
+    const herdrSkill = readFileSync(path.join(rootDir, "skills", "herdr", "SKILL.md"), "utf8");
     const readme = readFileSync(path.join(rootDir, "README.md"), "utf8");
+    const commands = readFileSync(path.join(rootDir, "src", "commands.mjs"), "utf8");
 
-    assert.match(factory, /Single-Senior guard/i);
-    assert.match(factory, /only one active Senior/i);
-    assert.match(factory, /Factory cannot have more than one Senior/);
-    assert.match(factory, /stop immediately/i);
-    assert.match(readme, /Only one Senior may run/i);
+    assert.match(factory, /Multi-Senior & Per-Senior Worktree Isolation/i);
+    assert.match(factory, /multiple Seniors may run at the same time/i);
+    assert.match(factory, /seniorCount > 1/);
+    assert.match(factory, /git worktree add -b senior\/<id> \.worktrees\/senior-<id> <targetBranch>/);
+    assert.match(factory, /never touch another Senior's universe/i);
+    assert.match(factory, /git worktree remove --force \.worktrees\/senior-<id>/);
+    assert.doesNotMatch(factory, /Single-Senior guard/i);
+    assert.doesNotMatch(factory, /Factory cannot have more than one Senior/);
+
+    assert.match(herdrSkill, /multiple Seniors may run concurrently/i);
+    assert.match(herdrSkill, /\.worktrees\/senior-<id>/);
+    assert.match(herdrSkill, /senior\/<id>/);
+    assert.match(herdrSkill, /Never reuse, modify, or close another Senior's universe/i);
+
+    assert.match(readme, /Multiple Seniors may run/);
+    assert.match(readme, /\.worktrees\/senior-<id>/);
+    assert.doesNotMatch(readme, /Only one Senior may run/i);
+
+    assert.match(commands, /multiple Seniors may run concurrently/i);
+    assert.match(commands, /\.worktrees\/senior-<id>/);
   });
 
   it("enforces git worktree isolation for parallel specs, auto merge, worktree removal, and Senior Orchestrator tab cleanup", () => {
@@ -401,6 +418,9 @@ describe("harness-agnostic skill store & package contract", () => {
     assert.match(template, /delegate[\s\S]{0,80}Herdr agents/i);
     assert.match(template, /only[^\n]*starts with `?\/factory`?[^\n]*`?Software Factory:`?/i);
     assert.match(template, /every other message[^\n]*delegated worker tasks[^\n]*ignore/i);
+    assert.match(template, /`\/factory`[^\n]*primary[^\n]*launch command|`\/factory` is the primary/i);
+    assert.match(template, /`\/factory`[^\n]*MUST become[^\n]*Senior coordinator[^\n]*factory\.json/i);
+    assert.match(template, /`factory\.json`[\s\S]{0,200}OpenProject[\s\S]{0,120}git[\s\S]{0,120}checks[\s\S]{0,120}Herdr/i);
   });
 
   it("documents repository-based installation without harness junctions, overlays, or setup scripts", () => {
@@ -456,6 +476,22 @@ describe("harness-agnostic skill store & package contract", () => {
     assert.match(herdrSkill, /event-driven/i);
     assert.match(herdrSkill, /without `--timeout` and without `--until idle`/i);
     assert.match(herdrSkill, /run_in_background:\s*true/);
+  });
+
+  it("requires visible pane communication narration with situation, action, and quoted text", () => {
+    const factorySkill = readFileSync(path.join(rootDir, "skills", "factory", "SKILL.md"), "utf8");
+    const herdrSkill = readFileSync(path.join(rootDir, "skills", "herdr", "SKILL.md"), "utf8");
+
+    assert.match(factorySkill, /Transparent Inter-Pane Communication/i);
+    assert.match(factorySkill, /describe the situation/i);
+    assert.match(factorySkill, /state your action/i);
+    assert.match(factorySkill, /quotation marks/i);
+    assert.match(factorySkill, /verbatim prompt/i);
+    assert.match(factorySkill, /same format for both outgoing and incoming/i);
+    assert.match(herdrSkill, /Narrate Pane Messages With Quotes/i);
+    assert.match(herdrSkill, /quotation marks/i);
+    assert.match(herdrSkill, /exact text you send/i);
+    assert.match(herdrSkill, /situation → action → quoted-text/i);
   });
 
   it("supports standard and max ticket granularity modes in /to-tickets and at spec approval in /factory", () => {

@@ -1272,7 +1272,7 @@ describe("live state aggregation", () => {
     }
   });
 
-  it("returns live agents and projects before /factory while only activating for the software-factory Senior", async () => {
+  it("returns live agents and projects before /factory while activating for /factory in any Herdr space", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "sf-live-idle-"));
     const homeDir = mkdtempSync(path.join(tmpdir(), "sf-live-idle-home-"));
     const mainRepo = path.join(homeDir, "software-factory");
@@ -1313,11 +1313,9 @@ describe("live state aggregation", () => {
         type: "user",
         message: { content: "<command-name>/factory</command-name>" },
       });
-      writeFileSync(path.join(mainProjectDir, "sess-senior.jsonl"), `${factoryLine}\n`);
-      writeFileSync(path.join(visProjectDir, "sess-vis.jsonl"), `${factoryLine}\n`);
-
-      // The main Senior session has not run /factory yet; the visualisation workspace has.
+      // Neither pane has run /factory yet.
       writeFileSync(path.join(mainProjectDir, "sess-senior.jsonl"), "");
+      writeFileSync(path.join(visProjectDir, "sess-vis.jsonl"), "");
 
       const makeExec = () => async (cmd, args) => {
         if (cmd !== "herdr") throw new Error(`Unexpected command: ${cmd}`);
@@ -1396,7 +1394,7 @@ describe("live state aggregation", () => {
       assert.equal(idleSenior.factorySkillUsed, false);
       const visualisation = idle.agents.find((a) => a.paneId === "w0:p1");
       assert.equal(visualisation.workspaceLabel, "software-factory-visualisation");
-      assert.equal(visualisation.factorySkillUsed, true);
+      assert.equal(visualisation.factorySkillUsed, false);
 
       writeFileSync(path.join(mainProjectDir, "sess-senior.jsonl"), `${factoryLine}\n`);
       const active = await build();
@@ -1405,6 +1403,14 @@ describe("live state aggregation", () => {
       assert.equal(active.runs.length, 1);
       assert.equal(active.projects.length, 1);
       assert.equal(active.agents.find((a) => a.paneId === "wX:p7").factorySkillUsed, true);
+
+      // /factory in any pane of any Herdr space also makes that pane a Senior.
+      writeFileSync(path.join(mainProjectDir, "sess-senior.jsonl"), "");
+      writeFileSync(path.join(visProjectDir, "sess-vis.jsonl"), `${factoryLine}\n`);
+      const otherSpaceSenior = await build();
+      assert.equal(otherSpaceSenior.active, true);
+      assert.equal(otherSpaceSenior.agents.find((a) => a.paneId === "w0:p1").factorySkillUsed, true);
+      assert.deepEqual(otherSpaceSenior.warnings, []);
     } finally {
       rmSync(dir, { recursive: true, force: true });
       rmSync(homeDir, { recursive: true, force: true });
@@ -2207,7 +2213,11 @@ describe("live state aggregation", () => {
 
       sandbox.selectIssue(501, "gh:500");
       sandbox.render(state);
-      assert.match(getEl("inspector").innerHTML, /OP#71/);
+      const ticketHtml = getEl("inspector").innerHTML;
+      assert.match(ticketHtml, /OP#71/);
+      assert.match(ticketHtml, /<a class="wp-link" href="https:\/\/github\.com\/Gefolgwar\/ExamDE\/issues\/501" target="_blank" rel="noreferrer">#501 Build open-only table<\/a>/);
+      assert.match(ticketHtml, /<dt>Spec<\/dt><dd><a class="wp-link" href="https:\/\/github\.com\/Gefolgwar\/ExamDE\/issues\/500" target="_blank" rel="noreferrer">#500 Feat: New tracker view<\/a><\/dd>/);
+      assert.doesNotMatch(ticketHtml, /&lt;a /);
 
       const boardsHtml = getEl("boards").innerHTML;
       assert.match(boardsHtml, /#502 Finished slice under open spec/);
@@ -2668,7 +2678,7 @@ describe("live state aggregation", () => {
     }
   });
 
-  it("renders all panels continuously and always lists potential Seniors in the software-factory space with models and status", () => {
+  it("renders all panels continuously and always lists potential Seniors in any Herdr space with models and status", () => {
     const html = renderDashboardHtml();
     assert.doesNotMatch(html, /id="empty-state"/);
     assert.match(html, /id="live-content">/);
@@ -2750,8 +2760,10 @@ describe("live state aggregation", () => {
     assert.match(getEl("projects").innerHTML, /No open tasks/);
     const inspector = getEl("inspector").innerHTML;
     assert.match(inspector, /SENIOR/);
-    assert.match(inspector, /Agents in software-factory space/);
-    assert.match(inspector, /Senior is running in the software-factory space/);
+    assert.match(inspector, /Agents in any Herdr space/);
+    assert.match(inspector, /Senior is running in software-factory\./);
+    assert.match(inspector, /Senior is running in software-factory-visualisation\./);
+    assert.match(inspector, /2 active Senior\(s\)/);
     assert.match(inspector, /wX:p7/);
     assert.match(inspector, /deepseek-v4\.1-flash/);
     assert.match(inspector, /active Senior/);
@@ -2760,8 +2772,19 @@ describe("live state aggregation", () => {
     assert.match(inspector, /potential Senior/);
     assert.match(inspector, />running</);
     assert.match(inspector, />idle</);
-    assert.doesNotMatch(inspector, /w0:p1/);
-    assert.doesNotMatch(inspector, /gemini-4-hydrogen/);
+    assert.match(inspector, /w0:p1/);
+    assert.match(inspector, /gemini-4-hydrogen/);
+
+    // Each active Senior owns its own universe (one black hole per Senior tab).
+    const universes = sandbox.seniorUniverses(state);
+    assert.equal(universes.length, 2);
+    assert.deepEqual(universes.map((u) => u.senior.paneId), ["wX:p7", "w0:p1"]);
+    sandbox.selectSenior("w0:p1");
+    sandbox.render(state);
+    const selectedInspector = getEl("inspector").innerHTML;
+    assert.match(selectedInspector, /SENIOR · w0:p1/);
+    assert.doesNotMatch(selectedInspector, /SENIOR · wX:p7/);
+    sandbox.selectSenior(null);
 
     sandbox.render({ ...state, agents: [], projects: [], warnings: ["Offline warning"] });
     assert.match(getEl("warnings").innerHTML, /Offline warning/);
@@ -2769,8 +2792,8 @@ describe("live state aggregation", () => {
     assert.match(getEl("projects").innerHTML, /No OpenProject projects\./);
     const emptyInspector = getEl("inspector").innerHTML;
     assert.match(emptyInspector, /SENIOR/);
-    assert.match(emptyInspector, /No Senior is running in the software-factory space/);
-    assert.match(emptyInspector, /No agents in the software-factory space/);
+    assert.match(emptyInspector, /No Senior is running\. Write \/factory in any pane of any Herdr space/);
+    assert.match(emptyInspector, /No agents in any Herdr space/);
   });
 
   it("detects /factory skill invocations in OpenCode session parts", () => {
@@ -3451,6 +3474,7 @@ describe("live state aggregation", () => {
       const pipelineHtml = getEl("inspector").innerHTML;
       assert.match(pipelineHtml, /Spec #482/);
       assert.match(pipelineHtml, /Manual apply action/);
+      assert.match(pipelineHtml, /<a class="wp-link" href="https:\/\/github\.com\/Gefolgwar\/ExamDE\/issues\/482" target="_blank" rel="noreferrer">#482 Manual apply action<\/a>/);
       assert.match(pipelineHtml, /OP#66/);
       assert.match(pipelineHtml, /data-stage="explore" data-status="done"/);
       assert.match(pipelineHtml, /data-stage="grilling" data-status="done"/);
@@ -3480,6 +3504,580 @@ describe("live state aggregation", () => {
       });
       const loopHtml = getEl("inspector").innerHTML;
       assert.match(loopHtml, /Manual apply action/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("shows orbital herdr space boxes only for specs with a dispatched Orchestrator", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-orbital-orch-"));
+    try {
+      const base = "http://op.local";
+      const journal = createRunJournal({
+        runId: "sf-orbital-orch",
+        base: { project: "examde", repo: "Gefolgwar/ExamDE", mode: "fix", orchestrator: { paneId: "wK:p5", workspaceId: "wK" } },
+        dir,
+        now: () => new Date("2026-01-01T00:00:00.000Z"),
+      });
+      await journal.emit({
+        stage: "review",
+        state: "running",
+        spec: { number: 460, title: "Fix: Restore tests", url: "https://github.com/Gefolgwar/ExamDE/issues/460" },
+      });
+
+      const state = await buildLiveState({
+        env: { OPENPROJECT_BASE_URL: base, OPENPROJECT_API_TOKEN: "tok" },
+        stateDir: dir,
+        exec: async (cmd, args) => {
+          if (cmd === "herdr" && args[0] === "api" && args[1] === "snapshot") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({
+                result: {
+                  snapshot: {
+                    agents: [
+                      { pane_id: "wK:p5", tab_id: "wK:t5", agent: "opencode", agent_status: "working", workspace_id: "wK", terminal_title_stripped: "OC | Resume #460" },
+                      { pane_id: "w11:p1", tab_id: "w11:t1", agent: "opencode", agent_status: "idle", workspace_id: "w11", terminal_title_stripped: "OC | Senior" },
+                    ],
+                    tabs: [
+                      { tab_id: "wK:t5", workspace_id: "wK", label: "orchestrator-spec-460" },
+                      { tab_id: "w11:t1", workspace_id: "w11", label: "1" },
+                    ],
+                    workspaces: [
+                      { workspace_id: "wK", label: "ExamDE" },
+                      { workspace_id: "w11", label: "sf-tests" },
+                    ],
+                  },
+                },
+              }),
+            };
+          }
+          if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({
+                data: {
+                  repository: {
+                    nameWithOwner: "Gefolgwar/ExamDE",
+                    url: "https://github.com/Gefolgwar/ExamDE",
+                    openIssues: {
+                      totalCount: 2,
+                      nodes: [
+                        {
+                          number: 460,
+                          title: "Fix: Restore tests",
+                          state: "OPEN",
+                          url: "https://github.com/Gefolgwar/ExamDE/issues/460",
+                          body: "- Mode: `fix`",
+                          labels: { nodes: [{ name: "spec" }, { name: "fix" }, { name: "review" }] },
+                          parent: null,
+                          blockedBy: { nodes: [] },
+                        },
+                        {
+                          number: 670,
+                          title: "Drafted spec without an Orchestrator",
+                          state: "OPEN",
+                          url: "https://github.com/Gefolgwar/ExamDE/issues/670",
+                          body: "- Mode: `feat`",
+                          labels: { nodes: [{ name: "spec" }, { name: "feat" }, { name: "explore" }] },
+                          parent: null,
+                          blockedBy: { nodes: [] },
+                        },
+                      ],
+                    },
+                    closedIssues: { totalCount: 0 },
+                    openPrs: { totalCount: 0 },
+                    mergedPrs: { totalCount: 0 },
+                  },
+                },
+              }),
+            };
+          }
+          return { exitCode: 1, stdout: "", stderr: "" };
+        },
+        fetch: async (url) => {
+          if (String(url).includes("/api/v3/projects?pageSize=100")) {
+            return { ok: true, status: 200, json: async () => ({ _embedded: { elements: [{ id: 4, identifier: "examde", name: "ExamDE" }] } }) };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+        detectModels: false,
+      });
+
+      const spec460 = state.specPipelines.find((p) => p.spec.number === 460);
+      const spec670 = state.specPipelines.find((p) => p.spec.number === 670);
+      assert.ok(spec460, "expected spec #460 in specPipelines");
+      assert.ok(spec670, "expected open spec #670 in specPipelines");
+      assert.equal(spec460.orchestrator.paneId, "wK:p5");
+      assert.equal(spec670.orchestrator, null);
+
+      const html = renderDashboardHtml();
+      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+      assert.ok(scriptMatch);
+      const elements = new Map();
+      const getEl = (id) => {
+        if (!elements.has(id)) elements.set(id, { innerHTML: "", textContent: "", className: "", href: "" });
+        return elements.get(id);
+      };
+      const sandbox = {
+        document: { getElementById: getEl },
+        setInterval: () => {},
+        fetch: async () => ({ json: async () => ({}) }),
+        Date,
+      };
+      vm.runInNewContext(scriptMatch[1], sandbox);
+
+      const roots = sandbox.rootRuns(state);
+      assert.equal(roots.length, 1);
+      assert.equal(roots[0].number, 460);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("normalizes a loop-spec parent issue to a numeric loopParentNumber", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-loop-parent-"));
+    try {
+      const base = "http://op.local";
+      const state = await buildLiveState({
+        env: { OPENPROJECT_BASE_URL: base, OPENPROJECT_API_TOKEN: "tok" },
+        stateDir: dir,
+        exec: async (cmd, args) => {
+          if (cmd === "herdr" && args[0] === "api" && args[1] === "snapshot") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({ result: { snapshot: { agents: [], workspaces: [] } } }),
+            };
+          }
+          if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({
+                data: {
+                  repository: {
+                    nameWithOwner: "Gefolgwar/sf-tests",
+                    url: "https://github.com/Gefolgwar/sf-tests",
+                    openIssues: {
+                      totalCount: 2,
+                      nodes: [
+                        {
+                          number: 700,
+                          title: "Parent spec",
+                          state: "OPEN",
+                          url: "https://github.com/Gefolgwar/sf-tests/issues/700",
+                          body: "",
+                          labels: { nodes: [{ name: "spec" }, { name: "feat" }, { name: "review" }] },
+                          parent: null,
+                          blockedBy: { nodes: [] },
+                        },
+                        {
+                          number: 701,
+                          title: "loop-spec: Nested architecture loop",
+                          state: "OPEN",
+                          url: "https://github.com/Gefolgwar/sf-tests/issues/701",
+                          body: "",
+                          labels: {
+                            nodes: [
+                              { name: "spec" },
+                              { name: "loop-spec" },
+                              { name: "factory:architecture" },
+                              { name: "explore" },
+                            ],
+                          },
+                          parent: {
+                            number: 700,
+                            title: "Parent spec",
+                            state: "OPEN",
+                            url: "https://github.com/Gefolgwar/sf-tests/issues/700",
+                          },
+                          blockedBy: { nodes: [] },
+                        },
+                      ],
+                    },
+                    closedIssues: { totalCount: 0 },
+                    openPrs: { totalCount: 0 },
+                    mergedPrs: { totalCount: 0 },
+                  },
+                },
+              }),
+            };
+          }
+          return { exitCode: 1, stdout: "", stderr: "" };
+        },
+        fetch: async (url) => {
+          const u = String(url);
+          if (u.includes("/api/v3/projects?pageSize=100")) {
+            return { ok: true, status: 200, json: async () => ({ _embedded: { elements: [{ id: 5, identifier: "sf-tests", name: "SF Tests" }] } }) };
+          }
+          if (u.includes("/api/v3/users/me")) return { ok: true, status: 200, json: async () => ({ id: 5, login: "tester" }) };
+          if (u.includes("/api/v3/grids?pageSize=100")) return { ok: true, status: 200, json: async () => ({ _embedded: { elements: [] } }) };
+          if (u.includes("/api/v3/statuses")) return { ok: true, status: 200, json: async () => ({ _embedded: { elements: [] } }) };
+          if (u.includes("/work_packages?pageSize=100&filters=")) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                _embedded: {
+                  elements: [
+                    {
+                      id: 254,
+                      subject: "[#3] Existing spec",
+                      description: { raw: "GitHub: https://github.com/Gefolgwar/sf-tests/issues/3" },
+                      _links: { status: { title: "Closed" }, type: { title: "Feature" } },
+                    },
+                  ],
+                },
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+        detectModels: false,
+      });
+
+      const parent = state.specPipelines.find((p) => p.spec.number === 700);
+      const loop = state.specPipelines.find((p) => p.spec.number === 701);
+      assert.ok(parent && loop, "expected parent spec and loop-spec pipelines");
+      assert.equal(loop.spec.isLoopSpec, true);
+      assert.equal(loop.spec.loopParentNumber, 700);
+      assert.equal(loop.spec.loopDepth, 1);
+      assert.equal(parent.counts.loopSpecOpen, 1);
+      assert.equal(parent.branch.direction, "loop");
+      assert.equal(loop.project.identifier, "sf-tests");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps closed loop-specs as persisted mini-planets with moon tasks", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sf-live-closed-loops-"));
+    try {
+      const base = "http://op.local";
+      const issue = (number, title, state, labels, parent = null) => ({
+        number,
+        title,
+        state,
+        url: `https://github.com/Gefolgwar/sf-tests/issues/${number}`,
+        body: "",
+        labels: { nodes: labels.map((name) => ({ name })) },
+        parent,
+        blockedBy: { nodes: [] },
+      });
+      const parentIssue = issue(900, "Parent spec", "OPEN", ["spec", "feat", "review"]);
+      const openLoop = issue(901, "loop-spec: Open architecture loop", "OPEN", ["spec", "loop-spec", "factory:architecture", "explore", "ready-for-agent"], {
+        number: 900,
+        title: "Parent spec",
+        state: "OPEN",
+        url: "https://github.com/Gefolgwar/sf-tests/issues/900",
+      });
+      const openLoopTaskClosed = issue(902, "Closed task under open loop", "CLOSED", ["task"]);
+      const openLoopTaskOpen = issue(903, "Open task under open loop", "OPEN", ["task"], {
+        number: 901,
+        title: "loop-spec: Open architecture loop",
+        state: "OPEN",
+        url: "https://github.com/Gefolgwar/sf-tests/issues/901",
+      });
+      const closedLoop = issue(910, "loop-spec: Completed architecture loop", "CLOSED", ["spec", "loop-spec", "factory:architecture"], {
+        number: 900,
+        title: "Parent spec",
+        state: "OPEN",
+        url: "https://github.com/Gefolgwar/sf-tests/issues/900",
+      });
+      const closedMainTask = issue(904, "Closed ticket under parent spec", "CLOSED", ["task"], {
+        number: 900,
+        title: "Parent spec",
+        state: "OPEN",
+        url: "https://github.com/Gefolgwar/sf-tests/issues/900",
+      });
+
+      const state = await buildLiveState({
+        env: { OPENPROJECT_BASE_URL: base, OPENPROJECT_API_TOKEN: "tok" },
+        stateDir: dir,
+        exec: async (cmd, args) => {
+          if (cmd === "herdr" && args[0] === "api" && args[1] === "snapshot") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({
+                result: {
+                  snapshot: {
+                    agents: [
+                      {
+                        pane_id: "wK:p1",
+                        tab_id: "wK:t1",
+                        agent: "opencode",
+                        agent_status: "idle",
+                        workspace_id: "wK",
+                        terminal_title_stripped: "OC | Orchestrator #900",
+                      },
+                    ],
+                    tabs: [{ tab_id: "wK:t1", workspace_id: "wK", label: "orchestrator-spec-900" }],
+                    workspaces: [{ workspace_id: "wK", label: "sf-tests" }],
+                  },
+                },
+              }),
+            };
+          }
+          if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({
+                data: {
+                  repository: {
+                    nameWithOwner: "Gefolgwar/sf-tests",
+                    url: "https://github.com/Gefolgwar/sf-tests",
+                    openIssues: {
+                      totalCount: 3,
+                      nodes: [parentIssue, openLoop, openLoopTaskOpen],
+                    },
+                    openSpecs: {
+                      nodes: [
+                        {
+                          ...parentIssue,
+                          subIssues: { nodes: [closedMainTask, openLoop] },
+                        },
+                      ],
+                    },
+                    openLoopSpecs: {
+                      nodes: [
+                        {
+                          ...openLoop,
+                          subIssues: { nodes: [openLoopTaskClosed, openLoopTaskOpen] },
+                        },
+                      ],
+                    },
+                    closedIssues: { totalCount: 3 },
+                    closedLoopSpecs: {
+                      nodes: [
+                        {
+                          ...closedLoop,
+                          subIssues: {
+                            nodes: [
+                              issue(912, "Closed task under closed loop", "CLOSED", ["task"]),
+                              issue(913, "Another closed task", "CLOSED", ["task"], {
+                                number: 910,
+                                title: "loop-spec: Completed architecture loop",
+                                state: "CLOSED",
+                                url: "https://github.com/Gefolgwar/sf-tests/issues/910",
+                              }),
+                            ],
+                          },
+                        },
+                      ],
+                    },
+                    openPrs: { totalCount: 0 },
+                    mergedPrs: { totalCount: 0 },
+                  },
+                },
+              }),
+            };
+          }
+          return { exitCode: 1, stdout: "", stderr: "" };
+        },
+        fetch: async (url) => {
+          const u = String(url);
+          if (u.includes("/api/v3/projects?pageSize=100")) {
+            return { ok: true, status: 200, json: async () => ({ _embedded: { elements: [{ id: 5, identifier: "sf-tests", name: "SF Tests" }] } }) };
+          }
+          if (u.includes("/api/v3/users/me")) return { ok: true, status: 200, json: async () => ({ id: 5, login: "tester" }) };
+          if (u.includes("/api/v3/grids?pageSize=100")) return { ok: true, status: 200, json: async () => ({ _embedded: { elements: [] } }) };
+          if (u.includes("/api/v3/statuses")) return { ok: true, status: 200, json: async () => ({ _embedded: { elements: [] } }) };
+          if (u.includes("/work_packages?pageSize=100&filters=")) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                _embedded: {
+                  elements: [
+                    {
+                      id: 254,
+                      subject: "[#3] Existing spec",
+                      description: { raw: "GitHub: https://github.com/Gefolgwar/sf-tests/issues/3" },
+                      _links: { status: { title: "Closed" }, type: { title: "Feature" } },
+                    },
+                  ],
+                },
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+        detectModels: false,
+      });
+
+      const parent = state.specPipelines.find((p) => p.spec.number === 900);
+      const openLoopPipeline = state.specPipelines.find((p) => p.spec.number === 901);
+      const closedLoopPipeline = state.specPipelines.find((p) => p.spec.number === 910);
+      assert.ok(parent && openLoopPipeline && closedLoopPipeline);
+      assert.equal(state.specPipelines.length, 3);
+      assert.equal(parent.counts.loopSpecOpen, 1);
+      assert.equal(parent.counts.loopSpecClosed, 1);
+      assert.equal(openLoopPipeline.spec.isLoopSpec, true);
+      assert.equal(openLoopPipeline.spec.loopParentNumber, 900);
+      assert.equal(openLoopPipeline.currentStage, "implement");
+      assert.deepEqual(
+        openLoopPipeline.children.map((c) => [c.number, c.isOpen]).sort((a, b) => a[0] - b[0]),
+        [[902, false], [903, true]]
+      );
+      assert.equal(closedLoopPipeline.spec.isLoopSpec, true);
+      assert.equal(closedLoopPipeline.spec.loopParentNumber, 900);
+      assert.equal(closedLoopPipeline.spec.loopDepth, 1);
+      assert.equal(closedLoopPipeline.spec.ghState, "closed");
+      assert.equal(closedLoopPipeline.currentStage, "done");
+      assert.equal(closedLoopPipeline.blocked, false);
+      assert.ok(closedLoopPipeline.stages.every((stage) => stage.status === "done"));
+      assert.deepEqual(
+        closedLoopPipeline.children.map((c) => [c.number, c.isOpen]).sort((a, b) => a[0] - b[0]),
+        [[912, false], [913, false]]
+      );
+
+      const html = renderDashboardHtml();
+      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+      assert.ok(scriptMatch);
+      const elements = new Map();
+      const getEl = (id) => {
+        if (!elements.has(id)) elements.set(id, { innerHTML: "", textContent: "", className: "", href: "" });
+        return elements.get(id);
+      };
+      const recorded = { fills: [], strokes: [], texts: [] };
+      const gradient = { addColorStop() {} };
+      const ctx = {
+        fillStyle: "",
+        strokeStyle: "",
+        lineWidth: 1,
+        lineCap: "",
+        font: "",
+        textAlign: "",
+        textBaseline: "",
+        globalAlpha: 1,
+        setTransform() {},
+        clearRect() {},
+        createRadialGradient() { return gradient; },
+        createLinearGradient() { return gradient; },
+        fillRect() {},
+        beginPath() { this.path = []; },
+        moveTo(x, y) { this.path.push(["move", x, y]); },
+        lineTo(x, y) { this.path.push(["line", x, y]); },
+        quadraticCurveTo() {},
+        closePath() {},
+        arc(x, y, r) { this.path.push(["arc", x, y, r]); },
+        ellipse() {},
+        rect() {},
+        roundRect() {},
+        stroke() { recorded.strokes.push({ path: this.path.slice(), style: this.strokeStyle, width: this.lineWidth }); },
+        fill() { recorded.fills.push({ path: this.path.slice(), style: this.fillStyle }); },
+        save() {},
+        restore() {},
+        translate() {},
+        scale() {},
+        rotate() {},
+        strokeText() {},
+        fillText(text) { recorded.texts.push(String(text)); },
+        setLineDash() {},
+      };
+      const canvas = {
+        clientWidth: 900,
+        clientHeight: 520,
+        width: 0,
+        height: 0,
+        parentElement: null,
+        getContext: () => ctx,
+      };
+      const sandbox = {
+        document: { getElementById: (id) => (id === "orbital-canvas" ? canvas : getEl(id)) },
+        setInterval: () => {},
+        fetch: async () => ({ json: async () => ({}) }),
+        Date,
+        Math,
+      };
+      vm.runInNewContext(scriptMatch[1], sandbox);
+
+      const roots = [...sandbox.rootRuns(state)];
+      assert.deepEqual(roots.map((r) => r.number), [900]);
+      const loops = [...sandbox.loopRuns(state)];
+      assert.deepEqual(
+        loops.map((l) => [l.number, l.status]).sort((a, b) => a[0] - b[0]),
+        [[901, "running"], [910, "done"]]
+      );
+      assert.equal(loops.find((l) => l.number === 910).color, "#34D399");
+      const closedLoopEntry = loops.find((l) => l.number === 910);
+      const openLoopEntry = loops.find((l) => l.number === 901);
+      const closedMoonTasks = [...sandbox.taskListForRun(state, closedLoopEntry.run, closedLoopEntry.pipeline)];
+      assert.deepEqual(closedMoonTasks.map((t) => [t.issueNumber, t.state, t.ghState]), [[912, "done", "closed"], [913, "done", "closed"]]);
+      const openMoonTasks = [...sandbox.taskListForRun(state, openLoopEntry.run, openLoopEntry.pipeline)];
+      assert.deepEqual(openMoonTasks.map((t) => [t.issueNumber, t.ghState]), [[902, "closed"], [903, "open"]]);
+      const rootMoonTasks = [...sandbox.taskListForRun(state, roots[0].run, roots[0].pipeline)];
+      assert.deepEqual(rootMoonTasks.map((t) => [t.issueNumber, t.state, t.ghState]), [[904, "done", "closed"]]);
+
+      sandbox.drawOrbital(state);
+      const greenMoonFills = recorded.fills.filter((f) => f.style === "#34D399" && f.path.some((p) => p[0] === "arc" && p[3] === 3.3));
+      const greyMoonFills = recorded.fills.filter((f) => f.style === "#64748B" && f.path.some((p) => p[0] === "arc" && p[3] === 3.3));
+      assert.equal(greenMoonFills.length, 3);
+      assert.equal(greyMoonFills.length, 1);
+      const greenLoopRings = recorded.strokes.filter((s) => s.style === "#34D399" && s.path.some((p) => p[0] === "arc" && p[3] === 15.5));
+      const orangeLoopRings = recorded.strokes.filter((s) => s.style === "#FB923C" && s.path.some((p) => p[0] === "arc" && p[3] === 15.5));
+      assert.equal(greenLoopRings.length, 1);
+      assert.equal(orangeLoopRings.length, 1);
+      assert.ok(recorded.texts.includes("ok"));
+      assert.ok(recorded.texts.includes("loop"));
+      const arcCenter = (entry, radius) => {
+        const arc = entry.path.find((p) => p[0] === "arc" && p[3] === radius);
+        return arc ? { x: arc[1], y: arc[2] } : null;
+      };
+      const loopPlanet = recorded.fills.map((f) => arcCenter(f, 12)).find(Boolean);
+      const planet = recorded.fills.map((f) => arcCenter(f, 25)).find(Boolean);
+      const sun = recorded.fills.map((f) => arcCenter(f, 11.5)).find(Boolean);
+      assert.ok(loopPlanet && planet && sun);
+      assert.ok((loopPlanet.x - planet.x) * (sun.x - planet.x) < 0, "loop planet should sit on the opposite side of the sun");
+      const loopToSun = Math.hypot(loopPlanet.x - sun.x, loopPlanet.y - sun.y);
+      assert.ok(loopToSun > 11.5 * 2.8 + 15.5, "loop planet should not overlap the sun halo");
+      const mainMoon = recorded.fills.map((f) => arcCenter(f, 5.4)).find(Boolean);
+      assert.ok(mainMoon);
+      const mainMoonToPlanet = Math.hypot(mainMoon.x - planet.x, mainMoon.y - planet.y);
+      const loopToPlanet = Math.hypot(loopPlanet.x - planet.x, loopPlanet.y - planet.y);
+      assert.ok(mainMoonToPlanet > 25 + 7.5, "main moon should stay outside the planet ring");
+      assert.ok(mainMoonToPlanet < loopToPlanet, "main moons should sit closer to the planet than loop-spec mini-planets");
+
+      // Layout fits the auto-fit scene (all planets, moon columns and black hole) inside the canvas.
+      const cam = sandbox.orbitalCam;
+      assert.ok(cam && cam.scale > 0 && cam.scale <= 1);
+      const screenOf = (p) => ({ x: p.x * cam.scale + cam.tx, y: p.y * cam.scale + cam.ty });
+      const loopScreen = screenOf(loopPlanet);
+      const planetScreen = screenOf(planet);
+      const sunScreen = screenOf(sun);
+      for (const p of [loopScreen, planetScreen, sunScreen]) {
+        assert.ok(p.x > 0 && p.x < canvas.clientWidth, "planet/sun should fit horizontally inside the canvas");
+        assert.ok(p.y > 0 && p.y < canvas.clientHeight, "planet/sun should fit vertically inside the canvas");
+      }
+      const loopPlanets = recorded.fills
+        .filter((f) => f.path.some((p) => p[0] === "arc" && p[3] === 12))
+        .map((f) => arcCenter(f, 12))
+        .filter(Boolean);
+      assert.equal(loopPlanets.length, 2);
+      const [firstLoop, secondLoop] = loopPlanets;
+      assert.ok(Math.hypot(firstLoop.x - secondLoop.x, firstLoop.y - secondLoop.y) > 2 * 15.5 + 8, "mini-planets must not overlap each other");
+      assert.ok(Math.hypot(loopPlanet.x - planet.x, loopPlanet.y - planet.y) > 25 + 15.5, "mini-planet must not overlap the main planet");
+
+      // Mouse wheel zooms in around the cursor; double-click reset restores the auto-fit view.
+      const fitScale = sandbox.orbitalCam.scale;
+      const camXBefore = sandbox.orbitalCam.tx;
+      let prevented = false;
+      sandbox.onCanvasWheel({
+        deltaY: -320,
+        clientX: 420,
+        clientY: 240,
+        preventDefault() { prevented = true; },
+      });
+      assert.equal(prevented, true);
+      assert.ok(sandbox.orbitalCam.scale > fitScale, "wheel should zoom in");
+      assert.notEqual(sandbox.orbitalCam.tx, camXBefore);
+      sandbox.resetOrbitalZoom();
+      assert.ok(Math.abs(sandbox.orbitalCam.scale - fitScale) < 1e-9, "reset should restore the fit scale");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
